@@ -8,7 +8,7 @@ internal static class DockGeometry
     internal static bool Horizontal(DockEdge edge) => edge is DockEdge.Top or DockEdge.Bottom;
 
     internal static ScreenPixelRect Place(ScreenPixelRect area, DockEdge edge, uint dpi,
-        double runLength, double thickness, bool collapsed, double anchorFraction = 0.5, double edgeOffset = 0)
+        double runLength, double thickness, bool collapsed, double anchorFraction = 0.5, double edgeOffset = 4)
     {
         bool horizontal = Horizontal(edge);
         int availableLength = horizontal ? area.Right - area.Left : area.Bottom - area.Top;
@@ -16,7 +16,7 @@ internal static class DockGeometry
         int padding = Pixels(8, dpi);
         int length = Math.Clamp(Pixels(runLength, dpi), 1, Math.Max(1, availableLength - 2 * padding));
         int depth = Math.Clamp(Pixels(collapsed ? 3 : thickness, dpi), 1, Math.Max(1, availableThickness));
-        int inset = collapsed ? 0 : Math.Min(padding + Pixels(edgeOffset, dpi), Math.Max(0, availableThickness - depth));
+        int inset = collapsed ? 0 : Math.Min(Pixels(edgeOffset, dpi), Math.Max(0, availableThickness - depth));
 
         int runPadding = Math.Min(padding, Math.Max(0, (availableLength - length) / 2));
         int travel = Math.Max(0, availableLength - length - 2 * runPadding);
@@ -48,7 +48,7 @@ internal static class DockGeometry
             _ => area.Right - start.Right - delta.X
         };
         double fraction = travel == 0 ? currentAnchor : Math.Clamp((run - runPadding) / (double)travel, 0, 1);
-        double offset = Math.Clamp((inset - Pixels(8, dpi)) * 96.0 / dpi, 0, 200);
+        double offset = Math.Clamp(inset * 96.0 / dpi, 0, 200);
         return (fraction, offset);
     }
 

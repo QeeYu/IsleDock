@@ -132,6 +132,7 @@ internal sealed partial class DockWindow
         {
             PlacementTarget = Bar,
             Placement = PlacementMode.MousePoint,
+            StaysOpen = false,
             FontFamily = FontFamily,
             FontSize = FontSize
         };
@@ -223,6 +224,7 @@ internal sealed partial class DockWindow
 
     private void StopDockHover()
     {
+        ClearPointerMotion(animate: false);
         hover.Stop();
         hoverTile = null;
         leave.Stop();

@@ -49,6 +49,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
     private double slotSize;
     private double spacing;
     private double iconClearance;
+    private double liftClearance;
 
     internal DockWindow(DockSurfaceContext context)
     {
@@ -63,11 +64,17 @@ internal sealed partial class DockWindow : Window, IDockSurface
         labelTimer = NewTimer(ShowHoverLabel);
 
         Bar.MouseEnter += (_, _) => leave.Stop();
-        Bar.MouseLeave += (_, _) => ScheduleLeave();
+        Bar.MouseLeave += (_, _) => { ClearPointerMotion(); ScheduleLeave(); };
+        Bar.PreviewMouseMove += (_, e) => UpdatePointerMotion(e.GetPosition(Slots));
         RegisterDockEditing();
         EdgeSensor.MouseEnter += (_, _) => RevealFromEdge();
         Viewport.PreviewMouseWheel += ScrollDock;
-        Viewport.ScrollChanged += (_, _) => UpdateFolderAnchor();
+        Viewport.ScrollChanged += (_, _) =>
+        {
+            if (Bar.IsMouseOver)
+                UpdatePointerMotion(Mouse.GetPosition(Slots));
+            UpdateFolderAnchor();
+        };
         DpiChanged += (_, _) => QueueDisplayUpdate();
         Loaded += (_, _) => QueueDisplayUpdate();
         context.Configuration.EffectiveChanged += OnConfigurationChanged;
@@ -98,21 +105,39 @@ internal sealed partial class DockWindow : Window, IDockSurface
             tile.Button.ActualWidth <= 0 || tile.Button.ActualHeight <= 0)
             return false;
 
-        var tileRect = ScreenBounds(tile.Button);
+        var tileRect = SlotBounds(tile.Button);
         var clip = ScreenBounds(Viewport);
         var visible = new ScreenPixelRect(Math.Max(tileRect.Left, clip.Left), Math.Max(tileRect.Top, clip.Top),
             Math.Min(tileRect.Right, clip.Right), Math.Min(tileRect.Bottom, clip.Bottom));
         if (visible.Right <= visible.Left || visible.Bottom <= visible.Top)
             return false;
 
+        var plate = ScreenBounds(Backplate);
+        visible = effective.Layout.Edge switch
+        {
+            DockEdge.Top => visible with { Bottom = plate.Bottom },
+            DockEdge.Bottom => visible with { Top = plate.Top },
+            DockEdge.Left => visible with { Right = plate.Right },
+            _ => visible with { Left = plate.Left }
+        };
         anchor = new DockAnchor(itemId, visible, effective.Layout.Edge);
         return true;
     }
 
-    private static ScreenPixelRect ScreenBounds(FrameworkElement element)
+    private ScreenPixelRect SlotBounds(Button button)
     {
-        Point start = element.PointToScreen(new Point());
-        Point end = element.PointToScreen(new Point(element.ActualWidth, element.ActualHeight));
+        int position = Slots.Children.IndexOf(button);
+        if (position < 0)
+            return ScreenBounds(button);
+        var offset = VisualTreeHelper.GetOffset(button);
+        return ScreenBounds(Slots, new Rect(new Point(offset.X, offset.Y), new Size(button.ActualWidth, button.ActualHeight)));
+    }
+
+    private static ScreenPixelRect ScreenBounds(FrameworkElement element, Rect? area = null)
+    {
+        Rect bounds = area ?? new Rect(0, 0, element.ActualWidth, element.ActualHeight);
+        Point start = element.PointToScreen(bounds.TopLeft);
+        Point end = element.PointToScreen(bounds.BottomRight);
         return new((int)Math.Round(start.X), (int)Math.Round(start.Y), (int)Math.Round(end.X), (int)Math.Round(end.Y));
     }
 
@@ -195,6 +220,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
             CancelPositionDrag();
             CloseFolder();
             HideNotice();
+            ClearPointerMotion(animate: false);
             Hide();
             lastPlacement = null;
             return;
@@ -204,7 +230,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
         ScreenPixelRect area = effective.Layout.RespectWorkArea ? display.WorkArea : display.Bounds;
         double runLength = FrameSize + 2 * iconClearance + slotSize * Slots.Children.Count +
             spacing * Math.Max(0, Slots.Children.Count - 1) + (effective.Layout.PositionLocked ? 0 : GripSize);
-        double thickness = slotSize + FrameSize + 2 * iconClearance;
+        double thickness = slotSize + FrameSize + liftClearance;
         var position = positionDraft ?? (effective.Layout.AnchorFraction, effective.Layout.EdgeOffset);
         var placement = DockGeometry.Place(area, effective.Layout.Edge, dpi, runLength, thickness, !expanded,
             position.AnchorFraction, position.EdgeOffset);
@@ -291,15 +317,23 @@ internal sealed partial class DockWindow : Window, IDockSurface
         iconSize = Math.Clamp(effective.Layout.IconSize, 12, 256);
         spacing = Math.Clamp(effective.Layout.IconSpacing, 0, 64);
         slotSize = iconSize + 10;
-        double maximumSize = iconSize * Math.Clamp(effective.Layout.Magnification, 1, 3);
-        iconClearance = Math.Ceiling(Math.Max(0, (maximumSize - slotSize) / 2));
+        double extra = slotSize * (MotionMagnification - 1);
+        iconClearance = MotionEnabled ? DockPointerMotion.RunClearance(extra) : 0;
+        liftClearance = MotionEnabled ? DockPointerMotion.EdgeClearance(extra) : 0;
         bool horizontal = DockGeometry.Horizontal(effective.Layout.Edge);
         DragGrip.Visibility = effective.Layout.PositionLocked ? Visibility.Collapsed : Visibility.Visible;
         DragGrip.Width = horizontal ? GripSize : double.NaN;
         DragGrip.Height = horizontal ? double.NaN : GripSize;
         DockPanel.SetDock(DragGrip, horizontal ? System.Windows.Controls.Dock.Left : System.Windows.Controls.Dock.Top);
         Slots.Orientation = horizontal ? Orientation.Horizontal : Orientation.Vertical;
-        Slots.Margin = new Thickness(iconClearance);
+        Slots.Margin = effective.Layout.Edge switch
+        {
+            DockEdge.Top => new(iconClearance, 0, iconClearance, liftClearance),
+            DockEdge.Bottom => new(iconClearance, liftClearance, iconClearance, 0),
+            DockEdge.Left => new(0, iconClearance, liftClearance, iconClearance),
+            _ => new(liftClearance, iconClearance, 0, iconClearance)
+        };
+        Backplate.Margin = Slots.Margin;
         Viewport.HorizontalScrollBarVisibility = horizontal ? ScrollBarVisibility.Hidden : ScrollBarVisibility.Disabled;
         Viewport.VerticalScrollBarVisibility = horizontal ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Hidden;
 
@@ -314,8 +348,10 @@ internal sealed partial class DockWindow : Window, IDockSurface
                 icon.Width = icon.Height = iconSize;
             if (button.Content is Grid iconGrid && iconGrid.Children[0] is TextBlock glyph)
                 glyph.FontSize = iconSize * 0.72;
-            SetScale(button, button.IsMouseOver);
         }
+        ClearPointerMotion(animate: false);
+        if (Bar.IsMouseOver && IsVisible)
+            UpdatePointerMotion(Mouse.GetPosition(Slots));
     }
 
     private void ApplyPalette()

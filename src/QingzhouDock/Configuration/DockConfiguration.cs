@@ -59,15 +59,16 @@ public sealed record DockLayout(
     string? MonitorId = null,
     double IconSize = 36,
     double IconSpacing = 8,
-    double Magnification = 1.25,
+    double Magnification = 1.3,
     DockTheme Theme = DockTheme.System,
     bool RespectWorkArea = true,
     double BackgroundOpacity = 1,
     double FolderPanelIconSize = 32,
     double FolderPanelIconSpacing = 8,
     double AnchorFraction = 0.5,
-    double EdgeOffset = 0,
-    bool PositionLocked = true);
+    double EdgeOffset = 4,
+    bool PositionLocked = true,
+    double FolderPanelGap = 4);
 
 public enum DockNewWindowGesture { ControlClick, MiddleClick }
 

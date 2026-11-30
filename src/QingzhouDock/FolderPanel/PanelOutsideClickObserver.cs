@@ -3,14 +3,13 @@ using QingzhouDock.Services;
 
 namespace QingzhouDock.FolderPanel;
 
-// Needed only while a Ctrl-launch leaves the held panel visible behind the active window.
 internal sealed class PanelOutsideClickObserver : IDisposable
 {
     private readonly HookCallback callback;
-    private readonly Action<ScreenPixelPoint> onClick;
+    private readonly Action<nint> onClick;
     private nint hook;
 
-    internal PanelOutsideClickObserver(Action<ScreenPixelPoint> onClick)
+    internal PanelOutsideClickObserver(Action<nint> onClick)
     {
         this.onClick = onClick;
         callback = Observe;
@@ -30,7 +29,7 @@ internal sealed class PanelOutsideClickObserver : IDisposable
         if (code >= 0 && message.ToInt32() is 0x0201 or 0x0204 or 0x0207 or 0x020B)
         {
             var point = new ScreenPixelPoint(Marshal.ReadInt32(details, 0), Marshal.ReadInt32(details, 4));
-            onClick(point);
+            onClick(PanelNative.HitWindow(point));
         }
         return CallNextHookEx(hook, code, message, details);
     }

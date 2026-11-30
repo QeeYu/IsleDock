@@ -100,6 +100,7 @@ public partial class App : Application
         trayMenu = new ContextMenu
         {
             Placement = PlacementMode.MousePoint,
+            StaysOpen = false,
             FontFamily = new System.Windows.Media.FontFamily("Segoe UI Variable, Microsoft YaHei UI, Segoe UI"),
             MinWidth = 172
         };

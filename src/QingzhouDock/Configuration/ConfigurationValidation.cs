@@ -18,7 +18,8 @@ public static class ConfigurationValidation
             double.IsFinite(layout.BackgroundOpacity) && layout.BackgroundOpacity is >= 0 and <= 1 &&
             double.IsFinite(layout.FolderPanelIconSize) && layout.FolderPanelIconSize is >= 12 and <= 96 &&
             layout.FolderPanelIconSpacing is >= 0 and <= 24 && layout.AnchorFraction is >= 0 and <= 1 &&
-            layout.EdgeOffset is >= 0 and <= 200 && Enum.IsDefined(behavior.NewWindowGesture) &&
+            layout.EdgeOffset is >= 0 and <= 200 && layout.FolderPanelGap is >= 0 and <= 24 &&
+            Enum.IsDefined(behavior.NewWindowGesture) &&
             Enum.IsDefined(behavior.AutoHide) && behavior.FolderHoverDelayMs >= 0 &&
             behavior.FolderLeaveDelayMs >= 0 && IsValid(behavior.ShowDockHotkey) &&
             configuration.Items.All(IsValid) &&

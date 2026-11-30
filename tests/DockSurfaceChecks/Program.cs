@@ -23,6 +23,7 @@ internal static class Program
         try
         {
             CheckGeometry();
+            CheckPointerMotion();
             if (args is ["--geometry"])
                 return 0;
             CheckDockEdits();
@@ -69,6 +70,7 @@ internal static class Program
             }
 
             var (toolTile, tempTile, launchTile) = (Tile(window, "Tool"), Tile(window, "Temp"), Tile(window, "示例程序"));
+            CheckPointerRendering(window, dock, tool, toolTile, tempTile, calls);
             Click(toolTile);
             Check(panel.Request is { Item.DisplayName: "Tool", Activity: DockFolderActivity.Held }, "click opens held");
             long first = panel.Request!.Generation;
@@ -232,7 +234,7 @@ internal static class Program
         dock.Show();
         Pump();
         var window = AppDockWindow(app);
-        var bar = (Border)window.FindName("Bar");
+        var bar = (Border)window.FindName("Backplate");
         bar.Background = new SolidColorBrush(Color.FromRgb(197, 10, 243));
         var physical = bar.PointToScreen(new Point(4, bar.ActualHeight / 2));
         var point = new NativePoint((int)Math.Round(physical.X), (int)Math.Round(physical.Y));
@@ -243,8 +245,10 @@ internal static class Program
             try
             {
                 ActivateTestCover(coverBeforeDesktop);
-                Check(WaitFor(() => HitTopLevel(point) == Handle(coverBeforeDesktop) && ReadScreenPixel(point) != marker),
-                    "Ordinary window covers the Dock before showing the desktop");
+                var desktop = DesktopWindowLayer.FindDesktopHost();
+                Check(WaitFor(() => IsOrdinaryWindowCovering(point, desktop, Handle(window), marker)),
+                    $"Ordinary window covers the Dock before showing the desktop (point {point}, " +
+                    $"foreground {Describe(GetForegroundWindow())}, hit {Describe(WindowFromPoint(point))})");
                 InvokeShellDesktop("MinimizeAll");
                 try
                 {
@@ -258,14 +262,8 @@ internal static class Program
                 finally { InvokeShellDesktop("UndoMinimizeALL"); }
                 coverBeforeDesktop.WindowState = WindowState.Normal;
                 ActivateTestCover(coverBeforeDesktop);
-                var desktop = DesktopWindowLayer.FindDesktopHost();
-                Check(WaitFor(() =>
-                {
-                    var stack = TopLevelWindows();
-                    int hitIndex = stack.IndexOf(HitTopLevel(point));
-                    return hitIndex >= 0 && hitIndex < stack.IndexOf(desktop) &&
-                        WindowFromPoint(point) != Handle(window) && ReadScreenPixel(point) != marker;
-                }), $"Restoring ordinary windows covers Dock pixels and input again (foreground {Describe(GetForegroundWindow())}, " +
+                Check(WaitFor(() => IsOrdinaryWindowCovering(point, desktop, Handle(window), marker)),
+                    $"Restoring ordinary windows covers Dock pixels and input again (foreground {Describe(GetForegroundWindow())}, " +
                     $"hit {Describe(WindowFromPoint(point))}, cover {Describe(Handle(coverBeforeDesktop))}, " +
                     $"desktop {Describe(desktop)}, pixel 0x{ReadScreenPixel(point):x6})");
             }
@@ -291,6 +289,14 @@ internal static class Program
         Check(WaitFor(() => WindowFromPoint(point) == Handle(window) && ReadScreenPixel(point) == marker),
             "Dock pixels and input return when the ordinary window closes");
         return 0;
+    }
+
+    private static bool IsOrdinaryWindowCovering(NativePoint point, nint desktop, nint dock, uint marker)
+    {
+        var stack = TopLevelWindows();
+        int hitIndex = stack.IndexOf(HitTopLevel(point));
+        return hitIndex >= 0 && hitIndex < stack.IndexOf(desktop) &&
+            WindowFromPoint(point) != dock && ReadScreenPixel(point) != marker;
     }
 
     private static uint ReadScreenPixel(NativePoint point)
@@ -529,31 +535,98 @@ internal static class Program
     private static void CheckGeometry()
     {
         var area = new ScreenPixelRect(-1200, 0, 0, 740);
-        Check(DockGeometry.Place(area, DockEdge.Bottom, 96, 300, 64, false) == new ScreenPixelRect(-750, 668, -450, 732),
+        Check(DockGeometry.Place(area, DockEdge.Bottom, 96, 300, 64, false) == new ScreenPixelRect(-750, 672, -450, 736),
             "100% bottom respects negative work area");
-        Check(DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, false) == new ScreenPixelRect(-825, 632, -375, 728),
+        Check(DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, false) == new ScreenPixelRect(-825, 638, -375, 734),
             "150% converts DIP and keeps taskbar clearance");
         Check(DockGeometry.Place(area, DockEdge.Left, 144, 2000, 64, true) == new ScreenPixelRect(-1200, 12, -1195, 728),
             "150% reveal strip touches edge with corner clearance");
-        Check(DockGeometry.Place(area, DockEdge.Top, 96, 2000, 64, false) == new ScreenPixelRect(-1192, 8, -8, 72),
+        Check(DockGeometry.Place(area, DockEdge.Top, 96, 2000, 64, false) == new ScreenPixelRect(-1192, 4, -8, 68),
             "wide Dock is clipped to the work area");
-        Check(DockGeometry.Place(area, DockEdge.Right, 96, 100, 64, false) == new ScreenPixelRect(-72, 320, -8, 420),
+        Check(DockGeometry.Place(area, DockEdge.Right, 96, 100, 64, false) == new ScreenPixelRect(-68, 320, -4, 420),
             "right Dock uses the vertical work area");
+        Check(DockGeometry.Place(area, DockEdge.Bottom, 96, 300, 64, false, edgeOffset: 0).Bottom == area.Bottom,
+            "zero edge distance sits flush with the work area");
         var bottomStart = DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, false);
         var bottomDrag = DockGeometry.DragPosition(area, DockEdge.Bottom, 144, bottomStart, new(240, -90), 0.5);
-        Check(bottomDrag.EdgeOffset == 60 &&
+        Check(bottomDrag.EdgeOffset == 64 &&
             DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, false, bottomDrag.AnchorFraction, bottomDrag.EdgeOffset) ==
-            new ScreenPixelRect(-585, 542, -135, 638), "bottom drag uses exact physical displacement at 150 percent");
+            new ScreenPixelRect(-585, 548, -135, 644), "bottom drag uses exact physical displacement at 150 percent");
         var rightStart = DockGeometry.Place(area, DockEdge.Right, 96, 100, 64, false);
         var rightDrag = DockGeometry.DragPosition(area, DockEdge.Right, 96, rightStart, new(-60, -100), 0.5);
         Check(DockGeometry.Place(area, DockEdge.Right, 96, 100, 64, false, rightDrag.AnchorFraction, rightDrag.EdgeOffset) ==
-            new ScreenPixelRect(-132, 220, -68, 320), "right drag moves along the vertical edge and away from it");
+            new ScreenPixelRect(-128, 220, -64, 320), "right drag moves along the vertical edge and away from it");
         var overshoot = DockGeometry.DragPosition(area, DockEdge.Bottom, 144, bottomStart, new(-1500, -1000), 0.5);
         Check(overshoot is (0, 200) &&
             DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, true, overshoot.AnchorFraction, overshoot.EdgeOffset) ==
             new ScreenPixelRect(-1188, 735, -738, 740), "drag clamps placement and keeps the auto-hide sensor at the screen edge");
         Check(DockGeometry.Covers(new(0, 0, 1600, 900), new(0, 0, 1600, 900)) &&
             !DockGeometry.Covers(new(0, 0, 1600, 860), new(0, 0, 1600, 900)), "fullscreen screen versus work area");
+    }
+
+    private static void CheckPointerMotion()
+    {
+        const double growth = 46;
+        const int count = 9;
+        Check(DockPointerMotion.Weight(4, 4) == 1 &&
+            DockPointerMotion.Weight(4.5, 4) == DockPointerMotion.Weight(4.5, 5) &&
+            DockPointerMotion.Weight(4.8, 4) < DockPointerMotion.Weight(4.8, 5),
+            "magnification transfers continuously between adjacent icons");
+        Check(DockPointerMotion.Shift(4, 4, count, growth) == 0 &&
+            DockPointerMotion.Shift(4, 3, count, growth) < 0 &&
+            DockPointerMotion.Shift(4, 5, count, growth) > 0, "neighbors move away without shifting the focus");
+        bool gapsHold = true;
+        foreach (double pointer in new[] { 0, 0.3, 4d, 4.5, 7.4, 8 })
+        {
+            for (int index = 0; index < count - 1; index++)
+            {
+                double separation = DockPointerMotion.Shift(pointer, index + 1, count, growth) -
+                    DockPointerMotion.Shift(pointer, index, count, growth);
+                double required = growth * (DockPointerMotion.Weight(pointer, index) +
+                    DockPointerMotion.Weight(pointer, index + 1)) / 2;
+                gapsHold &= Math.Abs(separation - required) < 0.001;
+            }
+        }
+        Check(gapsHold, "active and neighboring buttons keep their gap even at double size");
+    }
+
+    private static void CheckPointerRendering(Window window, IDockSurface dock, DockItem firstItem,
+        Button first, Button next, DemoLauncher icons)
+    {
+        if (!SystemParameters.ClientAreaAnimation)
+        {
+            Console.WriteLine("SKIP the WPF motion visual because Windows animation is disabled.");
+            return;
+        }
+
+        var update = typeof(DockWindow).GetMethod("UpdatePointerMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var clear = typeof(DockWindow).GetMethod("ClearPointerMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        ScaleTransform Scale(Button button) => (ScaleTransform)((TransformGroup)button.RenderTransform).Children[0];
+        TranslateTransform Move(Button button) => (TranslateTransform)((TransformGroup)button.RenderTransform).Children[1];
+        Check(dock.TryGetAnchor(firstItem.Id, out DockAnchor? before), "motion test has a visible folder anchor");
+        update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        Pump(165);
+        Check(Scale(first).ScaleX > Scale(next).ScaleX && Move(first).Y < 0 && Move(next).X > 0,
+            "hover lifts the centered icon and pushes its neighbor to the side");
+        var midpoint = (VisualTreeHelper.GetOffset(first).X + VisualTreeHelper.GetOffset(next).X + first.ActualWidth) / 2;
+        update.Invoke(window, [new Point(midpoint, first.ActualHeight / 2)]);
+        Check(Math.Abs(Scale(first).ScaleX - Scale(next).ScaleX) < 0.01 && Scale(first).ScaleX > 1,
+            "both real buttons enlarge between adjacent slots");
+        Check(dock.TryGetAnchor(firstItem.Id, out DockAnchor? after) && before == after,
+            "animated icons do not move the folder popup anchor");
+        clear.Invoke(window, [false]);
+        Check(Scale(first).ScaleX == 1 && Move(next).X == 0, "leaving restores the icon size and position");
+        Check(icons.IconSizes.Count > 0 && icons.IconSizes.Min() >= 48,
+            "icons are fetched once at their maximum animated size at 100% DPI or above");
+        var pulse = typeof(DockWindow).GetMethod("PlayClickMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        pulse.Invoke(window, [first]);
+        var pulseTransforms = ((TransformGroup)((FrameworkElement)first.Content).RenderTransform).Children;
+        var pulseScale = (ScaleTransform)pulseTransforms[0];
+        var pulseOffset = (TranslateTransform)pulseTransforms[1];
+        Pump(85);
+        Check(pulseScale.ScaleX > 1 && pulseOffset.Y < 0, "click gives a distinct lift and magnification");
+        Pump(180);
+        Check(pulseScale.ScaleX == 1 && pulseOffset.Y == 0, "the click pulse returns to its resting size");
     }
 
     private static void CheckDockEdits()
@@ -712,6 +785,7 @@ internal static class Program
     private sealed class DemoLauncher(Action? onLaunch) : IShellLaunchService, IShellIconService
     {
         public List<LaunchRequest> Launches { get; } = [];
+        public List<int> IconSizes { get; } = [];
 
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, CancellationToken cancellationToken = default)
         {
@@ -720,7 +794,10 @@ internal static class Program
             return Task.FromResult(new LaunchResult(request.Generation, ShellLaunchStatus.Dispatched));
         }
 
-        public Task<ShellIconResult> GetIconAsync(ShellIconRequest request, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new ShellIconResult(request.Generation, request.Source.StableId, ShellIconStatus.Unavailable));
+        public Task<ShellIconResult> GetIconAsync(ShellIconRequest request, CancellationToken cancellationToken = default)
+        {
+            IconSizes.Add(request.PixelSize);
+            return Task.FromResult(new ShellIconResult(request.Generation, request.Source.StableId, ShellIconStatus.Unavailable));
+        }
     }
 }

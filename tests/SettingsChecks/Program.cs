@@ -93,6 +93,7 @@ internal static class Program
         SliderAt(window, "Dock 图标大小").Value = 61;
         SliderAt(window, "Dock 背景不透明度").Value = 0;
         SliderAt(window, "Dock 图标间距").Value = 16;
+        SliderAt(window, "离边距离").Value = 0;
         ComboAt(window, "主题").SelectedIndex = 2;
         Go(window, 3);
         var folderPreview = Find<Border>(window, border => AutomationProperties.GetName(border) == "文件夹面板外观预览");
@@ -101,11 +102,13 @@ internal static class Program
         var initialTileGap = sampleTiles[0].Margin.Left;
         SliderAt(window, "面板图标大小").Value = 58;
         SliderAt(window, "面板图标间距").Value = 13;
+        SliderAt(window, "面板与 Dock 的距离").Value = 2;
         Check(sampleTiles.Length == 3 && sampleTiles.All(tile => tile.Width > initialTileWidth && tile.Margin.Left > initialTileGap),
             "the folder samples update size and spacing in place");
         Capture(window, Path.Combine(run, "03-folder-dark.png"));
         Go(window, 1);
-        Check(session.Effective.Layout is { Theme: DockTheme.Dark, IconSize: 61, IconSpacing: 16, FolderPanelIconSize: 58, FolderPanelIconSpacing: 13, BackgroundOpacity: 0 },
+        Check(session.Effective.Layout is { Theme: DockTheme.Dark, IconSize: 61, IconSpacing: 16, EdgeOffset: 0,
+                FolderPanelIconSize: 58, FolderPanelIconSpacing: 13, FolderPanelGap: 2, BackgroundOpacity: 0 },
             "appearance stages dark theme, both sizes, spacing, and zero opacity");
         Capture(window, Path.Combine(run, "03-appearance-dark.png"));
         Click(window, "撤销更改");

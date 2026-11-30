@@ -6,7 +6,7 @@
 
 Dock 通过当前窗口 DPI 将 DIP 转成物理像素定位。Windows 任务栏的保留区取自当前显示器工作区，偏好允许切回整个显示区。DPI 和显示设置变化会重新定位。配置里的显示器暂不可用时使用主屏。普通窗口遮挡和全屏回避各自生效。自动隐藏时由屏边 3 DIP 感应条唤回，Dock 内外与面板共享离开宽限。 [Win32 窗口事件](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwineventhook)
 
-图标保留固定按钮命中范围。放大只应用于内部图像，减少动画打开时即时变换。配置预览、保存和撤销直接驱动窗口。明暗、系统强调色和高对比采用 Fluent 视觉，Dock 背景透明度可调。Shell 图标或自定义图标按物理大小加载，代次失效后丢弃。真实程序启动请求保留项目的 `.lnk` 或 `.url` 源路径，每次点击派发一项，错误在 Dock 附近给出提示。若出现新面板或系统菜单，则通过托盘反馈迟到的错误。 [WPF 系统强调色](https://learn.microsoft.com/en-us/dotnet/desktop/wpf/whats-new/net90)
+悬停放大按指针在固定槽位之间的连续位置计算。可见按钮跟随图标位移，保持相邻间距，面板锚点仍取固定槽位和 Dock 外框。点击的抬升动画会自动回落，减少动画会关闭图标位移和放大。配置预览、保存和撤销直接驱动窗口。图标按动画达到的最大物理大小加载，代次失效后丢弃。真实程序启动请求保留项目的 `.lnk` 或 `.url` 源路径，每次点击派发一项，错误在 Dock 附近给出提示。若出现新面板或系统菜单，则通过托盘反馈迟到的错误。 [WPF 系统强调色](https://learn.microsoft.com/en-us/dotnet/desktop/wpf/whats-new/net90)
 
 ## 状态和接线
 

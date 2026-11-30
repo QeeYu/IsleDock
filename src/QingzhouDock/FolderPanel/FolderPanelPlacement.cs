@@ -14,6 +14,7 @@ internal readonly record struct FolderPanelPlacement(
     internal const double ToolbarHeight = 30;
     internal const double SearchHeight = 32;
     internal const double StatusHeight = 19;
+    internal const double DefaultDockGap = 4;
     private const double FrameThickness = 2 * (FrameMargin + FrameBorder + FramePadding);
     private const double IdleChromeHeight = FrameThickness + ToolbarHeight + 1;
     internal const double ChromeHeight = IdleChromeHeight + SearchHeight;
@@ -23,13 +24,13 @@ internal readonly record struct FolderPanelPlacement(
 
     internal static FolderPanelPlacement Calculate(DockAnchor anchor, ScreenPixelRect workArea, double scale,
         int itemCount, bool list, double preferredIconSize = 32, bool sidePane = false, bool searchVisible = true,
-        double preferredSpacing = 8, bool statusVisible = false)
+        double preferredSpacing = 8, bool statusVisible = false, double dockGap = DefaultDockGap)
     {
         var chromeHeight = (searchVisible ? ChromeHeight : IdleChromeHeight) + (statusVisible ? StatusHeight : 0);
         var anchorBounds = anchor.Bounds;
         var workWidth = Math.Max(1, (workArea.Right - workArea.Left) / scale);
         var workHeight = Math.Max(1, (workArea.Bottom - workArea.Top) / scale);
-        var gap = PixelGap(sidePane ? SideGap : 8, scale);
+        var gap = PixelGap(sidePane ? SideGap : double.IsFinite(dockGap) ? Math.Clamp(dockGap, 0, 24) : DefaultDockGap, scale);
         var edge = anchor.Edge;
         if (sidePane)
         {
@@ -90,21 +91,27 @@ internal readonly record struct FolderPanelPlacement(
         return available - PixelGap(SideGap, scale) >= MinimumSideWidth * scale;
     }
 
-    private static int PixelGap(double gap, double scale) => Math.Max(1, (int)Math.Round(gap * scale));
+    private static int PixelGap(double gap, double scale) => (int)Math.Round(gap * scale);
 
     private static int PlaceAlongAxis(int anchorStart, int anchorEnd, int areaStart, int areaEnd, int size, int gap, bool preferAfter)
     {
-        var roomBefore = anchorStart - gap - areaStart;
-        var roomAfter = areaEnd - (anchorEnd + gap);
+        var roomBefore = anchorStart - areaStart;
+        var roomAfter = areaEnd - anchorEnd;
+        var fitsBefore = roomBefore >= size + gap;
+        var fitsAfter = roomAfter >= size + gap;
         var after = preferAfter
-            ? roomAfter >= size || roomBefore < size && roomAfter >= roomBefore
-            : roomBefore < size && (roomAfter >= size || roomAfter > roomBefore);
-        return after ? anchorEnd + gap : anchorStart - gap - size;
+            ? fitsAfter || !fitsBefore && roomAfter >= roomBefore
+            : !fitsBefore && (fitsAfter || roomAfter > roomBefore);
+        var effectiveGap = Math.Clamp((after ? roomAfter : roomBefore) - size, 0, gap);
+        return after ? anchorEnd + effectiveGap : anchorStart - effectiveGap - size;
     }
 }
 
 internal static class PanelNative
 {
+    private const uint RootWindow = 2;
+    private const uint OwnerWindow = 4;
+
     internal static (ScreenPixelRect WorkArea, double Scale) GetMonitor(DockAnchor anchor, nint ownerHwnd)
     {
         var rectangle = new NativeRect { Left = anchor.Bounds.Left, Top = anchor.Bounds.Top, Right = anchor.Bounds.Right, Bottom = anchor.Bounds.Bottom };
@@ -137,14 +144,22 @@ internal static class PanelNative
         return GetFocus() == window;
     }
 
-    internal static bool Contains(ScreenPixelRect bounds, ScreenPixelPoint point) =>
-        point.X >= bounds.Left && point.X < bounds.Right && point.Y >= bounds.Top && point.Y < bounds.Bottom;
+    internal static bool IsInputFor(nint target, nint surface) => target != 0 && surface != 0 &&
+        (target == surface || IsChild(surface, target));
+
+    internal static bool IsOwnedBy(nint target, nint surface) => target != 0 &&
+        IsInputFor(GetWindow(GetAncestor(target, RootWindow), OwnerWindow), surface);
+
+    internal static nint HitWindow(ScreenPixelPoint point) => WindowFromPoint(new(point.X, point.Y));
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect { public int Left, Top, Right, Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MonitorInfo { public int Size; public NativeRect Monitor, Work; public uint Flags; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativePoint(int X, int Y);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint MonitorFromRect(ref NativeRect rect, uint flags);
@@ -174,4 +189,17 @@ internal static class PanelNative
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetFocus();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsChild(nint parent, nint window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetAncestor(nint window, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetWindow(nint window, uint command);
 }

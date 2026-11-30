@@ -6,6 +6,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
+using WpfDock = System.Windows.Controls.Dock;
 
 namespace QingzhouDock.FolderPanel;
 
@@ -18,6 +19,7 @@ internal sealed class FolderViewport : ScrollViewer
     private readonly Stack<FolderTile> pool = new();
     private readonly IShellIconService icons;
     private IReadOnlyList<DirectoryEntry> entries = [];
+    private IReadOnlyDictionary<string, FolderEntryLabel> labels = FolderEntryLabels.Empty;
     private FolderPanelPlacement placement;
     private long generation;
     private bool isList;
@@ -59,9 +61,11 @@ internal sealed class FolderViewport : ScrollViewer
         RenderRows();
     }
 
-    internal void SetModel(IReadOnlyList<DirectoryEntry> items, FolderPanelPlacement layout, bool list, long version, string? selectedId)
+    internal void SetModel(IReadOnlyList<DirectoryEntry> items, IReadOnlyDictionary<string, FolderEntryLabel> displayLabels,
+        FolderPanelPlacement layout, bool list, long version, string? selectedId)
     {
         entries = items;
+        labels = displayLabels;
         placement = layout;
         generation = version;
         isList = list;
@@ -75,6 +79,7 @@ internal sealed class FolderViewport : ScrollViewer
     {
         pressed = null;
         entries = [];
+        labels = FolderEntryLabels.Empty;
         foreach (var position in active.Keys.ToArray())
             Recycle(position);
         IconsRequested = 0;
@@ -133,6 +138,8 @@ internal sealed class FolderViewport : ScrollViewer
 
     internal DirectoryEntry? EntryAt(int index) => active.TryGetValue(index, out var tile) ? tile.Entry : null;
 
+    internal FolderEntryLabel? LabelAt(int index) => active.TryGetValue(index, out var tile) ? tile.Label : null;
+
     private void RenderRows()
     {
         if (renderingPaused || pressed is not null || placement.Columns < 1 || placement.RowHeight <= 0 || ViewportHeight <= 0)
@@ -162,7 +169,8 @@ internal sealed class FolderViewport : ScrollViewer
             tile.Height = placement.RowHeight - verticalGap;
             Canvas.SetLeft(tile, padding + (index % placement.Columns) * width + horizontalGap / 2);
             Canvas.SetTop(tile, (index / placement.Columns) * placement.RowHeight + verticalGap / 2);
-            tile.Bind(item, isList, generation, placement.Scale, placement.IconSize, item.Source.StableId == selection);
+            tile.Bind(item, labels[item.Source.StableId], isList, generation, placement.Scale, placement.IconSize,
+                item.Source.StableId == selection);
         }
         PeakContainerCount = Math.Max(PeakContainerCount, active.Count);
         if (needsReadySignal && active.Count > 0)
@@ -275,10 +283,13 @@ internal sealed class FolderTile : Button
     private readonly TextBlock placeholder = new() { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
         HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock label = new() { TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 17, LineStackingStrategy = LineStackingStrategy.BlockLineHeight };
+    private readonly TextBlock extension = new() { FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis,
+        VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
     private readonly TextBlock enter = new() { Text = "›", FontSize = 17, Margin = new Thickness(5, 0, 0, 0),
         VerticalAlignment = VerticalAlignment.Center };
     private readonly Grid content = new();
     private readonly Grid imageHost = new();
+    private readonly DockPanel caption = new();
     private CancellationTokenSource? iconCancellation;
     private long generation;
     private int pixelSize;
@@ -299,20 +310,25 @@ internal sealed class FolderTile : Button
         Padding = new Thickness(5);
         imageHost.Children.Add(placeholder);
         imageHost.Children.Add(icon);
+        extension.SetResourceReference(TextBlock.ForegroundProperty, FolderPanelWindow.MutedColor);
+        caption.Children.Add(extension);
+        caption.Children.Add(label);
         content.Children.Add(imageHost);
-        content.Children.Add(label);
+        content.Children.Add(caption);
         content.Children.Add(enter);
         SetResourceReference(StyleProperty, FolderPanelWindow.TileStyle);
         SetResourceReference(ForegroundProperty, FolderPanelWindow.ForegroundColor);
     }
 
     internal DirectoryEntry? Entry { get; private set; }
+    internal FolderEntryLabel Label => new(label.Text, extension.Visibility == Visibility.Visible ? extension.Text : null);
 
-    internal void Bind(DirectoryEntry entry, bool listMode, long version, double scale, double logicalSize, bool selected)
+    internal void Bind(DirectoryEntry entry, FolderEntryLabel displayLabel, bool listMode, long version, double scale,
+        double logicalSize, bool selected)
     {
         SetSelected(selected);
         var size = Math.Max(16, (int)Math.Round(logicalSize * scale));
-        if (Entry == entry && generation == version && pixelSize == size && list == listMode && iconSize == logicalSize)
+        if (Entry == entry && Label == displayLabel && generation == version && pixelSize == size && list == listMode && iconSize == logicalSize)
             return;
         Unbind();
         Entry = entry;
@@ -320,8 +336,10 @@ internal sealed class FolderTile : Button
         pixelSize = size;
         if (list != listMode || iconSize != logicalSize)
             LayoutTile(listMode, logicalSize);
-        label.Text = entry.DisplayName;
-        AutomationProperties.SetName(this, entry.DisplayName);
+        label.Text = displayLabel.Title;
+        extension.Text = displayLabel.Extension ?? "";
+        extension.Visibility = displayLabel.Extension is null ? Visibility.Collapsed : Visibility.Visible;
+        AutomationProperties.SetName(this, displayLabel.Extension is null ? displayLabel.Title : $"{displayLabel.Title} ({displayLabel.Extension})");
         placeholder.Text = entry.Kind == DockItemKind.Folder ? "\uE8B7" : "\uE8A5";
         enter.Visibility = entry.Kind == DockItemKind.Folder ? Visibility.Visible : Visibility.Collapsed;
         iconCancellation = new();
@@ -363,12 +381,17 @@ internal sealed class FolderTile : Button
         label.TextWrapping = listMode ? TextWrapping.NoWrap : TextWrapping.Wrap;
         label.TextAlignment = listMode ? TextAlignment.Left : TextAlignment.Center;
         label.VerticalAlignment = listMode ? VerticalAlignment.Center : VerticalAlignment.Top;
-        label.MaxHeight = listMode ? 20 : 34;
+        caption.MaxHeight = listMode ? 20 : 34;
+        caption.VerticalAlignment = listMode ? VerticalAlignment.Center : VerticalAlignment.Top;
+        DockPanel.SetDock(extension, listMode ? WpfDock.Right : WpfDock.Bottom);
+        extension.Margin = listMode ? new Thickness(8, 0, 2, 0) : new Thickness(0);
+        extension.MaxWidth = listMode ? 64 : double.PositiveInfinity;
+        extension.TextAlignment = listMode ? TextAlignment.Right : TextAlignment.Center;
         Grid.SetRow(imageHost, 0);
-        Grid.SetRow(label, listMode ? 0 : 1);
+        Grid.SetRow(caption, listMode ? 0 : 1);
         Grid.SetRow(enter, 0);
         Grid.SetColumn(imageHost, 0);
-        Grid.SetColumn(label, listMode ? 1 : 0);
+        Grid.SetColumn(caption, listMode ? 1 : 0);
         Grid.SetColumn(enter, listMode ? 2 : 0);
         if (listMode)
         {

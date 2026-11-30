@@ -46,8 +46,9 @@
         </Style>
     </Window.Resources>
     <Grid>
-        <Border x:Name="Bar" Background="{DynamicResource DockBackground}" AllowDrop="True"
-                CornerRadius="8" Padding="6" BorderThickness="1" BorderBrush="{DynamicResource DockBorder}">
+        <Border x:Name="Backplate" Background="{DynamicResource DockBackground}" CornerRadius="8"
+                BorderThickness="1" BorderBrush="{DynamicResource DockBorder}" IsHitTestVisible="False"/>
+        <Border x:Name="Bar" Background="Transparent" AllowDrop="True" Padding="7">
             <DockPanel>
                 <Border x:Name="DragGrip" Width="18" Background="#01000000" Cursor="SizeAll"
                         AutomationProperties.Name="拖动 Dock" Visibility="Collapsed">

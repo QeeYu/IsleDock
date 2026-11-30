@@ -338,7 +338,7 @@ internal sealed partial class DockSettingsSurface
             value => Change(layout => layout with { IconSpacing = value })));
         appearance.Children.Add(Range("Dock 背景不透明度", 0, 100, draft.Layout.BackgroundOpacity * 100, "%",
             value => Change(layout => layout with { BackgroundOpacity = value / 100 })));
-        appearance.Children.Add(Range("悬停放大", 100, 200, draft.Layout.Magnification * 100, "%",
+        appearance.Children.Add(Range("悬停放大", 100, 200, Math.Min(draft.Layout.Magnification * 100, 200), "%",
             value => Change(layout => layout with { Magnification = value / 100 })));
         appearance.Children.Add(ControlRow("主题", Options("主题", new[] { new Option<DockTheme>(DockTheme.System, "跟随系统"), new(DockTheme.Light, "浅色"), new(DockTheme.Dark, "深色") },
             draft.Layout.Theme, value => Change(layout => layout with { Theme = value }))));
@@ -359,7 +359,7 @@ internal sealed partial class DockSettingsSurface
             value => Change(layout => layout with { PositionLocked = value })));
         placement.Children.Add(Range("沿边位置", 0, 100, draft.Layout.AnchorFraction * 100, "%",
             value => Change(layout => layout with { AnchorFraction = value / 100 })));
-        placement.Children.Add(Range("离边偏移", 0, 200, draft.Layout.EdgeOffset, "DIP",
+        placement.Children.Add(Range("离边距离", 0, 200, draft.Layout.EdgeOffset, "DIP",
             value => Change(layout => layout with { EdgeOffset = value })));
         placement.Children.Add(Check("避开 Windows 任务栏保留区域", draft.Layout.RespectWorkArea,
             value => Change(layout => layout with { RespectWorkArea = value })));
@@ -444,6 +444,8 @@ internal sealed partial class DockSettingsSurface
             value => ChangeLayout(layout => layout with { FolderPanelIconSize = value })));
         icons.Children.Add(Range("面板图标间距", 0, 24, draft.Layout.FolderPanelIconSpacing, "DIP",
             value => ChangeLayout(layout => layout with { FolderPanelIconSpacing = value })));
+        icons.Children.Add(Range("面板与 Dock 的距离", 0, 24, draft.Layout.FolderPanelGap, "DIP",
+            value => ChangeLayout(layout => layout with { FolderPanelGap = value })));
         page.Children.Add(Card(icons));
         var timing = Column();
         timing.Children.Add(Text("悬停与收起", 17, heading: true));

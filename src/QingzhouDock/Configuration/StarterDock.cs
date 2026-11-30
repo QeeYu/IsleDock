@@ -12,7 +12,7 @@ internal static class StarterDock
         string? downloads = DownloadsPath();
         return new()
         {
-            Layout = new(BackgroundOpacity: 0, IconSpacing: 8, Magnification: 1.25),
+            Layout = new(BackgroundOpacity: 0),
             Items = downloads is null ? [ThisPc, RecycleBin] :
                 [ThisPc, new(new Guid("26dc48bb-d2f7-4d27-bd03-8291a566c56a"), "下载", DockItemKind.Folder,
                     new(DockSourceKind.FileSystem, downloads), new(DockLaunchKind.ShellItem, downloads),

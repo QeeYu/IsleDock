@@ -21,7 +21,7 @@ internal sealed partial class FolderPanelWindow : Window
     private const string SurfaceColor = "FolderPanelSurface";
     private const string ControlColor = "FolderPanelControl";
     private const string BorderColor = "FolderPanelBorder";
-    private const string MutedColor = "FolderPanelMutedText";
+    internal const string MutedColor = "FolderPanelMutedText";
     private const string HoverColor = "FolderPanelHover";
     private const string PressColor = "FolderPanelPressed";
     private const string AccentColor = "FolderPanelAccent";
@@ -77,6 +77,7 @@ internal sealed partial class FolderPanelWindow : Window
         AutomationProperties.SetName(Search, "筛选当前文件夹");
         placeholder.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
         status.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
+        empty.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
         status.MouseEnter += (_, _) => ScheduleHint(status.Text);
         status.MouseLeave += (_, _) => ScheduleHint(null);
 
@@ -110,6 +111,8 @@ internal sealed partial class FolderPanelWindow : Window
     internal TextBox Search { get; }
     internal bool IsSearchVisible => searchRow.Height.Value > 0;
     internal bool IsStatusVisible => statusRow.Height.Value > 0;
+    internal string EmptyMessage => empty.Text;
+    internal bool IsPointerOverBreadcrumbMenu => ancestorChoices.IsMouseOver;
     internal bool IsOpeningAnimated => openingClock is not null;
     internal void FocusSearchEntry() => (IsSearchVisible ? (Control)Search : openSearch).Focus();
     internal nint Handle => new WindowInteropHelper(this).Handle;

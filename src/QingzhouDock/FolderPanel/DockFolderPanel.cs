@@ -14,6 +14,7 @@ namespace QingzhouDock.FolderPanel;
 internal sealed class DockFolderPanel : IFolderPanel
 {
     private const int PersistentSearchThreshold = 8;
+    private static readonly TimeSpan ReadProgressDelay = TimeSpan.FromMilliseconds(230);
     private readonly FolderPanelContext context;
     private readonly bool attachToDesktop;
     private readonly DockFolderPanel? parentPane;
@@ -27,6 +28,7 @@ internal sealed class DockFolderPanel : IFolderPanel
     private WindowsShellFileActions? fileActions;
     private PanelOutsideClickObserver? outsideObserver;
     private long readGeneration;
+    private long? visibleProgressGeneration;
     private static long menuGeneration;
     private DockFolderPanel? sidePane;
     private long sideGeneration;
@@ -42,6 +44,7 @@ internal sealed class DockFolderPanel : IFolderPanel
     private bool disposed;
     private double configuredIconSize;
     private double configuredItemSpacing;
+    private double configuredDockGap;
     private DockTheme renderedTheme;
 
     internal DockFolderPanel(FolderPanelContext context, bool attachToDesktop = true, DockFolderPanel? parentPane = null)
@@ -87,6 +90,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         renderedTheme = layout.Theme;
         configuredIconSize = layout.FolderPanelIconSize;
         configuredItemSpacing = layout.FolderPanelIconSpacing;
+        configuredDockGap = layout.FolderPanelGap;
         panel.ApplyPalette(renderedTheme);
         panel.Viewport.Reset();
         var identity = rootIdentity ?? ShellIdentity.FromPath(directory);
@@ -105,6 +109,8 @@ internal sealed class DockFolderPanel : IFolderPanel
             }
             panel.AnimateOpening(context.Configuration.Effective.Behavior.ReduceMotion);
         }
+        if (parentPane is null)
+            StartOutsideClickObserver();
         if (request.Activity == DockFolderActivity.Held)
         {
             var focused = panel.SetHeld(true, attachToDesktop);
@@ -190,7 +196,6 @@ internal sealed class DockFolderPanel : IFolderPanel
             window = null;
             ReportState();
         };
-        panel.Activated += (_, _) => Group.StopOutsideClickObserver();
         panel.Deactivated += (_, _) => panel.Dispatcher.BeginInvoke(DispatcherPriority.Background, HandleDeactivated);
         panel.IsKeyboardFocusWithinChanged += (_, e) =>
         {
@@ -199,12 +204,10 @@ internal sealed class DockFolderPanel : IFolderPanel
         };
         panel.PreviewMouseDown += (_, e) =>
         {
-            if (menu is not null)
-                return;
             var otherPane = parentPane ?? sidePane;
-            if (otherPane?.inlineMenu is not null)
+            if (otherPane?.DismissMenusForPointer() == true ||
+                (menu is not null || breadcrumbMenu && !panel.IsPointerOverBreadcrumbMenu) && DismissMenusForPointer())
             {
-                otherPane.DismissFileMenu(restoreFocus: false);
                 e.Handled = true;
                 return;
             }
@@ -255,10 +258,12 @@ internal sealed class DockFolderPanel : IFolderPanel
             renderedTheme = layout.Theme;
             panel.ApplyPalette(renderedTheme);
         }
-        if (configuredIconSize == layout.FolderPanelIconSize && configuredItemSpacing == layout.FolderPanelIconSpacing)
+        var gapChanged = parentPane is null && configuredDockGap != layout.FolderPanelGap;
+        if (configuredIconSize == layout.FolderPanelIconSize && configuredItemSpacing == layout.FolderPanelIconSpacing && !gapChanged)
             return;
         configuredIconSize = layout.FolderPanelIconSize;
         configuredItemSpacing = layout.FolderPanelIconSpacing;
+        configuredDockGap = layout.FolderPanelGap;
         var scroll = panel.Viewport.ReadAnchor();
         var hadFocus = panel.Viewport.HasTileFocus;
         panel.Viewport.PauseRendering();
@@ -312,12 +317,8 @@ internal sealed class DockFolderPanel : IFolderPanel
         }
         if (current is not { Activity: DockFolderActivity.Held } shown || HasKeyboard || sidePane?.HasKeyboard == true || State.IsMenuOpen)
             return;
-        if (keepAcrossActivation)
-        {
-            StartOutsideClickObserver();
-            return;
-        }
-        Close(shown.Generation);
+        if (!keepAcrossActivation)
+            Close(shown.Generation);
     }
 
     private void StartOutsideClickObserver()
@@ -325,14 +326,31 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (outsideObserver is not null || current is not { } shown || window is null)
             return;
         var dispatcher = window.Dispatcher;
-        outsideObserver = new(point => dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        outsideObserver = new(target => dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
         {
-            if (current?.Generation == shown.Generation && placement is { } frame && !HasKeyboard && sidePane?.HasKeyboard != true &&
-                !State.IsMenuOpen && !PanelNative.Contains(frame.Bounds, point) && !PanelNative.Contains(current.Anchor.Bounds, point) &&
-                !(sidePane?.placement is { } side && PanelNative.Contains(side.Bounds, point)))
-                Close(shown.Generation);
+            if (current?.Generation == shown.Generation)
+                HandlePointerDown(target);
         })));
     }
+
+    internal void HandlePointerDown(nint target)
+    {
+        if (current is not { } shown || window is null)
+            return;
+        var child = VisibleSidePane;
+        if (IsWindowInput(target) || child?.IsWindowInput(target) == true)
+            return;
+        if (PanelNative.IsInputFor(target, shown.OwnerHwnd))
+        {
+            DismissMenusForPointer();
+            child?.DismissMenusForPointer();
+            return;
+        }
+        Close(shown.Generation);
+    }
+
+    private bool IsWindowInput(nint target) => window is { IsVisible: true } panel &&
+        (PanelNative.IsInputFor(target, panel.Handle) || menu is not null && PanelNative.IsOwnedBy(target, panel.Handle));
 
     private void StopOutsideClickObserver()
     {
@@ -395,8 +413,8 @@ internal sealed class DockFolderPanel : IFolderPanel
         var calculated = FolderPanelPlacement.Calculate(request.Anchor, area, scale,
             level.HasPublishedItems ? level.Entries.Count : 0, level.IsList, configuredIconSize,
             sidePane: parentPane is not null, searchVisible: searchVisible, preferredSpacing: configuredItemSpacing,
-            statusVisible: window.IsStatusVisible);
-        window!.Viewport.SetModel(level.Matches, calculated, level.IsList, readGeneration, level.Selection);
+            statusVisible: window.IsStatusVisible, dockGap: configuredDockGap);
+        window!.Viewport.SetModel(level.Matches, level.Labels, calculated, level.IsList, readGeneration, level.Selection);
         if (placement != calculated)
         {
             if (!window.MoveTo(calculated, attachToDesktop))
@@ -423,7 +441,22 @@ internal sealed class DockFolderPanel : IFolderPanel
         level.FirstItemMs = null;
         level.CompleteMs = null;
         PresentLevel(level);
+        _ = ShowProgressAfterDelayAsync(level, generation, cancellation.Token);
         _ = ReadAsync(level, generation, cancellation.Token);
+    }
+
+    private async Task ShowProgressAfterDelayAsync(Level level, long generation, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(ReadProgressDelay, token);
+            if (!token.IsCancellationRequested && CurrentLevel == level && generation == readGeneration && level.Status == DirectoryBatchStatus.Items)
+            {
+                visibleProgressGeneration = generation;
+                PresentLevel(level);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private void StopRead()
@@ -543,6 +576,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         });
         // The service can deliver unsorted batches. Assign visible slots once the complete order is known.
         level.HasPublishedItems = true;
+        level.Labels = FolderEntryLabels.Create(level.Entries);
         RebuildFilter(level);
         if (!Reposition())
             return;
@@ -573,8 +607,9 @@ internal sealed class DockFolderPanel : IFolderPanel
             level.Filter.Length > 0 ? $"{level.Matches.Count:N0} / {level.Entries.Count:N0} 项" : null);
         var emptyText = level.Matches.Count > 0 ? null : level.Status switch
         {
+            DirectoryBatchStatus.Items when level.Started == 0 || visibleProgressGeneration != readGeneration => null,
             DirectoryBatchStatus.Items when level.Filter.Length > 0 => "仍在查找…",
-            DirectoryBatchStatus.Items when level.Entries.Count > 0 => $"正在读取文件夹…\n已读取 {level.Entries.Count:N0} 项",
+            DirectoryBatchStatus.Items when level.Entries.Count > 0 => $"正在读取文件夹… · 已读取 {level.Entries.Count:N0} 项",
             DirectoryBatchStatus.Items => "正在读取文件夹…",
             DirectoryBatchStatus.Completed when level.Filter.Length > 0 => "没有匹配的项目",
             DirectoryBatchStatus.Completed => "此文件夹为空",
@@ -859,6 +894,22 @@ internal sealed class DockFolderPanel : IFolderPanel
             RestoreKeyboardFocus();
     }
 
+    private bool DismissMenusForPointer()
+    {
+        if (inlineMenu is not null)
+        {
+            DismissFileMenu(restoreFocus: false);
+            return true;
+        }
+        if (!HasOwnMenu)
+            return false;
+        CancelMenu();
+        window!.CloseBreadcrumbMenu();
+        ReportState();
+        SettlePendingSort();
+        return true;
+    }
+
     internal async Task RunFileCommandAsync(FolderFileCommand command)
     {
         if (inlineMenu is not { } selected || current is not { } shown || shown.Generation != selected.PanelGeneration ||
@@ -1134,6 +1185,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         public string Title { get; } = title;
         public List<DirectoryEntry> Entries { get; } = [];
         public List<DirectoryEntry> Matches { get; } = [];
+        public IReadOnlyDictionary<string, FolderEntryLabel> Labels { get; set; } = FolderEntryLabels.Empty;
         public HashSet<string> Identities { get; } = new(StringComparer.Ordinal);
         public string Filter { get; set; } = "";
         public bool SearchRequested { get; set; }
@@ -1158,6 +1210,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         {
             Entries.Clear();
             Matches.Clear();
+            Labels = FolderEntryLabels.Empty;
             Identities.Clear();
             Status = DirectoryBatchStatus.Items;
             PendingSort = false;

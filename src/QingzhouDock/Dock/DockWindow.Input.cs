@@ -3,7 +3,6 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
@@ -38,6 +37,7 @@ internal sealed partial class DockWindow
 
     private void RebuildTiles()
     {
+        ClearPointerMotion(animate: false);
         hover.Stop();
         hoverTile = null;
         loadedIconPixels = 0;
@@ -64,8 +64,6 @@ internal sealed partial class DockWindow
         if (tiles.Count == 0)
         {
             var button = CreateTile(App.String("TraySettings"), "\uE713").Button;
-            button.MouseEnter += (_, _) => SetScale(button, true);
-            button.MouseLeave += (_, _) => SetScale(button, false);
             button.Click += (_, _) => context.ShowSettings();
             Slots.Children.Add(button);
         }
@@ -73,11 +71,10 @@ internal sealed partial class DockWindow
 
     private (Button Button, Image Image) CreateTile(string label, string glyph)
     {
-        var transform = new ScaleTransform(1, 1);
         var icon = new Grid
         {
             IsHitTestVisible = false,
-            RenderTransform = transform,
+            RenderTransform = CreateMotionTransform(),
             RenderTransformOrigin = new Point(0.5, 0.5)
         };
         var placeholder = new TextBlock
@@ -89,6 +86,7 @@ internal sealed partial class DockWindow
         };
         placeholder.SetResourceReference(TextBlock.ForegroundProperty, "DockForeground");
         var image = new Image { Stretch = Stretch.Uniform, Visibility = Visibility.Collapsed };
+        RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
         icon.Children.Add(placeholder);
         icon.Children.Add(image);
 
@@ -96,11 +94,11 @@ internal sealed partial class DockWindow
         {
             Content = icon,
             Style = (Style)FindResource("DockTile"),
-            FocusVisualStyle = null
+            FocusVisualStyle = null,
+            RenderTransform = CreateMotionTransform(),
+            RenderTransformOrigin = new Point(0.5, 0.5)
         };
-        button.PreviewMouseLeftButtonDown += (_, _) => SetScale(button, button.IsMouseOver, pressed: true);
-        button.PreviewMouseLeftButtonUp += (_, _) => SetScale(button, button.IsMouseOver);
-        button.LostMouseCapture += (_, _) => SetScale(button, button.IsMouseOver);
+        button.Click += (_, _) => PlayClickMotion(button);
         button.MouseEnter += (_, _) =>
         {
             labelText = label;
@@ -132,7 +130,6 @@ internal sealed partial class DockWindow
 
     private void OnTileEnter(DockTile tile)
     {
-        SetScale(tile.Button, true);
         if (!CanPreview(tile.Item) || MenuOpen || EditingDock || folderRequest?.Activity == DockFolderActivity.Held ||
             folderRequest?.Item.Id == tile.Item.Id)
             return;
@@ -143,40 +140,11 @@ internal sealed partial class DockWindow
 
     private void OnTileLeave(DockTile tile)
     {
-        SetScale(tile.Button, false);
         if (ReferenceEquals(hoverTile, tile))
         {
             hover.Stop();
             hoverTile = null;
         }
-    }
-
-    private void SetScale(Button button, bool magnify, bool pressed = false)
-    {
-        if (button.Content is not FrameworkElement { RenderTransform: ScaleTransform transform })
-            return;
-
-        double target = magnify ? Math.Clamp(effective.Layout.Magnification, 1, 3) : 1;
-        if (pressed)
-            target *= 0.92;
-        Panel.SetZIndex(button, magnify ? 1 : 0);
-        if (effective.Behavior.ReduceMotion || !SystemParameters.ClientAreaAnimation)
-        {
-            transform.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            transform.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-            transform.ScaleX = transform.ScaleY = target;
-            return;
-        }
-
-        var animation = new DoubleAnimation(transform.ScaleX, target,
-            TimeSpan.FromMilliseconds(pressed ? 85 : magnify ? 155 : 190))
-        {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-            FillBehavior = FillBehavior.Stop
-        };
-        transform.ScaleX = transform.ScaleY = target;
-        transform.BeginAnimation(ScaleTransform.ScaleXProperty, animation);
-        transform.BeginAnimation(ScaleTransform.ScaleYProperty, animation);
     }
 
     private bool CanPreview(DockItem item) => effective.Behavior.HoverFolderPreview && OpensPanel(item);
@@ -218,6 +186,7 @@ internal sealed partial class DockWindow
             return;
 
         e.Handled = true;
+        PlayClickMotion(tile.Button);
         await OnTileClick(tile, ShellLaunchMode.NewWindow);
     }
 
@@ -383,9 +352,13 @@ internal sealed partial class DockWindow
 
         expanded = value;
         Bar.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+        Backplate.Visibility = Bar.Visibility;
         EdgeSensor.Visibility = value ? Visibility.Collapsed : Visibility.Visible;
         if (!value)
+        {
+            ClearPointerMotion(animate: false);
             HideNotice();
+        }
         QueueDisplayUpdate();
     }
 
@@ -506,7 +479,8 @@ internal sealed partial class DockWindow
 
     private void RequestIcons(uint dpi)
     {
-        int pixels = Math.Clamp((int)Math.Ceiling(iconSize * dpi / 96), 16, 512);
+        double maximumDisplaySize = iconSize * (MotionEnabled ? MotionMagnification * DockPointerMotion.ClickScale : 1);
+        int pixels = Math.Clamp((int)Math.Ceiling(maximumDisplaySize * dpi / 96), 16, 512);
         if (pixels == loadedIconPixels)
             return;
 
