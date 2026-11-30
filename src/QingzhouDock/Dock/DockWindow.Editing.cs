@@ -7,6 +7,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using QingzhouDock.Configuration;
+using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
 using QingzhouDock.Shell;
 
@@ -16,7 +17,7 @@ internal sealed partial class DockWindow
 {
     private const double GripSize = 18;
     private ContextMenu? dockMenu;
-    private DockWindows.MouseDownWatch? dockMenuMouseWatch;
+    private WindowsMouseDownWatch? dockMenuMouseWatch;
     private bool nativeDockMenuOpen;
     private PositionDrag? positionDrag;
     private (double AnchorFraction, double EdgeOffset)? positionDraft;
@@ -145,7 +146,7 @@ internal sealed partial class DockWindow
         menu.Opened += (_, _) =>
         {
             if (ReferenceEquals(dockMenu, menu) && menu.IsOpen)
-                dockMenuMouseWatch = new DockWindows.MouseDownWatch(point =>
+                dockMenuMouseWatch = new WindowsMouseDownWatch(point =>
                     Dispatcher.BeginInvoke(DispatcherPriority.Input, () => DismissDockMenuAtPoint(menu, point)));
         };
         menu.Closed += (_, _) =>
@@ -178,7 +179,7 @@ internal sealed partial class DockWindow
                 menu.Items.Add(DockCommand("在资源管理器中打开文件夹", async (_, _) => await Launch(tile, ShellLaunchMode.Open)));
             menu.Items.Add(new Separator());
 
-            menu.Items.Add(DockCommand("更换图标…", (_, _) =>
+            menu.Items.Add(DockCommand("图标与大小…", (_, _) =>
             {
                 if (context.EditItem is { } editItem)
                     editItem(item.Id);
@@ -214,7 +215,7 @@ internal sealed partial class DockWindow
 
     private void DismissDockMenuAtPoint(ContextMenu menu, ScreenPixelPoint point)
     {
-        if (!ReferenceEquals(dockMenu, menu) || !menu.IsOpen || ContainsMenuWindow(menu, DockWindows.WindowUnderPoint(point)))
+        if (!ReferenceEquals(dockMenu, menu) || !menu.IsOpen || ContainsMenuWindow(menu, WindowsMouseDownWatch.WindowAt(point)))
             return;
 
         CloseDockMenu();
@@ -256,6 +257,10 @@ internal sealed partial class DockWindow
         long generation = ++nextLaunchGeneration;
         try
         {
+            // Let the WPF popup release its input menu mode before activating the native menu owner.
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            if (disposed || nativeWindow == 0)
+                return;
             var result = await commands.ShowMoreOptionsAsync(new ShellMenuRequest(nativeWindow, identity, position, generation),
                 cancellationToken);
             if (!disposed && result.Generation == generation && result.Status is ShellMenuStatus.Unavailable or ShellMenuStatus.Failed)

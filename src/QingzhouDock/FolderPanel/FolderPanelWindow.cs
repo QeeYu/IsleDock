@@ -6,6 +6,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Threading;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
 using WpfDock = System.Windows.Controls.Dock;
@@ -42,6 +43,7 @@ internal sealed partial class FolderPanelWindow : Window
         Padding = new Thickness(4), Visibility = Visibility.Collapsed };
     private Border? searchField;
     private AnimationClock? openingClock;
+    private DispatcherOperation? pendingReveal;
     private bool waitingToReveal;
     private bool animateReveal;
     private bool attachedToDesktop;
@@ -104,53 +106,61 @@ internal sealed partial class FolderPanelWindow : Window
     internal void FocusSearchEntry() => (IsSearchVisible ? (Control)Search : openSearch).Focus();
     internal nint Handle => new WindowInteropHelper(this).Handle;
 
+    internal void WarmUp()
+    {
+        new WindowInteropHelper(this).EnsureHandle();
+        surface.Measure(new Size(240, 140));
+    }
+
     internal void PrepareOpening(bool reduceMotion)
     {
         StopOpeningAnimation();
         waitingToReveal = true;
         animateReveal = !reduceMotion && SystemParameters.ClientAreaAnimation;
-        surface.Opacity = 0;
+        surface.Opacity = animateReveal ? 0 : 1;
     }
 
     internal void RevealOpening()
     {
         if (!waitingToReveal)
             return;
-        waitingToReveal = false;
-        if (animateReveal)
+        if (!animateReveal)
         {
-            var transition = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150), FillBehavior.Stop)
+            StopOpeningAnimation();
+            return;
+        }
+        // Keep the base opacity at zero until the laid-out visual starts its fade.
+        pendingReveal = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            pendingReveal = null;
+            waitingToReveal = false;
+            var transition = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))
             {
                 EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
             };
             openingClock = transition.CreateClock();
             openingClock.Completed += OpeningCompleted;
             surface.ApplyAnimationClock(OpacityProperty, openingClock);
-        }
-        surface.Opacity = 1;
+        }));
     }
 
     private void OpeningCompleted(object? sender, EventArgs e) => StopOpeningAnimation();
 
-    internal void DisableOpeningMotion()
-    {
-        if (waitingToReveal)
-            animateReveal = false;
-        else
-            StopOpeningAnimation();
-    }
+    internal void DisableOpeningMotion() => StopOpeningAnimation();
 
     internal void StopOpeningAnimation()
     {
         waitingToReveal = false;
         animateReveal = false;
+        pendingReveal?.Abort();
+        pendingReveal = null;
+        surface.Opacity = 1;
         if (openingClock is not null)
         {
             openingClock.Completed -= OpeningCompleted;
             openingClock = null;
             surface.ApplyAnimationClock(OpacityProperty, null);
         }
-        surface.Opacity = 1;
     }
 
     internal bool MoveTo(FolderPanelPlacement placement, bool attachToDesktop, bool raise = false)

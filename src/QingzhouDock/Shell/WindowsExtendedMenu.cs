@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows.Interop;
+using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
 
 namespace QingzhouDock.Shell;
@@ -14,7 +15,8 @@ internal static class WindowsExtendedMenu
     private const uint CancelMode = 0x001F;
     private const uint ReturnCommandAndAllowRightButton = 0x0102;
 
-    internal static ShellMenuResult Show(ShellMenuRequest request, CancellationToken cancellationToken)
+    internal static ShellMenuResult Show(ShellMenuRequest request, CancellationToken cancellationToken,
+        Action tracking, Action invoking)
     {
         nint id = 0;
         nint popup = 0;
@@ -30,7 +32,7 @@ internal static class WindowsExtendedMenu
         };
         using var host = new HwndSource(parameters);
         nint owner = host.Handle;
-        var previous = GetForegroundWindow();
+        nint previous = 0;
         bool invoked = false;
         try
         {
@@ -58,13 +60,10 @@ internal static class WindowsExtendedMenu
             host.AddHook(hook);
             try
             {
-                using var cancellation = cancellationToken.Register(() => PostMessageW(owner, CancelMode, 0, 0));
                 cancellationToken.ThrowIfCancellationRequested();
+                previous = GetForegroundWindow();
                 ShowWindow(owner, 4);
-                SetForegroundWindow(owner);
-                uint command = TrackPopupMenuEx(popup, ReturnCommandAndAllowRightButton,
-                    request.Position.X, request.Position.Y, owner, 0);
-                _ = PostMessageW(owner, 0, 0, 0);
+                uint command = Track(popup, owner, request.Position, cancellationToken, tracking);
                 if (cancellationToken.IsCancellationRequested || command < FirstCommand || command > LastCommand)
                     return new(request.Generation, ShellMenuStatus.Canceled);
 
@@ -75,6 +74,7 @@ internal static class WindowsExtendedMenu
                     Verb = (nint)(command - FirstCommand),
                     Show = 1
                 };
+                invoking();
                 context.InvokeCommand(invocation);
                 invoked = true;
                 return new(request.Generation, ShellMenuStatus.CommandDispatched);
@@ -90,6 +90,28 @@ internal static class WindowsExtendedMenu
             if (!invoked && previous != 0 && GetForegroundWindow() == owner)
                 SetForegroundWindow(previous);
         }
+    }
+
+    private static uint Track(nint popup, nint owner, ScreenPixelPoint position, CancellationToken cancellationToken,
+        Action tracking)
+    {
+        SetForegroundWindow(owner);
+        uint ownerThread = GetWindowThreadProcessId(owner, out _);
+        // A non-activating Dock click can leave the foreground with another app. In that case Win32
+        // can show the menu without dismissing it on outside clicks. Keep those clicks unhandled.
+        using var outsideClick = GetForegroundWindow() == owner ? null : new WindowsMouseDownWatch(point =>
+        {
+            if (GetWindowThreadProcessId(WindowsMouseDownWatch.WindowAt(point), out _) != ownerThread)
+                PostMessageW(owner, CancelMode, 0, 0);
+        });
+        if (outsideClick is { IsActive: false })
+            return 0;
+        using var cancellation = cancellationToken.Register(() => PostMessageW(owner, CancelMode, 0, 0));
+        cancellationToken.ThrowIfCancellationRequested();
+        tracking();
+        uint command = TrackPopupMenuEx(popup, ReturnCommandAndAllowRightButton, position.X, position.Y, owner, 0);
+        _ = PostMessageW(owner, 0, 0, 0);
+        return command;
     }
 
     private static nint Forward(IContextMenu context, int message, nint wParam, nint lParam, ref bool handled)
@@ -182,6 +204,8 @@ internal static class WindowsExtendedMenu
     private static extern bool SetForegroundWindow(nint window);
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool IsWindow(nint window);
     [DllImport("user32.dll", ExactSpelling = true)]

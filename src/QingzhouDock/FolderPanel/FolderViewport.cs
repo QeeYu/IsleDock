@@ -118,12 +118,19 @@ internal sealed class FolderViewport : ScrollViewer
         if (ensureVisible)
         {
             var top = (index / placement.Columns) * placement.RowHeight;
-            if (top < VerticalOffset)
-                ScrollToVerticalOffset(top);
-            else if (top + placement.RowHeight > VerticalOffset + ViewportHeight)
-                ScrollToVerticalOffset(top + placement.RowHeight - ViewportHeight);
-            UpdateLayout();
-            RenderRows();
+            var currentOffset = VerticalOffset;
+            var offset = currentOffset;
+            if (top < currentOffset)
+                offset = top;
+            else if (top + placement.RowHeight > currentOffset + ViewportHeight)
+                offset = top + placement.RowHeight - ViewportHeight;
+            if (offset != currentOffset)
+                ScrollToVerticalOffset(offset);
+            if (offset != currentOffset || !active.ContainsKey(index))
+            {
+                UpdateLayout();
+                RenderRows();
+            }
         }
         return active.TryGetValue(index, out var tile) && tile.Focus();
     }
@@ -410,13 +417,19 @@ internal sealed class FolderTile : Button
     {
         try
         {
-            var result = await icons.GetIconAsync(new(entry.Source, size, version), token);
-            if (!token.IsCancellationRequested && Entry == entry && generation == result.Generation &&
-                result.StableId == entry.Source.StableId && result is { Status: ShellIconStatus.Loaded, Image: { } image })
+            var result = await icons.GetIconAsync(new(entry.Source, size, version), token).ConfigureAwait(false);
+            if (result is not { Status: ShellIconStatus.Loaded, Image: { } image })
+                return;
+            // A burst of ready icons must not preempt the panel's layout and animation frames.
+            await Dispatcher.InvokeAsync(() =>
             {
-                icon.Source = image;
-                placeholder.Visibility = Visibility.Collapsed;
-            }
+                if (!token.IsCancellationRequested && Entry == entry && generation == result.Generation &&
+                    result.StableId == entry.Source.StableId)
+                {
+                    icon.Source = image;
+                    placeholder.Visibility = Visibility.Collapsed;
+                }
+            }, DispatcherPriority.Background, token).Task.ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception exception) { System.Diagnostics.Debug.WriteLine(exception); }

@@ -40,8 +40,9 @@ internal sealed partial class DockWindow
         ClearPointerMotion(animate: false);
         hover.Stop();
         hoverTile = null;
-        loadedIconPixels = 0;
         iconRequests?.Cancel();
+        iconRequests?.Dispose();
+        iconRequests = null;
         HideNotice();
         Slots.Children.Clear();
         tiles.Clear();
@@ -342,7 +343,7 @@ internal sealed partial class DockWindow
             return;
         }
 
-        double change = -e.Delta / 120.0 * (slotSize + spacing);
+        double change = -e.Delta / 120.0 * (iconSize + 6 + spacing);
         if (DockGeometry.Horizontal(effective.Layout.Edge) && Viewport.ScrollableWidth > 0)
         {
             Viewport.ScrollToHorizontalOffset(Viewport.HorizontalOffset + change);
@@ -443,18 +444,21 @@ internal sealed partial class DockWindow
 
     private void RequestIcons(uint dpi)
     {
-        double maximumDisplaySize = iconSize * (MotionEnabled ? MotionMagnification : 1);
-        int pixels = Math.Clamp((int)Math.Ceiling(maximumDisplaySize * dpi / 96), 16, 512);
-        if (pixels == loadedIconPixels)
+        double scale = (MotionEnabled ? MotionMagnification : 1) * dpi / 96;
+        if (!iconSizesDirty && scale == iconRequestScale)
             return;
-
-        loadedIconPixels = pixels;
-        iconRequests?.Cancel();
-        iconRequests?.Dispose();
-        iconRequests = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-        long generation = ++iconGeneration;
+        iconSizesDirty = false;
+        iconRequestScale = scale;
         foreach (DockTile tile in tiles.Values)
-            _ = LoadIcon(tile, pixels, generation, iconRequests.Token);
+        {
+            int pixels = Math.Clamp((int)Math.Ceiling(tile.Item.ResolveIconSize(effective.Layout) * scale), 16, 512);
+            if (pixels == tile.RequestedIconPixels)
+                continue;
+            tile.RequestedIconPixels = pixels;
+            tile.IconGeneration = ++iconGeneration;
+            iconRequests ??= CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            _ = LoadIcon(tile, pixels, tile.IconGeneration, iconRequests.Token);
+        }
     }
 
     private async Task LoadIcon(DockTile tile, int pixels, long generation, CancellationToken cancellationToken)
@@ -464,7 +468,7 @@ internal sealed partial class DockWindow
             ShellSourceIdentity identity = Identity(tile.Item);
             ShellIconResult result = await context.Icons.GetIconAsync(
                 new ShellIconRequest(identity, pixels, generation, tile.Item.Icon), cancellationToken);
-            if (cancellationToken.IsCancellationRequested || result.Generation != iconGeneration ||
+            if (cancellationToken.IsCancellationRequested || generation != tile.IconGeneration || result.Generation != generation ||
                 result.StableId != identity.StableId || result is not { Status: ShellIconStatus.Loaded, Image: not null } ||
                 tile.Image.Parent is not Grid icon || icon.Children[0] is not TextBlock glyph)
                 return;
@@ -480,7 +484,14 @@ internal sealed partial class DockWindow
     private static ShellSourceIdentity Identity(DockItem item) => new(item.Id.ToString("D"),
         item.Source.Kind == DockSourceKind.FileSystem ? item.Source.Path : null, item.Source.KnownLocation);
 
-    private sealed record DockTile(DockItem Item, Button Button, Image Image);
+    private sealed class DockTile(DockItem item, Button button, Image image)
+    {
+        internal DockItem Item { get; set; } = item;
+        internal Button Button { get; } = button;
+        internal Image Image { get; } = image;
+        internal int RequestedIconPixels { get; set; }
+        internal long IconGeneration { get; set; }
+    }
 
     private sealed class DockTileButton : Button
     {

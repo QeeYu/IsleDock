@@ -25,7 +25,7 @@ internal sealed partial class DockWindow
 
     private void UpdatePointerMotion(Point position)
     {
-        if (!MotionEnabled || EditingDock || MenuOpen || Slots.Children.Count == 0)
+        if (!MotionEnabled || EditingDock || MenuOpen || slotCenters.Length == 0 || slotCenters.Length != Slots.Children.Count)
         {
             ClearPointerMotion(animate: false);
             return;
@@ -36,25 +36,24 @@ internal sealed partial class DockWindow
         if (Math.Abs(axis - lastPointerAxis) < 0.15)
             return;
         lastPointerAxis = axis;
-        double pitch = slotSize + spacing;
-        double pointer = Math.Clamp((axis - slotSize / 2) / pitch, 0, Slots.Children.Count - 1);
+        double pointer = DockPointerMotion.Position(axis, slotCenters);
         double offset = horizontal ? Viewport.HorizontalOffset : Viewport.VerticalOffset;
         double visibleLength = horizontal ? Viewport.ViewportWidth : Viewport.ViewportHeight;
-        int buffer = (int)Math.Ceiling(iconClearance / pitch) + 2;
-        int first = Math.Clamp((int)Math.Floor((offset - iconClearance) / pitch) - buffer, 0, Slots.Children.Count - 1);
-        int last = Math.Clamp((int)Math.Ceiling((offset + visibleLength) / pitch) + buffer, first, Slots.Children.Count - 1);
+        int first = Math.Max(0, (int)Math.Floor(DockPointerMotion.Position(offset - 2 * iconClearance, slotCenters)) - 2);
+        int last = Math.Min(slotCenters.Length - 1,
+            (int)Math.Ceiling(DockPointerMotion.Position(offset + visibleLength + iconClearance, slotCenters)) + 2);
         bool entering = firstAnimatedSlot < 0;
         for (int index = firstAnimatedSlot; index >= 0 && index <= lastAnimatedSlot; index++)
             if (index < first || index > last)
                 ApplyPointerTransform((Button)Slots.Children[index], 1, 0, 0, 0);
 
-        double growth = slotSize * (MotionMagnification - 1);
+        double growthFactor = MotionMagnification - 1;
         for (int index = first; index <= last; index++)
         {
             double weight = DockPointerMotion.Weight(pointer, index);
-            double scale = 1 + (MotionMagnification - 1) * weight;
-            double tangential = DockPointerMotion.Shift(pointer, index, Slots.Children.Count, growth);
-            double lift = weight * (growth / 2 + DockPointerMotion.HoverLift);
+            double scale = 1 + growthFactor * weight;
+            double tangential = DockPointerMotion.Shift(pointer, index, slotSizes, growthFactor);
+            double lift = weight * (slotSizes[index] * growthFactor / 2 + DockPointerMotion.HoverLift);
             ApplyPointerTransform((Button)Slots.Children[index], scale, tangential, lift, entering ? 110 : 0);
             Panel.SetZIndex((Button)Slots.Children[index], (int)(weight * 100));
         }

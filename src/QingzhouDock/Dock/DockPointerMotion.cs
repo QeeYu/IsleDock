@@ -12,24 +12,35 @@ internal static class DockPointerMotion
         return distance >= Radius ? 0 : (1 + Math.Cos(Math.PI * distance / Radius)) / 2;
     }
 
-    // Keep the point beneath the cursor stationary as the row expands around it.
-    internal static double Shift(double pointerIndex, int index, int count, double maximumGrowth)
+    internal static double Position(double axis, double[] centers)
     {
-        var left = (int)Math.Floor(pointerIndex);
-        var right = Math.Min(left + 1, count - 1);
-        double fraction = pointerIndex - left;
-        double pivot = GrowthBefore(pointerIndex, left, count) * (1 - fraction) +
-            GrowthBefore(pointerIndex, right, count) * fraction;
-        return maximumGrowth * (GrowthBefore(pointerIndex, index, count) - pivot);
+        int index = Array.BinarySearch(centers, axis);
+        if (index >= 0)
+            return index;
+        int next = ~index;
+        if (next == 0 || next == centers.Length)
+            return Math.Clamp(next, 0, centers.Length - 1);
+        return next - 1 + (axis - centers[next - 1]) / (centers[next] - centers[next - 1]);
     }
 
-    private static double GrowthBefore(double pointerIndex, int index, int count)
+    // Keep the point beneath the cursor stationary as the row expands around it.
+    internal static double Shift(double pointerIndex, int index, double[] sizes, double growthFactor)
+    {
+        var left = (int)Math.Floor(pointerIndex);
+        var right = Math.Min(left + 1, sizes.Length - 1);
+        double fraction = pointerIndex - left;
+        double pivot = GrowthBefore(pointerIndex, left, sizes) * (1 - fraction) +
+            GrowthBefore(pointerIndex, right, sizes) * fraction;
+        return growthFactor * (GrowthBefore(pointerIndex, index, sizes) - pivot);
+    }
+
+    private static double GrowthBefore(double pointerIndex, int index, double[] sizes)
     {
         int start = Math.Max(0, (int)Math.Ceiling(pointerIndex - Radius));
-        int end = Math.Min(index, Math.Min(count - 1, (int)Math.Floor(pointerIndex + Radius)));
+        int end = Math.Min(index, Math.Min(sizes.Length - 1, (int)Math.Floor(pointerIndex + Radius)));
         double growth = 0;
         for (int item = start; item <= end; item++)
-            growth += Weight(pointerIndex, item) * (item == index ? 0.5 : 1);
+            growth += sizes[item] * Weight(pointerIndex, item) * (item == index ? 0.5 : 1);
         return growth;
     }
 

@@ -33,6 +33,8 @@ internal sealed partial class DockWindow : Window, IDockSurface
     private long nextLaunchGeneration;
     private long iconGeneration;
     private CancellationTokenSource? iconRequests;
+    private double iconRequestScale;
+    private bool iconSizesDirty;
     private DockTile? hoverTile;
     private ScreenPixelRect? lastPlacement;
     private bool wantsVisible;
@@ -40,10 +42,12 @@ internal sealed partial class DockWindow : Window, IDockSurface
     private bool displayUpdateQueued;
     private bool disposed;
     private bool closed;
-    private int loadedIconPixels;
     private double iconSize;
-    private double slotSize;
     private double spacing;
+    private double[] slotSizes = [];
+    private double[] slotCenters = [];
+    private double slotRun;
+    private double slotThickness;
     private double iconClearance;
     private double liftClearance;
 
@@ -235,9 +239,8 @@ internal sealed partial class DockWindow : Window, IDockSurface
 
         uint dpi = DockWindows.ReadDpi(nativeWindow);
         ScreenPixelRect area = effective.Layout.RespectWorkArea ? display.WorkArea : display.Bounds;
-        double runLength = 2 * (FramePadding + iconClearance) + slotSize * Slots.Children.Count +
-            spacing * Math.Max(0, Slots.Children.Count - 1) + (effective.Layout.PositionLocked ? 0 : GripSize);
-        double thickness = slotSize + 2 * FramePadding + liftClearance;
+        double runLength = 2 * (FramePadding + iconClearance) + slotRun + (effective.Layout.PositionLocked ? 0 : GripSize);
+        double thickness = slotThickness + 2 * FramePadding + liftClearance;
         var position = positionDraft ?? (effective.Layout.AnchorFraction, effective.Layout.EdgeOffset);
         var placement = DockGeometry.Place(area, effective.Layout.Edge, dpi, runLength, thickness, !expanded,
             position.AnchorFraction, position.EdgeOffset);
@@ -297,9 +300,20 @@ internal sealed partial class DockWindow : Window, IDockSurface
         bool itemsChanged = !previous.Items.SequenceEqual(effective.Items);
         if (itemsChanged)
         {
-            if (folderRequest is { } current && !effective.Items.Contains(current.Item) && !MenuOpen)
-                CloseFolder();
-            RebuildTiles();
+            bool onlySizesChanged = previous.Items.Length == effective.Items.Length &&
+                previous.Items.Zip(effective.Items).All(pair => SameExceptIconSize(pair.First, pair.Second));
+            if (onlySizesChanged)
+            {
+                foreach (DockItem item in effective.Items)
+                    tiles[item.Id].Item = item;
+            }
+            else
+            {
+                if (folderRequest is { } current && !MenuOpen &&
+                    !effective.Items.Any(item => SameExceptIconSize(item, current.Item)))
+                    CloseFolder();
+                RebuildTiles();
+            }
         }
 
         if (itemsChanged || previous.Layout != effective.Layout || previous.Behavior.ReduceMotion != effective.Behavior.ReduceMotion)
@@ -319,12 +333,32 @@ internal sealed partial class DockWindow : Window, IDockSurface
         QueueDisplayUpdate();
     }
 
+    private static bool SameExceptIconSize(DockItem first, DockItem second) =>
+        first == second || first.IconSize != second.IconSize && (first with { IconSize = second.IconSize }) == second;
+
     private void ApplyLayout()
     {
-        iconSize = Math.Clamp(effective.Layout.IconSize, 12, 256);
+        ClearPointerMotion(animate: false);
+        iconSizesDirty = true;
+        iconSize = Math.Clamp(effective.Layout.IconSize, DockItem.MinimumIconSize, DockItem.MaximumIconSize);
         spacing = Math.Clamp(effective.Layout.IconSpacing, 0, 64);
-        slotSize = iconSize + 6;
-        double extra = slotSize * (MotionMagnification - 1);
+        int count = Slots.Children.Count;
+        if (slotSizes.Length != count)
+        {
+            slotSizes = new double[count];
+            slotCenters = new double[count];
+        }
+        slotRun = 0;
+        slotThickness = 0;
+        for (int index = 0; index < count; index++)
+        {
+            double size = (effective.Items.IsEmpty ? iconSize : effective.Items[index].ResolveIconSize(effective.Layout)) + 6;
+            slotSizes[index] = size;
+            slotCenters[index] = slotRun + size / 2;
+            slotRun += size + (index + 1 < count ? spacing : 0);
+            slotThickness = Math.Max(slotThickness, size);
+        }
+        double extra = slotThickness * (MotionMagnification - 1);
         iconClearance = MotionEnabled ? DockPointerMotion.RunClearance(extra) : 0;
         liftClearance = MotionEnabled ? DockPointerMotion.EdgeClearance(extra, MotionMagnification) : 0;
         bool horizontal = DockGeometry.Horizontal(effective.Layout.Edge);
@@ -361,19 +395,19 @@ internal sealed partial class DockWindow : Window, IDockSurface
         for (int index = 0; index < Slots.Children.Count; index++)
         {
             var button = (Button)Slots.Children[index];
-            button.Width = slotSize;
-            button.Height = slotSize;
+            button.Width = button.Height = slotSizes[index];
+            button.HorizontalAlignment = effective.Layout.Edge == DockEdge.Right ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            button.VerticalAlignment = effective.Layout.Edge == DockEdge.Bottom ? VerticalAlignment.Bottom : VerticalAlignment.Top;
             double gap = index + 1 == Slots.Children.Count ? 0 : spacing;
             button.Margin = horizontal ? new Thickness(0, 0, gap, 0) : new Thickness(0, 0, 0, gap);
             if (button.Content is Grid icon)
             {
-                icon.Width = icon.Height = iconSize;
+                icon.Width = icon.Height = slotSizes[index] - 6;
                 icon.Margin = iconMargin;
                 if (icon.Children[0] is TextBlock glyph)
-                    glyph.FontSize = iconSize * 0.72;
+                    glyph.FontSize = icon.Width * 0.72;
             }
         }
-        ClearPointerMotion(animate: false);
         if (Bar.IsMouseOver && IsVisible)
             UpdatePointerMotion(Mouse.GetPosition(Slots));
     }

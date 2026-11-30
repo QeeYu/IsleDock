@@ -1,15 +1,16 @@
 using System.Runtime.InteropServices;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace QingzhouDock.Shell;
 
 internal sealed class WindowsApplicationWindows
 {
     private const int ExtendedStyleIndex = -20;
+    private const int StyleIndex = -16;
     private const int ToolWindow = 0x00000080;
     private const int AppWindow = 0x00040000;
     private const int NoActivate = 0x08000000;
+    private const int Caption = 0x00C00000;
     private const uint RootOwner = 3;
     private const int Minimize = 6;
     private const int Restore = 9;
@@ -32,27 +33,32 @@ internal sealed class WindowsApplicationWindows
 
     private static IEnumerable<string> ReadBrowserSwitches(string? arguments)
     {
+        foreach (var argument in ReadArguments(arguments))
+        {
+            if (argument == "--")
+                yield break;
+            if (argument.StartsWith("--", StringComparison.Ordinal))
+            {
+                int equals = argument.IndexOf('=');
+                yield return (equals < 0 ? argument : argument[..equals]).ToLowerInvariant();
+            }
+        }
+    }
+
+    internal static IEnumerable<string> ReadArguments(string? arguments)
+    {
         if (string.IsNullOrWhiteSpace(arguments))
             yield break;
 
         // The Windows parser treats the first token as the executable name.
-        var values = CommandLineToArgvW("browser.exe " + arguments, out var count);
+        var values = CommandLineToArgvW("application.exe " + arguments, out var count);
         if (values == 0)
             yield break;
 
         try
         {
             for (int index = 1; index < count; index++)
-            {
-                var argument = Marshal.PtrToStringUni(Marshal.ReadIntPtr(values, index * nint.Size))!;
-                if (argument == "--")
-                    yield break;
-                if (argument.StartsWith("--", StringComparison.Ordinal))
-                {
-                    int equals = argument.IndexOf('=');
-                    yield return (equals < 0 ? argument : argument[..equals]).ToLowerInvariant();
-                }
-            }
+                yield return Marshal.PtrToStringUni(Marshal.ReadIntPtr(values, index * nint.Size))!;
         }
         finally
         {
@@ -60,23 +66,22 @@ internal sealed class WindowsApplicationWindows
         }
     }
 
-    internal static bool IsCommandLauncher(string executable, string? arguments) =>
-        !string.IsNullOrWhiteSpace(arguments) && Path.GetFileName(executable).ToLowerInvariant() is
+    internal static bool IsCommandLauncher(string executable) => Path.GetFileName(executable).ToLowerInvariant() is
             "cmd.exe" or "powershell.exe" or "pwsh.exe" or "rundll32.exe" or "wscript.exe" or "cscript.exe" or
-            "msiexec.exe" or "explorer.exe" or "control.exe" or "wt.exe";
+            "msiexec.exe" or "explorer.exe" or "control.exe" or "wt.exe" or "mshta.exe" or "mmc.exe" or
+            "dotnet.exe" or "java.exe" or "javaw.exe" or "python.exe" or "pythonw.exe" or "node.exe" or "electron.exe";
 
-    internal bool TryToggle(string sourceId, string executable, bool chromiumBrowser)
+    internal bool TryToggle(string sourceId, string? executable, string? applicationId, bool chromiumBrowser,
+        Func<string, uint, long, bool>? matchChild = null)
     {
-        var fullPath = Path.GetFullPath(executable);
-        var images = new Dictionary<uint, string?>();
+        var processes = new Dictionary<uint, WindowsApplicationProcesses.Details>();
         var buffer = new StringBuilder(32768);
         var foreground = GetForegroundWindow();
         var active = Match(foreground) ?? Match(GetAncestor(foreground, RootOwner));
         if (active is { } current && GetForegroundWindow() == foreground && !IsIconic(current.Handle))
         {
             Remember(sourceId, current);
-            _ = ShowWindowAsync(current.Handle, Minimize);
-            return true;
+            return ShowWindowAsync(current.Handle, Minimize);
         }
 
         // A cached HWND is only preferred after checking its process again.
@@ -129,23 +134,64 @@ internal sealed class WindowsApplicationWindows
 
             nint styles = GetWindowLongPtr(handle, ExtendedStyleIndex);
             if ((styles & (ToolWindow | NoActivate)) != 0 ||
-                ((styles & AppWindow) == 0 && (GetWindow(handle, 4) != 0 || GetWindowTextLengthW(handle) == 0)))
+                ((styles & AppWindow) == 0 && (GetWindow(handle, 4) != 0 ||
+                    (GetWindowTextLengthW(handle) == 0 && (GetWindowLongPtr(handle, StyleIndex) & Caption) != Caption))))
                 return null;
 
             uint process = ProcessId(handle);
             if (process == 0 || process == (uint)Environment.ProcessId)
                 return null;
-            if (!images.TryGetValue(process, out var image))
+            var details = ReadProcess(process);
+            var matchesImage = executable is not null && details.Image is { } image &&
+                (string.Equals(image, executable, StringComparison.OrdinalIgnoreCase) ||
+                    (string.Equals(Path.GetFileName(image), Path.GetFileName(executable), StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(WindowsApplicationProcesses.CanonicalExecutable(image), executable, StringComparison.OrdinalIgnoreCase)));
+
+            if (chromiumBrowser && GetWindowClass(handle) != "Chrome_WidgetWin_1")
+                return null;
+            if (matchesImage && (applicationId is null || chromiumBrowser))
+                return new(handle, process);
+
+            if (applicationId is not null)
             {
-                image = ReadProcessImage(process, buffer);
-                images.Add(process, image);
+                var windowId = WindowsApplicationProperties.ReadWindowId(handle) ?? details.ApplicationId;
+                if (!string.IsNullOrEmpty(windowId))
+                    return string.Equals(windowId, applicationId, StringComparison.OrdinalIgnoreCase) ? new(handle, process) : null;
+
+                if (GetWindowClass(handle) == "ApplicationFrameWindow" && HasAppFrameChild(handle, process, applicationId))
+                    return new(handle, process);
             }
 
-            if (!string.Equals(image, fullPath, StringComparison.OrdinalIgnoreCase))
-                return null;
-            if (chromiumBrowser && (GetClassNameW(handle, buffer, 64) == 0 || buffer.ToString() != "Chrome_WidgetWin_1"))
-                return null;
-            return new(handle, process);
+            return matchesImage || (details.Image is { } child && matchChild?.Invoke(child, process, details.Started) == true)
+                ? new(handle, process) : null;
+        }
+
+        string? GetWindowClass(nint handle) => GetClassNameW(handle, buffer, 256) > 0 ? buffer.ToString() : null;
+
+        WindowsApplicationProcesses.Details ReadProcess(uint process)
+        {
+            if (!processes.TryGetValue(process, out var details))
+            {
+                details = WindowsApplicationProcesses.Read(process, buffer, withAppId: applicationId is not null);
+                processes.Add(process, details);
+            }
+            return details;
+        }
+
+        bool HasAppFrameChild(nint handle, uint process, string id)
+        {
+            var found = false;
+            _ = EnumChildWindows(handle, (child, _) =>
+            {
+                var childProcess = ProcessId(child);
+                if (childProcess == 0 || childProcess == process ||
+                    !string.Equals(ReadProcess(childProcess).ApplicationId, id, StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                found = true;
+                return false;
+            }, 0);
+            return found;
         }
     }
 
@@ -163,15 +209,6 @@ internal sealed class WindowsApplicationWindows
     {
         _ = GetWindowThreadProcessId(window, out uint process);
         return process;
-    }
-
-    private static string? ReadProcessImage(uint process, StringBuilder buffer)
-    {
-        using var handle = OpenProcess(0x1000, false, process);
-        if (handle.IsInvalid)
-            return null;
-        uint length = (uint)buffer.Capacity;
-        return QueryFullProcessImageNameW(handle, 0, buffer, ref length) ? buffer.ToString() : null;
     }
 
     private readonly record struct Window(nint Handle, uint ProcessId);
@@ -192,6 +229,10 @@ internal sealed class WindowsApplicationWindows
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EnumWindows(EnumWindowCallback callback, nint data);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumChildWindows(nint window, EnumWindowCallback callback, nint data);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetForegroundWindow();
@@ -246,10 +287,4 @@ internal sealed class WindowsApplicationWindows
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern nint LocalFree(nint memory);
 
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint process);
-
-    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, StringBuilder image, ref uint size);
 }

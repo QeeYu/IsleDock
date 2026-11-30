@@ -7,7 +7,9 @@ namespace QingzhouDock.Shell;
 
 internal sealed class WindowsDockShellCommands : IDockShellCommands, IDisposable
 {
+    private static readonly TimeSpan MenuHandlerTimeout = TimeSpan.FromSeconds(5);
     private readonly ShellApartment apartment = new("Dock Shell Commands");
+    private readonly ShellApartment menuApartment = new("Dock Shell Menu");
 
     public bool CanLocate(ShellSourceIdentity source) =>
         ExpandedPath(source.FileSystemPath) is { } path && Path.GetDirectoryName(path) is not null;
@@ -28,12 +30,46 @@ internal sealed class WindowsDockShellCommands : IDockShellCommands, IDisposable
     public async Task<ShellMenuResult> ShowMoreOptionsAsync(
         ShellMenuRequest request, CancellationToken cancellationToken = default)
     {
+        if (!CanShowMoreOptions(request.Source))
+            return new(request.Generation, ShellMenuStatus.Unavailable);
+
+        using var menuCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var tracking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var invoking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var menu = OpenExtendedMenuAsync(request, menuCancellation.Token, tracking, invoking);
         try
         {
-            if (!CanShowMoreOptions(request.Source))
-                return new(request.Generation, ShellMenuStatus.Unavailable);
-            return await apartment.RunAsync(() => WindowsExtendedMenu.Show(request, cancellationToken), cancellationToken)
-                .ConfigureAwait(false);
+            // Bound the wait for Shell extension code. An open menu can remain interactive indefinitely.
+            if (await Task.WhenAny(menu, tracking.Task).WaitAsync(MenuHandlerTimeout, cancellationToken)
+                .ConfigureAwait(false) == menu ||
+                await Task.WhenAny(menu, invoking.Task).WaitAsync(cancellationToken).ConfigureAwait(false) == menu)
+                return await menu.ConfigureAwait(false);
+
+            return await menu.WaitAsync(MenuHandlerTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new(request.Generation, ShellMenuStatus.Canceled);
+        }
+        catch (TimeoutException)
+        {
+            // A verb can already be handling the command in its own modal dialog.
+            return invoking.Task.IsCompleted ? new(request.Generation, ShellMenuStatus.CommandDispatched) :
+                new(request.Generation, ShellMenuStatus.Failed, 1460);
+        }
+        finally
+        {
+            menuCancellation.Cancel();
+        }
+    }
+
+    private async Task<ShellMenuResult> OpenExtendedMenuAsync(ShellMenuRequest request, CancellationToken cancellationToken,
+        TaskCompletionSource tracking, TaskCompletionSource invoking)
+    {
+        try
+        {
+            return await menuApartment.RunAsync(() => WindowsExtendedMenu.Show(request, cancellationToken,
+                () => tracking.TrySetResult(), () => invoking.TrySetResult()), cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -176,5 +212,9 @@ internal sealed class WindowsDockShellCommands : IDockShellCommands, IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ShellExecuteExW(ref ExecuteInfo execute);
 
-    public void Dispose() => apartment.Dispose();
+    public void Dispose()
+    {
+        menuApartment.Dispose();
+        apartment.Dispose();
+    }
 }

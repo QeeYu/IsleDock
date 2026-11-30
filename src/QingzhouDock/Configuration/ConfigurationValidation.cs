@@ -31,6 +31,7 @@ public static class ConfigurationValidation
         item.Id != Guid.Empty && !string.IsNullOrWhiteSpace(item.DisplayName) &&
         Enum.IsDefined(item.Kind) && Enum.IsDefined(item.FolderOpenMode) &&
         (item.Icon is null || !string.IsNullOrWhiteSpace(item.Icon.Path)) &&
+        (item.IconSize is null or (>= DockItem.MinimumIconSize and <= DockItem.MaximumIconSize)) &&
         IsValid(item.Hotkey) && IsValid(source) && IsValid(launch, source);
 
     private static bool IsValid(DockItemSource source) =>

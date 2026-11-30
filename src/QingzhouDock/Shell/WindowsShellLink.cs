@@ -4,7 +4,7 @@ using System.Text;
 
 namespace QingzhouDock.Shell;
 
-internal sealed record WindowsShellLink(string? Target, string? Arguments)
+internal sealed record WindowsShellLink(string? Target, string? Arguments, string? ApplicationId)
 {
     internal static WindowsShellLink Read(string file, bool readArguments)
     {
@@ -26,7 +26,24 @@ internal sealed record WindowsShellLink(string? Target, string? Arguments)
                     arguments = buffer.ToString();
             }
 
-            return new(target, arguments);
+            string? applicationId = null;
+            if (readArguments)
+            {
+                applicationId = WindowsApplicationProperties.ReadId(instance);
+                if (string.IsNullOrEmpty(applicationId) && target is null && link.GetIdList(out var pidl) >= 0)
+                {
+                    try
+                    {
+                        applicationId = WindowsApplicationProperties.ReadAppsFolderId(pidl);
+                    }
+                    finally
+                    {
+                        Marshal.FreeCoTaskMem(pidl);
+                    }
+                }
+            }
+
+            return new(target, arguments, applicationId);
         }
         finally
         {

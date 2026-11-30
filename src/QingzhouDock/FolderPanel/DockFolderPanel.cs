@@ -58,6 +58,16 @@ internal sealed class DockFolderPanel : IFolderPanel
         this.parentPane = parentPane;
     }
 
+    internal void ScheduleWarmUp() => Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+    {
+        if (disposed || window is not null)
+            return;
+        var panel = EnsureWindow();
+        renderedTheme = context.Configuration.Effective.Layout.Theme;
+        panel.ApplyPalette(renderedTheme);
+        panel.WarmUp();
+    }));
+
     public FolderPanelState State { get; private set; } = new(0, false, false, false);
     public event EventHandler? StateChanged;
 
@@ -126,28 +136,45 @@ internal sealed class DockFolderPanel : IFolderPanel
         }
         if (current is null)
             return;
-        if (!panel.IsVisible)
-        {
-            panel.SetHeld(false, UseDesktopLayer);
-            panel.PrepareOpening(context.Configuration.Effective.Behavior.ReduceMotion);
-            panel.Show();
-            if (placement is { } frame && !panel.MoveTo(frame, UseDesktopLayer, raise: request.ExplicitClick))
-            {
-                Close(request.Generation);
-                return;
-            }
-        }
         if (parentPane is null)
             StartOutsideClickObserver();
-        var focused = panel.SetHeld(request.Activity == DockFolderActivity.Held, UseDesktopLayer);
-        if (request.Activity == DockFolderActivity.Held && (focused || !UseDesktopLayer))
+        if (panel.IsVisible && request.Activity == DockFolderActivity.Held)
         {
-            if (!deferredOpeningLayout)
-                panel.FocusSearchEntry();
-            pendingKeyboardFocus = true;
+            pendingKeyboardFocus = panel.SetHeld(true, UseDesktopLayer) || !UseDesktopLayer;
         }
         ReportState();
         StartRead(path[0]);
+    }
+
+    private bool ShowOpening()
+    {
+        var panel = window!;
+        if (panel.IsVisible)
+            return true;
+        if (current is not { } request || placement is not { } frame)
+            return false;
+        if (!panel.MoveTo(frame, UseDesktopLayer))
+        {
+            Close(request.Generation);
+            return false;
+        }
+        panel.SetHeld(false, UseDesktopLayer);
+        panel.PrepareOpening(context.Configuration.Effective.Behavior.ReduceMotion);
+        panel.Show();
+        if (!panel.MoveTo(frame, UseDesktopLayer, raise: request.ExplicitClick))
+        {
+            Close(request.Generation);
+            return false;
+        }
+        if (request.Activity == DockFolderActivity.Held)
+        {
+            pendingKeyboardFocus = panel.SetHeld(true, UseDesktopLayer) || !UseDesktopLayer;
+            if (pendingKeyboardFocus)
+                panel.FocusSearchEntry();
+        }
+        panel.RevealOpening();
+        ReportState();
+        return true;
     }
 
     private bool BringToForeground()
@@ -155,7 +182,9 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (current is not { } shown || placement is not { } frame)
             return false;
         current = shown with { ExplicitClick = true };
-        if (window!.MoveTo(frame, UseDesktopLayer, raise: true) &&
+        if (!window!.IsVisible)
+            return true;
+        if (window.MoveTo(frame, UseDesktopLayer, raise: true) &&
             (VisibleSidePane is not { } child || child.BringToForeground()))
         {
             window.SetHeld(shown.Activity == DockFolderActivity.Held, UseDesktopLayer, focus: false);
@@ -361,7 +390,8 @@ internal sealed class DockFolderPanel : IFolderPanel
             parentPane.HandleDeactivated();
             return;
         }
-        if (current is not { Activity: DockFolderActivity.Held } shown || HasKeyboard || sidePane?.HasKeyboard == true || State.IsMenuOpen)
+        if (current is not { Activity: DockFolderActivity.Held } shown || window?.IsVisible != true ||
+            HasKeyboard || sidePane?.HasKeyboard == true || State.IsMenuOpen)
             return;
         if (!keepAcrossActivation)
             Close(shown.Generation);
@@ -569,7 +599,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         window!.Viewport.SetModel(level.Matches, level.Labels, calculated, level.IsList, readGeneration, level.Selection);
         if (placement != calculated)
         {
-            if (!window.MoveTo(calculated, UseDesktopLayer))
+            if (window.IsVisible && !window.MoveTo(calculated, UseDesktopLayer))
             {
                 Close(request.Generation);
                 return false;
@@ -734,7 +764,8 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (!Reposition())
             return;
         RestoreScroll(level, initialLayout ? level.Scroll : anchor);
-        window.RevealOpening();
+        if (!ShowOpening())
+            return;
         if (level.RestoreFocusAfterRead)
         {
             level.RestoreFocusAfterRead = false;
@@ -747,8 +778,17 @@ internal sealed class DockFolderPanel : IFolderPanel
             FocusSelection(ensureVisible: false);
         else if (pendingKeyboardFocus && current is { Activity: DockFolderActivity.Held })
         {
-            pendingKeyboardFocus = false;
-            FocusSelection(ensureVisible: true);
+            // Let layout create the initial tiles before attempting to focus one.
+            var generation = readGeneration;
+            window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (generation == readGeneration && current is { Activity: DockFolderActivity.Held } &&
+                    CurrentLevel == level && pendingKeyboardFocus)
+                {
+                    pendingKeyboardFocus = false;
+                    FocusSelection(ensureVisible: true);
+                }
+            }));
         }
     }
 
@@ -790,7 +830,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             }
         }
         if (refreshPlacement && readyToReveal)
-            window.RevealOpening();
+            ShowOpening();
     }
 
     private void ShowNavigationNotice(string notice)
@@ -861,7 +901,8 @@ internal sealed class DockFolderPanel : IFolderPanel
 
     private void FocusSelection(bool ensureVisible)
     {
-        if (CurrentLevel is not { } level || current is not { Activity: DockFolderActivity.Held } ||
+        if (window is not { IsVisible: true } panel || CurrentLevel is not { } level ||
+            current is not { Activity: DockFolderActivity.Held } ||
             UseDesktopLayer && !DesktopWindowLayer.HasDesktopForeground())
             return;
         var index = Find(level, level.Selection);
@@ -870,16 +911,18 @@ internal sealed class DockFolderPanel : IFolderPanel
             index = 0;
             Select(level, level.Matches[index]);
         }
-        if (!window!.Viewport.FocusItem(index, ensureVisible))
-            window.FocusSearchEntry();
+        if (!panel.Viewport.FocusItem(index, ensureVisible))
+            panel.FocusSearchEntry();
     }
 
     private void RestoreKeyboardFocus()
     {
+        if (window is not { IsVisible: true } panel)
+            return;
         restoringKeyboardFocus = true;
         try
         {
-            window!.SetHeld(true, UseDesktopLayer);
+            panel.SetHeld(true, UseDesktopLayer);
             FocusSelection(ensureVisible: false);
         }
         finally { restoringKeyboardFocus = false; }
@@ -1030,15 +1073,22 @@ internal sealed class DockFolderPanel : IFolderPanel
         }
         ReportState();
         ShellMenuStatus status;
+        var token = opened.Token;
         try
         {
+            if (extended)
+            {
+                // Commit the closed inline menu before its native replacement takes focus.
+                await Dispatcher.Yield(DispatcherPriority.Background);
+                token.ThrowIfCancellationRequested();
+            }
             var request = new ShellMenuRequest(window!.Handle, entry.Source, point, opened.Generation);
             var result = await (extended
-                ? context.Commands!.ShowMoreOptionsAsync(request, opened.Token)
-                : context.Menus.OpenAsync(request, opened.Token));
+                ? context.Commands!.ShowMoreOptionsAsync(request, token)
+                : context.Menus.OpenAsync(request, token));
             status = result.Generation == opened.Generation ? result.Status : ShellMenuStatus.Canceled;
         }
-        catch (OperationCanceledException) when (opened.Token.IsCancellationRequested) { status = ShellMenuStatus.Canceled; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { status = ShellMenuStatus.Canceled; }
         catch (Exception exception) { Debug.WriteLine(exception); status = ShellMenuStatus.Failed; }
         finally { opened.Dispose(); }
 

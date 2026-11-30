@@ -11,6 +11,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using QingzhouDock;
 using QingzhouDock.Configuration;
 using QingzhouDock.FolderPanel;
@@ -39,7 +40,8 @@ internal static class Program
                 Directory.CreateDirectory(fixture);
                 var demo = arguments switch { ["--demo"] => "Tool", ["--demo", "Temp"] => "Temp", ["--demo", "Tool"] => "Tool", _ => null };
                 var render = arguments is ["--render", var destination] ? Path.GetFullPath(destination) : null;
-                await CheckAsync(fixture, demo, arguments is ["--desktop"], render, arguments is ["--file-actions"]);
+                await CheckAsync(fixture, demo, arguments is ["--desktop"], render, arguments is ["--file-actions"],
+                    arguments is ["--opening"]);
             }
             catch (Exception exception)
             {
@@ -56,7 +58,7 @@ internal static class Program
         return application.Run();
     }
 
-    private static async Task CheckAsync(string fixture, string? demo, bool desktop, string? render, bool fileActions)
+    private static async Task CheckAsync(string fixture, string? demo, bool desktop, string? render, bool fileActions, bool opening)
     {
         using var modules = new AppModules();
         Require(modules.CreateFolderPanel is not null && !modules.Directories.GetType().Name.Contains("Unavailable"), "production services and panel registered");
@@ -98,6 +100,18 @@ internal static class Program
             return;
         }
 
+        if (opening)
+        {
+            await Dispatcher.Yield(DispatcherPriority.SystemIdle);
+            var warmed = Application.Current.Windows.OfType<FolderPanelWindow>().Single();
+            Require(warmed.Handle != 0 && !warmed.IsVisible, "the production panel prepares its native window without showing it");
+            await VerifyFastReadAsync(context, fixture, anchor);
+            await VerifyInPlaceSwitchAsync(context, fixture, anchor);
+            await VerifyStableSlotsAsync(context, fixture, anchor);
+            await VerifyOpeningAnimationAsync(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, 1);
+            return;
+        }
+
         CheckPlacement();
         await VerifyFastReadAsync(context, fixture, anchor);
         await VerifyInPlaceSwitchAsync(context, fixture, anchor);
@@ -105,7 +119,8 @@ internal static class Program
         await VerifyEntryLabelsAsync(context, fixture, anchor);
         await VerifyPointerTargetsAsync(context, fixture, anchor);
         await VerifyHeldLeaveAndMenuAsync(context, fixture, anchor);
-        VerifyOpeningAnimation(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, ref generation);
+        await VerifyOpeningAnimationAsync(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, ++generation);
+        generation++;
         var maximum = FolderPanelPlacement.Calculate(anchor, area, scale, 10000, list: false);
         var exact = maximum.Columns * Math.Max(1, (int)((maximum.Height - FolderPanelPlacement.ChromeHeight) / maximum.RowHeight));
         var cases = new (string Label, int Count)[]
@@ -372,7 +387,7 @@ internal static class Program
         Require(DesktopWindowLayer.IsAttached(window.Handle) && DesktopWindowLayer.IsAtDesktopOrder(window.Handle) && !window.Topmost,
             "real popup is attached to the desktop in desktop Z-order");
         panel.Invoke(Entry(previewChild, DockItemKind.Folder), keepOpen: false);
-        await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed);
+        await UntilAsync(() => panel.VisibleSidePane?.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: > 0 });
         var windowChild = WindowsPanel(child: true);
         Require(DesktopWindowLayer.IsAttached(windowChild.Handle) && DesktopWindowLayer.IsAtDesktopOrder(windowChild.Handle) && !windowChild.Topmost &&
             DesktopWindowLayer.IsAtDesktopOrder(window.Handle), "side pane and parent stay together in desktop Z-order");
@@ -401,6 +416,7 @@ internal static class Program
 
             var preview = Request(folder, FolderOpenMode.Grid, anchor, 2);
             panel.Open(preview);
+            await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
             panel.Open(preview with { Activity = DockFolderActivity.Held, ExplicitClick = true });
             await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
             Require(WindowsPanel() == window && !DesktopWindowLayer.IsAttached(window.Handle) && !IsNativeTopmost(window.Handle),
@@ -420,6 +436,7 @@ internal static class Program
             panel.Close(2);
 
             panel.Open(Request(folder, FolderOpenMode.Grid, anchor, 3));
+            await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
             Require(DesktopWindowLayer.IsAttached(window.Handle) && DesktopWindowLayer.IsAtDesktopOrder(window.Handle),
                 "a later hover returns the reused window to the desktop layer");
             panel.Close(3);
@@ -484,18 +501,20 @@ internal static class Program
         Console.WriteLine("Folder gap preview moves the root panel and restores it on undo: PASS.");
     }
 
-    private static void VerifyOpeningAnimation(ConfigurationSession configuration, DockFolderPanel panel, string folder,
-        DockAnchor anchor, ref long generation)
+    private static async Task VerifyOpeningAnimationAsync(ConfigurationSession configuration, DockFolderPanel panel, string folder,
+        DockAnchor anchor, long generation)
     {
         var edit = configuration.BeginEdit();
         var reduced = edit.Configuration with { Behavior = edit.Configuration.Behavior with { ReduceMotion = true } };
         Require(configuration.Preview(edit, reduced) == SettingsChangeStatus.Applied, "reduce-motion preview applied");
-        panel.Open(Request(folder, FolderOpenMode.Grid, anchor, ++generation));
+        panel.Open(Request(folder, FolderOpenMode.Grid, anchor, generation));
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
         var window = WindowsPanel();
         Require(!window.IsOpeningAnimated, "reduced motion bypasses opening animation");
         panel.Close(generation);
         Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "reduce-motion preview undone");
         panel.Open(Request(folder, FolderOpenMode.Grid, anchor, ++generation));
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
         Require(window.IsOpeningAnimated == SystemParameters.ClientAreaAnimation, "opening follows the Windows animation setting");
         panel.Close(generation);
         Require(!window.IsOpeningAnimated, "hidden panels stop their opening animation");
@@ -515,6 +534,7 @@ internal static class Program
         panel.Open(Request(location, FolderOpenMode.Grid, anchor, 1));
         await UntilAsync(() => panel.Observe().Count == 1);
         Require(panel.Observe().Containers == 0, "a provisional slot is absent while the first unsorted batch is visible in progress");
+        await UntilAsync(() => Application.Current.Windows.OfType<FolderPanelWindow>().Any(window => window.IsVisible));
         var window = WindowsPanel();
         await UntilAsync(() => window.EmptyMessage.Contains("正在读取文件夹", StringComparison.Ordinal));
         batches.NextBatch();
@@ -543,10 +563,11 @@ internal static class Program
         var directories = new DeferredEmptyDirectory();
         using var panel = new DockFolderPanel(context with { Directories = directories }, attachToDesktop: false);
         panel.Open(Request(directory, FolderOpenMode.Grid, anchor, 1));
-        var window = WindowsPanel();
-        Require(window.EmptyMessage.Length == 0 && !window.IsStatusVisible, "a quick reading starts with a quiet viewport");
+        Require(panel.State.IsOpen && Application.Current.Windows.OfType<FolderPanelWindow>().All(window => !window.IsVisible),
+            "a pending first open stays logically open without showing a provisional window");
         directories.Complete();
         await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
+        var window = WindowsPanel();
         Require(window.EmptyMessage == "此文件夹为空", "a completed empty directory shows its empty state");
         await Task.Delay(300);
         Require(window.EmptyMessage == "此文件夹为空", "the expired reading delay cannot overwrite the empty state");
@@ -561,6 +582,7 @@ internal static class Program
         var directories = new DelayedDirectoryRead(context.Directories, second);
         using var panel = new DockFolderPanel(context with { Directories = directories }, attachToDesktop: false);
         panel.Open(Request(first, FolderOpenMode.Grid, anchor, 1));
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
         var window = WindowsPanel();
         await UntilAsync(() => panel.Observe().Containers == 3 && !window.IsOpeningAnimated);
         var bounds = panel.Bounds;
@@ -599,8 +621,8 @@ internal static class Program
         {
             var request = Request(directory, mode, anchor, mode == FolderOpenMode.List ? 1 : 2);
             panel.Open(request);
-            var window = WindowsPanel();
             await UntilAsync(() => panel.Observe().Count == labels.Count && panel.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: > 0 });
+            var window = WindowsPanel();
             var ordered = labels.Keys.Order(StringComparer.CurrentCultureIgnoreCase).ToArray();
             for (var index = 0; index < ordered.Length; index++)
             {
@@ -627,11 +649,12 @@ internal static class Program
         {
             using var panel = new DockFolderPanel(context, attachToDesktop: false);
             panel.Open(Request(directory, FolderOpenMode.Grid, anchor, 1) with { OwnerHwnd = ownerHandle });
-            var parentWindow = WindowsPanel();
             await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
+            var parentWindow = WindowsPanel();
             panel.Invoke(Entry(childDirectory, DockItemKind.Folder), keepOpen: false);
-            var childWindow = WindowsPanel(child: true);
             var side = panel.VisibleSidePane!;
+            await UntilAsync(() => side.Observe().Status == DirectoryBatchStatus.Completed);
+            var childWindow = WindowsPanel(child: true);
             await UntilAsync(() => childWindow.Viewport.MenuPointFor(0) is not null);
             var item = childWindow.Viewport.EntryAt(0)!;
             var point = childWindow.Viewport.MenuPointFor(0)!.Value;
@@ -705,6 +728,7 @@ internal static class Program
             Require(panel.State.IsMenuOpen, "the file menu's own popup HWND can receive input");
 
             var extended = side.RunFileCommandAsync(FolderFileCommand.MoreOptions);
+            await UntilAsync(() => commands.MenuRequest is not null);
             Require(panel.State.IsMenuOpen && commands.MenuRequest is { } shell && shell.Source == entry.Source && shell.Position == menuPoint,
                 "opening the native menu retains the shell source and keeps the group menu active");
             panel.UpdateHeldPointer(outside, 0, false, 2 * step);
@@ -814,6 +838,7 @@ internal static class Program
         WriteShortcut(shortcut, target);
         var entry = Entry(shortcut, DockItemKind.Shortcut);
         panel.Open(Request(directory, FolderOpenMode.Grid, anchor, 1));
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
         var window = WindowsPanel();
         await UntilAsync(() => window.Viewport.MenuPointFor(0) is not null);
         var menuPoint = window.Viewport.MenuPointFor(0)!.Value;

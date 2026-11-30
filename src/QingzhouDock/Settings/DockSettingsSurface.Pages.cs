@@ -216,6 +216,32 @@ internal sealed partial class DockSettingsSurface
         DockPanel.SetDock(icons, System.Windows.Controls.Dock.Right);
         iconSetting.Children.Insert(0, icons);
         detail.Children.Add(Field("图标", iconSetting));
+
+        var followDefault = new CheckBox { IsChecked = item.IconSize is null, Content = "跟随 Dock 默认大小",
+            Margin = new Thickness(0, 8, 0, 0) };
+        double iconSize = item.ResolveIconSize(draft.Layout);
+        var size = Range("此项目图标大小", DockItem.MinimumIconSize, DockItem.MaximumIconSize, iconSize, "DIP", value =>
+        {
+            iconSize = value;
+            if (followDefault.IsChecked != true)
+                ChangeItem(item.Id, old => old with { IconSize = value });
+        });
+        size.IsEnabled = item.IconSize is not null;
+        size.Visibility = item.IconSize is null ? Visibility.Collapsed : Visibility.Visible;
+        followDefault.Checked += (_, _) =>
+        {
+            size.IsEnabled = false;
+            size.Visibility = Visibility.Collapsed;
+            ChangeItem(item.Id, old => old with { IconSize = null });
+        };
+        followDefault.Unchecked += (_, _) =>
+        {
+            size.IsEnabled = true;
+            size.Visibility = Visibility.Visible;
+            ChangeItem(item.Id, old => old with { IconSize = iconSize });
+        };
+        detail.Children.Add(followDefault);
+        detail.Children.Add(size);
         detail.Children.Add(HotkeyField("项目快捷键", item.Hotkey, keys => ChangeItem(item.Id, old => old with { Hotkey = keys })));
         return Card(detail);
     }

@@ -127,6 +127,23 @@ internal static class Program
         Check(saved.Behavior is { AutoCloseHeldFoldersOnPointerLeave: true, FolderLeaveDelayMs: 800 },
             "held-folder auto-close and its delay persist");
 
+        Go(window, 0);
+        var followDefault = Find<CheckBox>(window, check => Equals(check.Content, "跟随 Dock 默认大小"));
+        var itemSize = SliderAt(window, "此项目图标大小");
+        Check(followDefault.IsChecked == true && !itemSize.IsEnabled && itemSize.Value == 64,
+            "an existing item without an override follows the Dock size");
+        followDefault.IsChecked = false;
+        itemSize.Value = 48;
+        Check(session.Effective.Items[0].IconSize == 48 && session.Effective.Layout.IconSize == 64,
+            "an item size previews independently of the Dock size");
+        followDefault.IsChecked = true;
+        Check(session.Effective.Items[0].IconSize is null && !itemSize.IsEnabled,
+            "following the Dock size clears the override");
+        followDefault.IsChecked = false;
+        Click(window, "保存设置");
+        WaitUntil(() => session.Committed.Items[0].IconSize == 48 && !Busy(window));
+        Check(Wait(store.LoadAsync()).Configuration.Items[0].IconSize == 48, "individual size persists after reloading from disk");
+
         Go(window, 4);
         Capture(window, Path.Combine(run, "04-behavior.png"));
         Find<CheckBox>(window, check => Equals(check.Content, "登录 Windows 时启动轻舟 Dock")).IsChecked = true;

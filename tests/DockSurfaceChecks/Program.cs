@@ -117,6 +117,21 @@ internal static class Program
             Check(dock.TryGetAnchor(tool.Id, out DockAnchor? restored) && restored?.Bounds == start!.Bounds,
                 "cancel preview restores anchor geometry");
 
+            edit = session.BeginEdit();
+            var originalToolTile = Tile(window, "Tool");
+            session.Preview(edit, configuration with { Items = [tool with { IconSize = 64 }, temp with { IconSize = 24 }, appItem] });
+            Pump();
+            var large = Tile(window, "Tool");
+            var small = Tile(window, "Temp");
+            var unchanged = Tile(window, "示例程序");
+            var plateBottom = ((FrameworkElement)large.Content).PointToScreen(new Point(0, 64)).Y;
+            Check(ReferenceEquals(large, originalToolTile) && ((FrameworkElement)large.Content).ActualWidth == 64 &&
+                ((FrameworkElement)small.Content).ActualWidth == 24 && ((FrameworkElement)unchanged.Content).ActualWidth == configuration.Layout.IconSize &&
+                Math.Abs(plateBottom - ((FrameworkElement)small.Content).PointToScreen(new Point(0, 24)).Y) <= 1,
+                "individual icon sizes keep the other tiles and remain aligned to the Dock edge");
+            session.CancelPreview(edit);
+            Pump();
+
             var centered = RectOf(Handle(window));
             edit = session.BeginEdit();
             var unlocked = configuration.Layout with { AnchorFraction = 0.2, EdgeOffset = 80, PositionLocked = false };
@@ -587,24 +602,26 @@ internal static class Program
 
     private static void CheckPointerMotion()
     {
-        const double growth = 46;
-        const int count = 9;
+        double[] sizes = [30, 72, 46, 24, 60, 36, 28, 50, 46];
+        const double growth = 1;
+        Check(DockPointerMotion.Position(55, [15, 95, 154]) == 0.5 && DockPointerMotion.Position(154, [15, 95, 154]) == 2,
+            "unequal slots map the mouse position continuously between their centers");
         Check(DockPointerMotion.Weight(4, 4) == 1 &&
             DockPointerMotion.Weight(4.5, 4) == DockPointerMotion.Weight(4.5, 5) &&
             DockPointerMotion.Weight(4.8, 4) < DockPointerMotion.Weight(4.8, 5),
             "magnification transfers continuously between adjacent icons");
-        Check(DockPointerMotion.Shift(4, 4, count, growth) == 0 &&
-            DockPointerMotion.Shift(4, 3, count, growth) < 0 &&
-            DockPointerMotion.Shift(4, 5, count, growth) > 0, "neighbors move away without shifting the focus");
+        Check(DockPointerMotion.Shift(4, 4, sizes, growth) == 0 &&
+            DockPointerMotion.Shift(4, 3, sizes, growth) < 0 &&
+            DockPointerMotion.Shift(4, 5, sizes, growth) > 0, "neighbors move away without shifting the focus");
         bool gapsHold = true;
         foreach (double pointer in new[] { 0, 0.3, 4d, 4.5, 7.4, 8 })
         {
-            for (int index = 0; index < count - 1; index++)
+            for (int index = 0; index < sizes.Length - 1; index++)
             {
-                double separation = DockPointerMotion.Shift(pointer, index + 1, count, growth) -
-                    DockPointerMotion.Shift(pointer, index, count, growth);
-                double required = growth * (DockPointerMotion.Weight(pointer, index) +
-                    DockPointerMotion.Weight(pointer, index + 1)) / 2;
+                double separation = DockPointerMotion.Shift(pointer, index + 1, sizes, growth) -
+                    DockPointerMotion.Shift(pointer, index, sizes, growth);
+                double required = growth * (sizes[index] * DockPointerMotion.Weight(pointer, index) +
+                    sizes[index + 1] * DockPointerMotion.Weight(pointer, index + 1)) / 2;
                 gapsHold &= Math.Abs(separation - required) < 0.001;
             }
         }

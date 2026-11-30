@@ -6,8 +6,12 @@ using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 using System.Text.Json;
+using System.Windows.Interop;
+using Application = System.Windows.Application;
+using Window = System.Windows.Window;
 using QingzhouDock;
 using QingzhouDock.Configuration;
+using QingzhouDock.Dock;
 using QingzhouDock.Services;
 using QingzhouDock.Shell;
 
@@ -15,6 +19,31 @@ if (args is ["--record-launch", var output, var payload, var lag, .. var additio
 {
     await Task.Delay(int.Parse(lag));
     await File.WriteAllTextAsync(output, JsonSerializer.Serialize(new ProbeRecord(Environment.CurrentDirectory, payload, additional)));
+    return;
+}
+if (args is ["--dock-window", var windowOutput, var title])
+{
+    var ui = new Thread(() =>
+    {
+        var app = new Application();
+        var window = new Window { Title = title, Width = 380, Height = 160 };
+        window.Loaded += (_, _) =>
+        {
+            File.WriteAllText($"{windowOutput}.{Environment.ProcessId}.hwnd", new WindowInteropHelper(window).Handle.ToString());
+        };
+        _ = app.Run(window);
+    });
+    ui.SetApartmentState(ApartmentState.STA);
+    ui.Start();
+    ui.Join();
+    return;
+}
+if (args is ["--dock-launcher", var child, var childOutput, var childTitle])
+{
+    var start = new ProcessStartInfo(child) { UseShellExecute = false };
+    foreach (var argument in new[] { "--dock-window", childOutput, childTitle })
+        start.ArgumentList.Add(argument);
+    using var process = Process.Start(start);
     return;
 }
 
@@ -25,6 +54,11 @@ Directory.CreateDirectory(root);
 try
 {
     using var services = new AppModules();
+    if (args.Contains("--application-windows"))
+    {
+        await CheckApplicationWindowsAsync(services.Launcher, root);
+        return;
+    }
     var fixture = MakeFixture(root);
     if (args.Contains("--launch-actions"))
     {
@@ -63,12 +97,7 @@ static Fixture MakeFixture(string root)
     var binaryDirectory = Directory.CreateDirectory(Path.Combine(root, "目标 程序")).FullName;
     var empty = Directory.CreateDirectory(Path.Combine(root, "空目录")).FullName;
     var pressure = Directory.CreateDirectory(Path.Combine(root, "一万项")).FullName;
-    var executable = Path.Combine(binaryDirectory, "ShellChecks.exe");
-    foreach (var name in new[] { "ShellChecks.exe", "ShellChecks.dll", "ShellChecks.deps.json",
-        "ShellChecks.runtimeconfig.json", "QingzhouDock.dll" })
-    {
-        File.Copy(Path.Combine(AppContext.BaseDirectory, name), Path.Combine(binaryDirectory, name));
-    }
+    var executable = CopyFixtureExecutable(binaryDirectory);
 
     var shortcutOutput = Path.Combine(root, "shortcut-result.json");
     var shortcut = Path.Combine(list, "临时 快捷方式 " + Guid.NewGuid().ToString("N") + ".lnk");
@@ -89,6 +118,127 @@ static Fixture MakeFixture(string root)
         using (File.Create(Path.Combine(pressure, $"{index:D5}.txt"))) { }
 
     return new(root, list, empty, pressure, executable, shortcut, broken, webShortcut, text, workingDirectory, shortcutOutput);
+}
+
+static string CopyFixtureExecutable(string directory)
+{
+    Directory.CreateDirectory(directory);
+    foreach (var name in new[] { "ShellChecks.exe", "ShellChecks.dll", "ShellChecks.deps.json",
+        "ShellChecks.runtimeconfig.json", "QingzhouDock.dll" })
+        File.Copy(Path.Combine(AppContext.BaseDirectory, name), Path.Combine(directory, name));
+    return Path.Combine(directory, "ShellChecks.exe");
+}
+
+static async Task CheckApplicationWindowsAsync(IShellLaunchService launcher, string root)
+{
+    var ordinary = CopyFixtureExecutable(Path.Combine(root, "普通应用"));
+    var other = CopyFixtureExecutable(Path.Combine(root, "同名应用"));
+    var starter = CopyFixtureExecutable(Path.Combine(root, "启动器"));
+    var child = CopyFixtureExecutable(Path.Combine(root, "启动器", "app-1.0"));
+    var link = Path.Combine(root, "启动器固定项.lnk");
+    var childOutput = Path.Combine(root, "child");
+    CreateLink(link, starter, root, $"--dock-launcher \"{child}\" \"{childOutput}\" \"Qingzhou child window\"");
+
+    var ordinaryRequest = Request(ordinary, "ordinary", "Qingzhou ordinary window");
+    var otherRequest = Request(other, "unrelated", "Qingzhou unrelated window");
+    var starterItem = DockFileItems.FromPath(link)!;
+    var starterRequest = new LaunchRequest(ShellIdentity.FromDockItem(starterItem), starterItem.Launch,
+        Mode: ShellLaunchMode.ToggleApplication);
+
+    try
+    {
+        await Dispatch(otherRequest);
+        var unrelated = await ReadWindow("unrelated");
+        await FocusFixture(unrelated, "unrelated fixture receives foreground");
+
+        await Dispatch(ordinaryRequest);
+        var main = await ReadWindow("ordinary");
+        Check(main != unrelated && !NativeCheck.Minimized(unrelated),
+            "First launch does not minimize a foreground process with the same executable name at a different path");
+
+        await FocusFixture(main, "ordinary fixture receives foreground");
+        await Dispatch(ordinaryRequest);
+        await WaitUntil(() => NativeCheck.Minimized(main), "ordinary executable toggles its foreground window to minimized");
+        await Dispatch(ordinaryRequest);
+        await WaitUntil(() => !NativeCheck.Minimized(main), "ordinary executable restores the same window");
+
+        await Dispatch(ordinaryRequest with { Mode = ShellLaunchMode.NewWindow });
+        var second = await ReadWindow("ordinary", main);
+        Check(second != main && NativeCheck.Exists(main), "New-window mode launches another ordinary executable window");
+
+        await Dispatch(starterRequest);
+        var launchedChild = await ReadWindow("child");
+        await FocusFixture(launchedChild, "launcher child receives foreground");
+        await Dispatch(starterRequest);
+        await WaitUntil(() => NativeCheck.Minimized(launchedChild), "pinned shortcut toggles the window of its verified launcher child");
+        await Dispatch(starterRequest);
+        await WaitUntil(() => !NativeCheck.Minimized(launchedChild), "launcher shortcut restores its existing child window");
+    }
+    finally
+    {
+        var processes = new List<Process>();
+        foreach (var marker in Directory.EnumerateFiles(root, "*.hwnd"))
+        {
+            if (ReadVerifiedWindow(marker) is var handle && handle != 0)
+            {
+                try { processes.Add(Process.GetProcessById((int)NativeCheck.WindowProcess(handle))); }
+                catch (ArgumentException) { }
+                NativeCheck.CloseWindow(handle);
+            }
+        }
+        try { await WaitUntil(() => processes.All(process => process.HasExited), "fixture applications exit cleanly"); }
+        finally { processes.ForEach(process => process.Dispose()); }
+    }
+
+    LaunchRequest Request(string file, string name, string title)
+    {
+        var item = DockFileItems.FromPath(file)!;
+        return new(ShellIdentity.FromDockItem(item), item.Launch with
+        {
+            Arguments = $"--dock-window \"{Path.Combine(root, name)}\" \"{title}\""
+        }, Mode: ShellLaunchMode.ToggleApplication);
+    }
+
+    async Task Dispatch(LaunchRequest request)
+    {
+        var result = await launcher.LaunchAsync(request).WaitAsync(TimeSpan.FromSeconds(8));
+        if (result.Status != ShellLaunchStatus.Dispatched)
+            throw new InvalidOperationException($"Window action failed for {request.Source.StableId}: {result}");
+    }
+
+    async Task<nint> ReadWindow(string name, nint previous = 0)
+    {
+        nint found = 0;
+        await WaitUntil(() =>
+        {
+            found = Directory.EnumerateFiles(root, name + ".*.hwnd").Select(ReadVerifiedWindow)
+                .FirstOrDefault(handle => handle != 0 && handle != previous);
+            return found != 0;
+        }, $"{name} fixture publishes a window");
+        return found;
+    }
+
+    async Task FocusFixture(nint window, string description)
+    {
+        if (NativeCheck.Foreground != window)
+            Check(NativeCheck.ClickFixture(window), "foreground click targets only the fixture window");
+        await WaitUntil(() => NativeCheck.Foreground == window, description);
+    }
+
+    static nint ReadVerifiedWindow(string marker)
+    {
+        var processText = Path.GetExtension(Path.GetFileNameWithoutExtension(marker));
+        return processText.Length > 1 && uint.TryParse(processText[1..], out var process) &&
+            nint.TryParse(File.ReadAllText(marker), out var handle) && NativeCheck.WindowProcess(handle) == process ? handle : 0;
+    }
+
+    static async Task WaitUntil(Func<bool> condition, string description)
+    {
+        var wait = Stopwatch.StartNew();
+        while (!condition() && wait.Elapsed < TimeSpan.FromSeconds(8))
+            await Task.Delay(30);
+        Check(condition(), description);
+    }
 }
 
 static void CreateLink(string path, string target, string workingDirectory, string arguments)
@@ -459,6 +609,84 @@ sealed class DelayedIcons(IShellIconService inner, TimeSpan delay) : IShellIconS
 
 static class NativeCheck
 {
+    internal static nint Foreground => GetForegroundWindow();
+    internal static bool Minimized(nint window) => IsIconic(window);
+    internal static bool Exists(nint window) => IsWindow(window);
+    internal static void CloseWindow(nint window) => _ = PostMessageW(window, 0x0010, 0, 0);
+    internal static uint WindowProcess(nint window)
+    {
+        _ = GetWindowThreadProcessId(window, out var process);
+        return process;
+    }
+
+    internal static bool ClickFixture(nint window)
+    {
+        const uint preserveGeometry = 0x0013;
+        if (!GetCursorPos(out var cursor) || !GetWindowRect(window, out var bounds) ||
+            !SetWindowPos(window, -1, 0, 0, 0, 0, preserveGeometry))
+            return false;
+
+        try
+        {
+            var point = new DesktopPoint((bounds.Left + bounds.Right) / 2, (bounds.Top + bounds.Bottom) / 2);
+            if (GetAncestor(WindowFromPoint(point), 2) != window || !SetCursorPos(point.X, point.Y))
+                return false;
+            mouse_event(0x0002, 0, 0, 0, 0);
+            mouse_event(0x0004, 0, 0, 0, 0);
+            return true;
+        }
+        finally
+        {
+            _ = SetWindowPos(window, -2, 0, 0, 0, 0, preserveGeometry);
+            _ = SetCursorPos(cursor.X, cursor.Y);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct DesktopPoint(int X, int Y);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct DesktopRect(int Left, int Top, int Right, int Bottom);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out DesktopPoint point);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint window, out DesktopRect rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint window, nint after, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern nint WindowFromPoint(DesktopPoint point);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetAncestor(nint window, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, nuint extra);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(nint window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindow(nint window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint GetWindowThreadProcessId(nint window, out uint process);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessageW(nint window, uint message, nint wParam, nint lParam);
+
     internal static bool DeliverToFolder(string shortcut, string destination, bool move)
     {
         var data = WindowsShellFileActions.CreateCutData(shortcut);

@@ -23,7 +23,16 @@ public sealed record DockItem(
     DockLaunchTarget Launch,
     DockIcon? Icon = null,
     FolderOpenMode FolderOpenMode = FolderOpenMode.Automatic,
-    DockHotkey? Hotkey = null);
+    DockHotkey? Hotkey = null)
+{
+    public const double MinimumIconSize = 12;
+    public const double MaximumIconSize = 256;
+
+    public double? IconSize { get; init; }
+
+    public double ResolveIconSize(DockLayout layout) =>
+        Math.Clamp(IconSize ?? layout.IconSize, MinimumIconSize, MaximumIconSize);
+}
 
 public enum DockItemKind { Application, Shortcut, InternetShortcut, Document, Folder, SystemLocation }
 public enum DockSourceKind { FileSystem, KnownLocation, Url }

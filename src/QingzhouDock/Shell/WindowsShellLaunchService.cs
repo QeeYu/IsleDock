@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using Microsoft.Win32.SafeHandles;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
 
@@ -7,9 +8,13 @@ namespace QingzhouDock.Shell;
 
 public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
 {
-    private readonly ShellApartment[] apartments = [new("Dock Shell Launch 1"), new("Dock Shell Launch 2")];
+    private readonly ShellApartment[] apartments;
     private readonly WindowsApplicationWindows applicationWindows = new();
+    private readonly WindowsApplicationProcesses applicationProcesses = new();
     private int nextApartment;
+
+    public WindowsShellLaunchService() =>
+        apartments = [new("Dock Shell Launch 1", applicationProcesses.Dispose), new("Dock Shell Launch 2")];
 
     public async Task<LaunchResult> LaunchAsync(LaunchRequest request, CancellationToken cancellationToken = default)
     {
@@ -37,6 +42,7 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
     {
         const uint noErrorUi = 0x00000400;
         const uint invokeIdList = 0x0000000c;
+        const uint keepProcessHandle = 0x00000040;
         const int showNormal = 1;
         var launch = request.Launch;
         var sourcePath = request.Source.FileSystemPath;
@@ -44,11 +50,15 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
         var isFileShortcut = string.Equals(extension, ".lnk", StringComparison.OrdinalIgnoreCase);
         var isInternetShortcut = string.Equals(extension, ".url", StringComparison.OrdinalIgnoreCase);
         var isShortcut = isFileShortcut || isInternetShortcut;
+        var appsFolderTarget = launch.Kind == DockLaunchKind.ShellItem && !isShortcut
+            ? WindowsApplicationProperties.AppsFolderId(launch.Target) : null;
         var useShellIdentity = launch.Kind == DockLaunchKind.KnownLocation ||
-            (launch.Kind == DockLaunchKind.ShellItem && launch.Target is null && sourcePath is null);
+            (launch.Kind == DockLaunchKind.ShellItem && launch.Target is null && sourcePath is null) || appsFolderTarget is not null;
         var file = isShortcut ? sourcePath : launch.Target ?? sourcePath;
         var workingDirectory = isShortcut ? null : Expand(launch.WorkingDirectory);
         var parameters = isShortcut ? null : launch.Arguments;
+        string? trackedExecutable = null;
+        string? trackedArguments = null;
         nint pidl = 0;
         try
         {
@@ -56,10 +66,20 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
             {
                 if (!request.Source.AbsolutePidl.IsEmpty)
                     pidl = ShellNative.CopyPidl(request.Source.AbsolutePidl);
+                else if (appsFolderTarget is not null)
+                    pidl = ShellNative.ParsePath(launch.Target!);
                 else if (ShellIdentity.ParsingName(launch.KnownLocation ?? request.Source.KnownLocation) is { } name)
                     pidl = ShellNative.ParsePath(name);
                 else
                     return new(request.Generation, ShellLaunchStatus.Unavailable);
+
+                if (request.Mode == ShellLaunchMode.ToggleApplication && launch.Kind == DockLaunchKind.ShellItem &&
+                    (appsFolderTarget ?? WindowsApplicationProperties.ReadAppsFolderId(pidl)) is { } applicationId)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (applicationWindows.TryToggle(request.Source.StableId, null, applicationId, chromiumBrowser: false))
+                        return new(request.Generation, ShellLaunchStatus.Dispatched);
+                }
             }
             else
             {
@@ -76,20 +96,39 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
                 if (isFileShortcut && target is not null)
                     ConfirmLocalFile(target);
 
-                if (request.Mode != ShellLaunchMode.Open && launch.Kind is DockLaunchKind.Program or DockLaunchKind.ShellItem &&
-                    target is not null &&
-                    Path.GetExtension(target).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                if (request.Mode != ShellLaunchMode.Open && launch.Kind is DockLaunchKind.Program or DockLaunchKind.ShellItem)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var browser = WindowsApplicationWindows.IsChromiumBrowser(target);
                     var existingArguments = isFileShortcut ? link?.Arguments : launch.Arguments;
-                    if (request.Mode == ShellLaunchMode.ToggleApplication && Path.IsPathFullyQualified(target) &&
-                        (!browser || !WindowsApplicationWindows.HasBrowserTarget(existingArguments)) &&
-                        !WindowsApplicationWindows.IsCommandLauncher(target, existingArguments) &&
-                        applicationWindows.TryToggle(request.Source.StableId, target, browser))
-                        return new(request.Generation, ShellLaunchStatus.Dispatched);
+                    var isExecutable = target is not null && Path.GetExtension(target).Equals(".exe", StringComparison.OrdinalIgnoreCase);
+                    var browser = isExecutable && WindowsApplicationWindows.IsChromiumBrowser(target!);
+                    var commandLauncher = isExecutable && WindowsApplicationWindows.IsCommandLauncher(target!);
+                    var needsShellId = (browser && WindowsApplicationWindows.HasBrowserTarget(existingArguments)) ||
+                        (commandLauncher && !string.IsNullOrWhiteSpace(existingArguments));
+                    var applicationId = isExecutable || target is null ? link?.ApplicationId : null;
+                    applicationId ??= WindowsApplicationProperties.AppsFolderId(target);
+                    if (string.IsNullOrEmpty(applicationId) && string.Equals(Path.GetFileName(target), "explorer.exe", StringComparison.OrdinalIgnoreCase) &&
+                        WindowsApplicationWindows.ReadArguments(existingArguments).ToArray() is [var argument])
+                        applicationId = WindowsApplicationProperties.AppsFolderId(argument);
+                    if (string.IsNullOrWhiteSpace(applicationId))
+                        applicationId = null;
 
-                    if (request.Mode == ShellLaunchMode.NewWindow)
+                    var executable = isExecutable && !needsShellId && Path.IsPathFullyQualified(target!)
+                        ? WindowsApplicationProcesses.CanonicalExecutable(target!) : null;
+                    if (executable is not null && !browser && !commandLauncher)
+                    {
+                        trackedExecutable = executable;
+                        trackedArguments = existingArguments;
+                    }
+                    if (request.Mode == ShellLaunchMode.ToggleApplication && (executable is not null || applicationId is not null))
+                    {
+                        var matchChild = trackedExecutable is null ? null :
+                            applicationProcesses.MatchChildren(request.Source.StableId, trackedExecutable, trackedArguments);
+                        if (applicationWindows.TryToggle(request.Source.StableId, executable, applicationId, browser, matchChild))
+                            return new(request.Generation, ShellLaunchStatus.Dispatched);
+                    }
+
+                    if (request.Mode == ShellLaunchMode.NewWindow && (isExecutable || applicationId is not null))
                     {
                         var extraArguments = browser
                             ? WindowsApplicationWindows.BrowserNewWindowArguments(existingArguments, launch.NewWindowArguments)
@@ -106,7 +145,7 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
             var execute = new ShellExecuteInfo
             {
                 Size = (uint)Marshal.SizeOf<ShellExecuteInfo>(),
-                Mask = noErrorUi | (pidl != 0 ? invokeIdList : 0),
+                Mask = noErrorUi | (pidl != 0 ? invokeIdList : 0) | (trackedExecutable is not null ? keepProcessHandle : 0),
                 Owner = request.OwnerHwnd,
                 File = pidl == 0 ? file : null,
                 Parameters = parameters,
@@ -115,7 +154,12 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
                 IdList = pidl
             };
             if (ShellExecuteExW(ref execute))
+            {
+                if (execute.Process != 0 && trackedExecutable is not null)
+                    applicationProcesses.Remember(request.Source.StableId, trackedExecutable, trackedArguments,
+                        new SafeProcessHandle(execute.Process, ownsHandle: true));
                 return new(request.Generation, ShellLaunchStatus.Dispatched);
+            }
 
             int code = Marshal.GetLastPInvokeError();
             return new(request.Generation, ShellErrors.LaunchStatus(code), code);
