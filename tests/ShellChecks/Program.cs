@@ -301,6 +301,15 @@ static async Task CheckLaunchAsync(IShellLaunchService launcher, Fixture fixture
         newWindowRecord.WorkingDirectory == fixture.WorkingDirectory && newWindowRecord.Additional is ["新窗口 参数"],
         "New-window arguments append to the original .lnk arguments and preserve its working directory");
 
+    const string browserArguments = "--source-shortcut-location=start-menu";
+    const string customArguments = "\"file:///C:/local test --new-window.html\"";
+    Check(WindowsApplicationWindows.BrowserNewWindowArguments(browserArguments, customArguments) == "--new-window " + customArguments &&
+        WindowsApplicationWindows.BrowserNewWindowArguments(browserArguments, "--new-window about:blank") == "--new-window about:blank" &&
+        WindowsApplicationWindows.BrowserNewWindowArguments("--app-id=local-test", null) is null &&
+        WindowsApplicationWindows.HasBrowserTarget("\"--user-data-dir=C:\\local profile\"") &&
+        !WindowsApplicationWindows.HasBrowserTarget("\"file:///C:/local test --user-data-dir.html\""),
+        "Browser actions preserve custom arguments and distinguish switches from text inside quoted arguments");
+
     var missing = await launcher.LaunchAsync(new(ShellIdentity.FromPath(fixture.Broken), new(DockLaunchKind.ShellItem), 22));
     Check(missing is { Generation: 22, Status: ShellLaunchStatus.Missing }, "Broken .lnk reports its missing target");
     var canceled = await launcher.LaunchAsync(new(ShellIdentity.FromPath(fixture.Executable), new(DockLaunchKind.ShellItem), 23),

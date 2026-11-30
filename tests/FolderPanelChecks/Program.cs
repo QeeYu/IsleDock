@@ -4,6 +4,9 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -60,7 +63,7 @@ internal static class Program
         var store = new ConfigurationStore(Path.Combine(fixture, "configuration"));
         var configuration = new ConfigurationSession(store, await store.LoadAsync());
         var notices = new List<string>();
-        var context = new FolderPanelContext(configuration, modules.Directories, modules.Launcher, modules.Icons, modules.Menus, notices.Add);
+        var context = new FolderPanelContext(configuration, modules.Directories, modules.Launcher, modules.Icons, modules.Menus, notices.Add, modules.Commands);
         using var registered = modules.CreateFolderPanel!(context);
         Require(registered is DockFolderPanel, "application factory creates the folder panel");
         using var panel = new DockFolderPanel(context, attachToDesktop: false);
@@ -97,9 +100,11 @@ internal static class Program
 
         CheckPlacement();
         await VerifyFastReadAsync(context, fixture, anchor);
+        await VerifyInPlaceSwitchAsync(context, fixture, anchor);
         await VerifyStableSlotsAsync(context, fixture, anchor);
         await VerifyEntryLabelsAsync(context, fixture, anchor);
         await VerifyPointerTargetsAsync(context, fixture, anchor);
+        await VerifyHeldLeaveAndMenuAsync(context, fixture, anchor);
         VerifyOpeningAnimation(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, ref generation);
         var maximum = FolderPanelPlacement.Calculate(anchor, area, scale, 10000, list: false);
         var exact = maximum.Columns * Math.Max(1, (int)((maximum.Height - FolderPanelPlacement.ChromeHeight) / maximum.RowHeight));
@@ -302,14 +307,22 @@ internal static class Program
             configuration.Preview(edit, edit.Configuration with { Layout = edit.Configuration.Layout with { Theme = theme } });
             await Task.Delay(180);
             var output = Path.Combine(destination, theme == DockTheme.Light ? "folder-side-light.png" : "folder-side-dark.png");
-            RenderPanelPair(output, (parentWindow, panel.Bounds!.Value), (childWindow, panel.VisibleSidePane!.Bounds!.Value), theme);
+            RenderPanelLayers(output, theme, (parentWindow, panel.Bounds!.Value), (childWindow, panel.VisibleSidePane!.Bounds!.Value));
             Console.WriteLine(Path.GetFileName(output));
             var side = panel.VisibleSidePane!;
             if (childWindow.Viewport.EntryAt(0) is { } entry && childWindow.Viewport.MenuPointFor(0) is { } point)
             {
                 await side.OpenMenuAsync(entry, point);
                 var menuOutput = Path.Combine(destination, theme == DockTheme.Light ? "folder-menu-light.png" : "folder-menu-dark.png");
-                RenderPanelPair(menuOutput, (parentWindow, panel.Bounds!.Value), (childWindow, side.Bounds!.Value), theme);
+                var popup = FileMenuPopup(childWindow);
+                await UntilAsync(() => PresentationSource.FromVisual(popup.Child) is HwndSource);
+                var menu = (FrameworkElement)((HwndSource)PresentationSource.FromVisual(popup.Child)).RootVisual;
+                menu.UpdateLayout();
+                var topLeft = menu.PointToScreen(new Point());
+                var bottomRight = menu.PointToScreen(new Point(menu.ActualWidth, menu.ActualHeight));
+                var menuBounds = new ScreenPixelRect((int)Math.Round(topLeft.X), (int)Math.Round(topLeft.Y),
+                    (int)Math.Round(bottomRight.X), (int)Math.Round(bottomRight.Y));
+                RenderPanelLayers(menuOutput, theme, (parentWindow, panel.Bounds!.Value), (childWindow, side.Bounds!.Value), (menu, menuBounds));
                 Console.WriteLine(Path.GetFileName(menuOutput));
                 panel.Escape();
             }
@@ -318,26 +331,25 @@ internal static class Program
         panel.Close(1);
     }
 
-    private static void RenderPanelPair(string path, (Window Window, ScreenPixelRect Bounds) parent,
-        (Window Window, ScreenPixelRect Bounds) child, DockTheme theme)
+    private static void RenderPanelLayers(string path, DockTheme theme, params (FrameworkElement Visual, ScreenPixelRect Bounds)[] layers)
     {
         const int padding = 24;
-        var left = Math.Min(parent.Bounds.Left, child.Bounds.Left) - padding;
-        var top = Math.Min(parent.Bounds.Top, child.Bounds.Top) - padding;
-        var width = Math.Max(parent.Bounds.Right, child.Bounds.Right) - left + padding;
-        var height = Math.Max(parent.Bounds.Bottom, child.Bounds.Bottom) - top + padding;
+        var left = layers.Min(layer => layer.Bounds.Left) - padding;
+        var top = layers.Min(layer => layer.Bounds.Top) - padding;
+        var width = layers.Max(layer => layer.Bounds.Right) - left + padding;
+        var height = layers.Max(layer => layer.Bounds.Bottom) - top + padding;
         var compositor = new DrawingVisual();
         using (var layer = compositor.RenderOpen())
         {
             var backing = new SolidColorBrush(theme == DockTheme.Light ? Color.FromRgb(228, 238, 248) : Color.FromRgb(30, 37, 48));
             layer.DrawRectangle(backing, null, new Rect(0, 0, width, height));
-            foreach (var (window, bounds) in new[] { parent, child })
+            foreach (var (visual, bounds) in layers)
             {
-                window.UpdateLayout();
-                var dpi = VisualTreeHelper.GetDpi(window);
+                visual.UpdateLayout();
+                var dpi = VisualTreeHelper.GetDpi(visual);
                 var rendered = new RenderTargetBitmap(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top,
                     dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
-                rendered.Render(window);
+                rendered.Render(visual);
                 layer.DrawImage(rendered, new Rect(bounds.Left - left, bounds.Top - top, rendered.PixelWidth, rendered.PixelHeight));
             }
         }
@@ -386,11 +398,36 @@ internal static class Program
             panel.HandlePointerDown(target);
             Require(!panel.State.IsOpen && !panel.State.IsMenuOpen,
                 "input on a covering window closes the file menu and both desktop panels");
+
+            var preview = Request(folder, FolderOpenMode.Grid, anchor, 2);
+            panel.Open(preview);
+            panel.Open(preview with { Activity = DockFolderActivity.Held, ExplicitClick = true });
+            await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
+            Require(WindowsPanel() == window && !DesktopWindowLayer.IsAttached(window.Handle) && !IsNativeTopmost(window.Handle),
+                "a Dock click promotes the same preview window without making it topmost");
+            panel.Invoke(Entry(previewChild, DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed && !windowChild.IsOpeningAnimated &&
+                windowChild.Viewport.MenuPointFor(0) is not null);
+            var foregroundTile = windowChild.Viewport.MenuPointFor(0)!.Value;
+            var hit = PanelNative.HitWindow(foregroundTile);
+            Require(WindowsPanel(child: true) == windowChild && !DesktopWindowLayer.IsAttached(windowChild.Handle) && !IsNativeTopmost(windowChild.Handle) &&
+                PanelNative.IsInputFor(hit, windowChild.Handle),
+                $"the side pane follows the click and is accessible in front of the ordinary window (preview tile {tile}, explicit tile {foregroundTile}, hit {hit:X}, cover {coverHandle:X}, panel {windowChild.Handle:X})");
+            var coverBounds = new ScreenPixelRect(foregroundTile.X - 40, foregroundTile.Y - 40, foregroundTile.X + 40, foregroundTile.Y + 40);
+            Require(DesktopWindowLayer.TryPlaceForegroundPanel(coverHandle, coverBounds, raise: true) &&
+                !IsNativeTopmost(coverHandle) && PanelNative.IsInputFor(PanelNative.HitWindow(foregroundTile), coverHandle),
+                "a subsequent ordinary window can cover the folder panel again");
+            panel.Close(2);
+
+            panel.Open(Request(folder, FolderOpenMode.Grid, anchor, 3));
+            Require(DesktopWindowLayer.IsAttached(window.Handle) && DesktopWindowLayer.IsAtDesktopOrder(window.Handle),
+                "a later hover returns the reused window to the desktop layer");
+            panel.Close(3);
         }
         finally { cover.Close(); }
         panel.Close(1);
         Require(!window.IsVisible && !windowChild.IsVisible && !panel.State.IsOpen, "close cleans up both desktop surfaces");
-        Console.WriteLine("Parent/side desktop Z-order, normal-window occlusion and cleanup: PASS.");
+        Console.WriteLine("Desktop previews, foreground click promotion, side pane Z-order and cleanup: PASS.");
     }
 
     private static async Task VerifyResizingAsync(ConfigurationSession configuration, DockFolderPanel panel, bool list)
@@ -517,6 +554,29 @@ internal static class Program
         Console.WriteLine("Fast read hides progress until the empty state is known: PASS.");
     }
 
+    private static async Task VerifyInPlaceSwitchAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
+    {
+        var first = Fixture(fixture, "switch-first", 3, ".txt");
+        var second = Fixture(fixture, "switch-second", 1, ".txt");
+        var directories = new DelayedDirectoryRead(context.Directories, second);
+        using var panel = new DockFolderPanel(context with { Directories = directories }, attachToDesktop: false);
+        panel.Open(Request(first, FolderOpenMode.Grid, anchor, 1));
+        var window = WindowsPanel();
+        await UntilAsync(() => panel.Observe().Containers == 3 && !window.IsOpeningAnimated);
+        var bounds = panel.Bounds;
+
+        panel.Open(Request(second, FolderOpenMode.Grid, anchor, 2));
+        Require(WindowsPanel() == window && panel.Bounds == bounds && window.Viewport.ContainerCount == 3 &&
+            !window.IsOpeningAnimated && !window.IsHitTestVisible, "switching keeps the previous frame pending the new layout");
+        directories.Release();
+        await UntilAsync(() => window.IsHitTestVisible && panel.Observe().Containers == 1);
+        Require(panel.Bounds != bounds && !window.IsOpeningAnimated &&
+            window.Viewport.EntryAt(0)?.Source.FileSystemPath?.StartsWith(second, StringComparison.OrdinalIgnoreCase) == true,
+            "the initial new content replaces the old frame without replaying the opening animation");
+        panel.Close(2);
+        Console.WriteLine("Visible folder switches retain the previous frame until the new layout is ready: PASS.");
+    }
+
     private static async Task VerifyEntryLabelsAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
     {
         var directory = Directory.CreateDirectory(Path.Combine(fixture, "display-labels")).FullName;
@@ -603,6 +663,82 @@ internal static class Program
         }
         finally { owner.Close(); }
         Console.WriteLine("Parent/child, Dock, outside and transitioning menu click routing: PASS.");
+    }
+
+    private static async Task VerifyHeldLeaveAndMenuAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(fixture, "held-pointer")).FullName;
+        var child = Fixture(folder, "child", 1, ".txt");
+        var commands = new PendingShellCommands();
+        using var panel = new DockFolderPanel(context with { Commands = commands }, attachToDesktop: false);
+        var owner = new Window();
+        var ownerHandle = new WindowInteropHelper(owner).EnsureHandle();
+        var edit = context.Configuration.BeginEdit();
+        try
+        {
+            panel.Open(Request(folder, FolderOpenMode.Grid, anchor, 1, DockFolderActivity.Held) with { OwnerHwnd = ownerHandle });
+            await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
+            panel.Invoke(Entry(child, DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed);
+            var rootWindow = WindowsPanel();
+            var sideWindow = WindowsPanel(child: true);
+            var side = panel.VisibleSidePane!;
+            var entry = sideWindow.Viewport.EntryAt(0)!;
+            var menuPoint = sideWindow.Viewport.MenuPointFor(0)!.Value;
+            var outside = new ScreenPixelPoint(-32000, -32000);
+            long step = Stopwatch.Frequency;
+            panel.UpdateHeldPointer(outside, 0, false, 0);
+            panel.UpdateHeldPointer(outside, 0, false, step);
+            Require(panel.State.IsOpen, "held leave is disabled by default");
+
+            var behavior = edit.Configuration.Behavior with { AutoCloseHeldFoldersOnPointerLeave = true, FolderLeaveDelayMs = 700 };
+            Require(context.Configuration.Preview(edit, edit.Configuration with { Behavior = behavior }) == SettingsChangeStatus.Applied,
+                "enable leave-close for held panels");
+            await side.OpenMenuAsync(entry, menuPoint);
+            var popup = FileMenuPopup(sideWindow);
+            var rows = ((StackPanel)((Border)popup.Child).Child).Children.OfType<Button>().Select(AutomationProperties.GetName);
+            Require(rows.SequenceEqual(["打开", "打开文件所在位置", "属性", "显示更多选项"]),
+                "file menu orders applicable commands with the native menu last");
+            await UntilAsync(() => PresentationSource.FromVisual(popup.Child) is HwndSource);
+            var menuTarget = ((HwndSource)PresentationSource.FromVisual(popup.Child)).Handle;
+            panel.HandlePointerDown(menuTarget);
+            Require(panel.State.IsMenuOpen, "the file menu's own popup HWND can receive input");
+
+            var extended = side.RunFileCommandAsync(FolderFileCommand.MoreOptions);
+            Require(panel.State.IsMenuOpen && commands.MenuRequest is { } shell && shell.Source == entry.Source && shell.Position == menuPoint,
+                "opening the native menu retains the shell source and keeps the group menu active");
+            panel.UpdateHeldPointer(outside, 0, false, 2 * step);
+            panel.UpdateHeldPointer(outside, 0, false, 3 * step);
+            Require(panel.State.IsOpen, "a native menu suspends held leave-close");
+            side.Escape();
+            await extended;
+            Require(panel.State.IsOpen && !panel.State.IsMenuOpen, "canceling the native menu resumes folder interaction");
+
+            panel.UpdateHeldPointer(outside, 0, false, 4 * step);
+            panel.UpdateHeldPointer(outside, rootWindow.Handle, false, 4 * step + step / 2);
+            panel.UpdateHeldPointer(outside, sideWindow.Handle, false, 5 * step);
+            panel.UpdateHeldPointer(outside, ownerHandle, false, 6 * step);
+            var rootBounds = panel.Bounds!.Value;
+            var sideBounds = side.Bounds!.Value;
+            var gap = new ScreenPixelPoint(sideBounds.Left >= rootBounds.Right ? rootBounds.Right : sideBounds.Right,
+                (Math.Max(rootBounds.Top, sideBounds.Top) + Math.Min(rootBounds.Bottom, sideBounds.Bottom)) / 2);
+            panel.UpdateHeldPointer(outside, 0, false, 7 * step);
+            panel.UpdateHeldPointer(gap, 0, false, 8 * step);
+            panel.UpdateHeldPointer(outside, 0, true, 9 * step);
+            panel.UpdateHeldPointer(outside, 0, true, 10 * step);
+            Require(panel.State.IsOpen, "Dock, both panes, their gap and a button gesture prevent leave-close");
+            panel.UpdateHeldPointer(outside, 0, false, 11 * step);
+            panel.UpdateHeldPointer(outside, 0, false, 11 * step + step / 2);
+            Require(panel.State.IsOpen, "the configured leave delay allows the pointer to return");
+            panel.UpdateHeldPointer(outside, 0, false, 12 * step);
+            Require(!panel.State.IsOpen && !rootWindow.IsVisible && !sideWindow.IsVisible, "leaving the group closes both panes once");
+        }
+        finally
+        {
+            context.Configuration.CancelPreview(edit);
+            owner.Close();
+        }
+        Console.WriteLine("Ordered popup menu, native handoff, held leave guards and shared close delay: PASS.");
     }
 
     private static async Task VerifyLoopAsync(DockFolderPanel navigation, string ancestor, string current)
@@ -820,6 +956,9 @@ internal static class Program
     private static FolderPanelWindow WindowsPanel(bool child = false) => Application.Current.Windows.OfType<FolderPanelWindow>()
         .Single(window => window.IsVisible && window.Title == (child ? "轻舟 Dock 子文件夹" : "轻舟 Dock 文件夹"));
 
+    private static Popup FileMenuPopup(FolderPanelWindow window) =>
+        ((Grid)((Border)window.Content).Child).Children.OfType<Popup>().Single();
+
     private static async Task UntilAsync(Func<bool> predicate)
     {
         var timeout = Stopwatch.StartNew();
@@ -839,6 +978,11 @@ internal static class Program
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetAncestor(nint window, uint flags);
 
+    private static bool IsNativeTopmost(nint window) => (GetWindowLong(window, -20) & 0x00000008) != 0;
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(nint window, int index);
+
     private sealed class PendingMenu : IShellMenuService
     {
         private readonly TaskCompletionSource<ShellMenuResult> result = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -852,6 +996,25 @@ internal static class Program
         {
             result.TrySetResult(new(generation, ShellMenuStatus.Canceled));
             return Task.CompletedTask;
+        }
+    }
+
+    private sealed class PendingShellCommands : IDockShellCommands
+    {
+        public ShellMenuRequest? MenuRequest { get; private set; }
+        public bool CanLocate(ShellSourceIdentity source) => true;
+        public bool CanRunAs(ShellSourceIdentity source, DockItemKind kind) => kind == DockItemKind.Application;
+        public bool CanShowMoreOptions(ShellSourceIdentity source) => true;
+        public Task<LaunchResult> LocateAsync(LaunchRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new LaunchResult(request.Generation, ShellLaunchStatus.Dispatched));
+        public Task<LaunchResult> RunAsAsync(LaunchRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new LaunchResult(request.Generation, ShellLaunchStatus.Dispatched));
+
+        public async Task<ShellMenuResult> ShowMoreOptionsAsync(ShellMenuRequest request, CancellationToken cancellationToken = default)
+        {
+            MenuRequest = request;
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return new(request.Generation, ShellMenuStatus.Canceled);
         }
     }
 
@@ -884,6 +1047,22 @@ internal static class Program
         {
             await completed.Task.WaitAsync(cancellationToken);
             yield return new(request.Generation, DirectoryBatchStatus.Completed, []);
+        }
+    }
+
+    private sealed class DelayedDirectoryRead(IDirectoryService inner, string delayedPath) : IDirectoryService
+    {
+        private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Release() => gate.SetResult();
+
+        public async IAsyncEnumerable<DirectoryBatch> ReadAsync(DirectoryRequest request,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            if (request.Directory.FileSystemPath == delayedPath)
+                await gate.Task.WaitAsync(cancellationToken);
+            await foreach (var batch in inner.ReadAsync(request, cancellationToken))
+                yield return batch;
         }
     }
 

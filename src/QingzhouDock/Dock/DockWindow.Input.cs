@@ -11,7 +11,7 @@ namespace QingzhouDock.Dock;
 
 internal sealed partial class DockWindow
 {
-    private bool MenuOpen => dockMenu is { IsOpen: true } || folderRequest is { } request &&
+    private bool MenuOpen => dockMenu is { IsOpen: true } || nativeDockMenuOpen || folderRequest is { } request &&
         context.FolderPanel.State is { IsOpen: true, IsMenuOpen: true } state && state.Generation == request.Generation;
 
     private bool PointerInPanel => folderRequest is { } request &&
@@ -51,11 +51,10 @@ internal sealed partial class DockWindow
             var tile = CreateTile(item.DisplayName, Glyph(item.Kind));
             tiles.Add(item.Id, new DockTile(item, tile.Button, tile.Image));
             DockTile current = tiles[item.Id];
-            if (folderRequest?.Item.Id == item.Id)
-                tile.Button.Tag = folderRequest.Activity;
             tile.Button.MouseEnter += (_, _) => OnTileEnter(current);
             tile.Button.MouseLeave += (_, _) => OnTileLeave(current);
-            tile.Button.Click += async (_, _) => await OnTileClick(current, TileClickMode(current.Item));
+            tile.Button.Click += async (_, _) => await OnTileClick(current, TileClickMode(current.Item),
+                explicitClick: tile.Button.IsMouseClick);
             EnableTileDrag(current);
             tile.Button.PreviewMouseDown += async (_, e) => await OnTileMiddleClick(current, e);
             Slots.Children.Add(tile.Button);
@@ -69,13 +68,12 @@ internal sealed partial class DockWindow
         }
     }
 
-    private (Button Button, Image Image) CreateTile(string label, string glyph)
+    private (DockTileButton Button, Image Image) CreateTile(string label, string glyph)
     {
         var icon = new Grid
         {
             IsHitTestVisible = false,
-            RenderTransform = CreateMotionTransform(),
-            RenderTransformOrigin = new Point(0.5, 0.5)
+            RenderTransform = new TranslateTransform()
         };
         var placeholder = new TextBlock
         {
@@ -90,7 +88,7 @@ internal sealed partial class DockWindow
         icon.Children.Add(placeholder);
         icon.Children.Add(image);
 
-        var button = new Button
+        var button = new DockTileButton
         {
             Content = icon,
             Style = (Style)FindResource("DockTile"),
@@ -99,22 +97,6 @@ internal sealed partial class DockWindow
             RenderTransformOrigin = new Point(0.5, 0.5)
         };
         button.Click += (_, _) => PlayClickMotion(button);
-        button.MouseEnter += (_, _) =>
-        {
-            labelText = label;
-            labelTarget = button;
-            Restart(labelTimer, 500);
-        };
-        button.MouseLeave += (_, _) =>
-        {
-            if (ReferenceEquals(labelTarget, button))
-            {
-                labelTarget = null;
-                labelTimer.Stop();
-                if (noticeIsLabel)
-                    HideNotice();
-            }
-        };
         AutomationProperties.SetName(button, label);
         return (button, image);
     }
@@ -201,7 +183,7 @@ internal sealed partial class DockWindow
             ? ShellLaunchMode.NewWindow : ShellLaunchMode.ToggleApplication;
     }
 
-    private async Task OnTileClick(DockTile tile, ShellLaunchMode mode = ShellLaunchMode.Open)
+    private async Task OnTileClick(DockTile tile, ShellLaunchMode mode = ShellLaunchMode.Open, bool explicitClick = false)
     {
         if (disposed || MenuOpen)
             return;
@@ -218,7 +200,7 @@ internal sealed partial class DockWindow
                 return;
             }
 
-            ShowFolder(tile.Item, DockFolderActivity.Held);
+            ShowFolder(tile.Item, DockFolderActivity.Held, explicitClick);
             return;
         }
 
@@ -226,7 +208,7 @@ internal sealed partial class DockWindow
         await Launch(tile, mode);
     }
 
-    private void ShowFolder(DockItem item, DockFolderActivity activity)
+    private void ShowFolder(DockItem item, DockFolderActivity activity, bool explicitClick = false)
     {
         if (source is null || !TryGetAnchor(item.Id, out DockAnchor? anchor) || anchor is null)
             return;
@@ -237,19 +219,17 @@ internal sealed partial class DockWindow
         {
             if (current.Activity == activity)
                 return;
-            request = current with { Activity = activity, Anchor = anchor };
+            request = current with { Activity = activity, Anchor = anchor, ExplicitClick = explicitClick };
         }
         else
         {
             CloseFolder();
-            request = new DockFolderRequest(item, anchor, activity, ++nextFolderGeneration, source.Handle);
+            request = new DockFolderRequest(item, anchor, activity, ++nextFolderGeneration, source.Handle, explicitClick);
         }
 
         bool selecting = activity == DockFolderActivity.Held;
         folderRequest = request;
         context.FolderPanel.Open(request);
-        if (folderRequest is { } opened && context.FolderPanel.State.IsOpen)
-            tiles[item.Id].Button.Tag = opened.Activity;
         if (selecting && !context.FolderPanel.State.IsOpen)
             ShowNotice(item.DisplayName, "无法打开文件夹面板。", tiles[item.Id].Button);
     }
@@ -260,8 +240,6 @@ internal sealed partial class DockWindow
             return;
 
         folderRequest = null;
-        if (tiles.TryGetValue(request.Item.Id, out var previous))
-            previous.Button.Tag = null;
         context.FolderPanel.Close(request.Generation);
     }
 
@@ -292,19 +270,13 @@ internal sealed partial class DockWindow
         if (!state.IsOpen)
         {
             folderRequest = null;
-            if (tiles.TryGetValue(request.Item.Id, out var previous))
-                previous.Button.Tag = null;
             ScheduleLeave();
             QueueDisplayUpdate();
             return;
         }
 
         if (state.Activity == DockFolderActivity.Held && request.Activity == DockFolderActivity.Preview)
-        {
             folderRequest = request with { Activity = DockFolderActivity.Held };
-            if (tiles.TryGetValue(request.Item.Id, out var promoted))
-                promoted.Button.Tag = DockFolderActivity.Held;
-        }
 
         if (state.IsMenuOpen)
         {
@@ -383,7 +355,8 @@ internal sealed partial class DockWindow
         }
     }
 
-    private async Task Launch(DockTile tile, ShellLaunchMode mode)
+    private async Task Launch(DockTile tile, ShellLaunchMode mode,
+        Func<LaunchRequest, CancellationToken, Task<LaunchResult>>? command = null)
     {
         if (source is null)
             return;
@@ -393,7 +366,7 @@ internal sealed partial class DockWindow
         CancellationToken cancellationToken = lifetime.Token;
         try
         {
-            LaunchResult result = await context.Launcher.LaunchAsync(
+            LaunchResult result = await (command ?? context.Launcher.LaunchAsync)(
                 new LaunchRequest(Identity(tile.Item), tile.Item.Launch, generation, source.Handle, mode), cancellationToken);
             if (disposed || result.Generation != nextLaunchGeneration ||
                 !tiles.TryGetValue(tile.Item.Id, out DockTile? current) || !ReferenceEquals(current, tile))
@@ -429,20 +402,13 @@ internal sealed partial class DockWindow
 
     private void ShowNotice(string title, string message, Button target)
     {
-        if (!PresentNotice($"{title} · {message}", target, isLabel: false))
+        if (!PresentNotice($"{title} · {message}", target))
             context.Notify($"{title} · {message}");
         else
             Restart(noticeTimer, 3500);
     }
 
-    private void ShowHoverLabel()
-    {
-        if (!MenuOpen && !EditingDock && notice is not { IsVisible: true } && labelTarget is { IsMouseOver: true } target &&
-            labelText is { } text)
-            PresentNotice(text, target, isLabel: true);
-    }
-
-    private bool PresentNotice(string text, Button target, bool isLabel)
+    private bool PresentNotice(string text, Button target)
     {
         if (!IsVisible || !expanded || !target.IsVisible || !DesktopWindowLayer.IsAttached(nativeWindow) ||
             DockDisplay.Find(effective.Layout.MonitorId) is not { } display)
@@ -465,7 +431,6 @@ internal sealed partial class DockWindow
         label.Foreground = (Brush)Resources["DockForeground"];
         if (notice is null or { ClosedByDesktop: true })
             notice = new DockDesktopNote();
-        noticeIsLabel = isLabel;
         return notice.Present(content, ScreenBounds(target), display.WorkArea, effective.Layout.Edge,
             DockWindows.ReadDpi(nativeWindow));
     }
@@ -474,12 +439,11 @@ internal sealed partial class DockWindow
     {
         if (notice is { ClosedByDesktop: false, IsVisible: true })
             notice.Hide();
-        noticeIsLabel = false;
     }
 
     private void RequestIcons(uint dpi)
     {
-        double maximumDisplaySize = iconSize * (MotionEnabled ? MotionMagnification * DockPointerMotion.ClickScale : 1);
+        double maximumDisplaySize = iconSize * (MotionEnabled ? MotionMagnification : 1);
         int pixels = Math.Clamp((int)Math.Ceiling(maximumDisplaySize * dpi / 96), 16, 512);
         if (pixels == loadedIconPixels)
             return;
@@ -517,4 +481,22 @@ internal sealed partial class DockWindow
         item.Source.Kind == DockSourceKind.FileSystem ? item.Source.Path : null, item.Source.KnownLocation);
 
     private sealed record DockTile(DockItem Item, Button Button, Image Image);
+
+    private sealed class DockTileButton : Button
+    {
+        internal bool IsMouseClick { get; private set; }
+
+        protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+        {
+            IsMouseClick = true;
+            try
+            {
+                base.OnMouseLeftButtonUp(e);
+            }
+            finally
+            {
+                IsMouseClick = false;
+            }
+        }
+    }
 }

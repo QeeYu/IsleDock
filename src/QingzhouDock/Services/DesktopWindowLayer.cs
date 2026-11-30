@@ -15,6 +15,8 @@ public static class DesktopWindowLayer
     private const int ToolWindow = 0x00000080;
     private const int AppWindow = 0x00040000;
     private const int NoRedirectionBitmap = 0x00200000;
+    private const int TopmostWindow = -1;
+    private const int NonTopmostWindow = -2;
     private const uint NoSize = 0x0001;
     private const uint NoMove = 0x0002;
     private const uint NoZOrder = 0x0004;
@@ -30,21 +32,24 @@ public static class DesktopWindowLayer
     private static nint shell;
     private static nint desktopHost;
 
-    public static bool TryAttach(nint window)
+    public static bool TryAttach(nint window) => TryAttach(window, preserveVisibility: false);
+
+    internal static bool TryAttach(nint window, bool preserveVisibility)
     {
         var host = FindDesktopHost();
         if (host == 0 || !IsAlive(window))
             return false;
 
         if (UsesSiblingPlacement(host))
-            return AttachSibling(window, host);
+            return AttachSibling(window, host, preserveVisibility);
 
         if (GetAncestor(window, Parent) == host && (GetWindowLongPtr(window, Style) & Child) != 0)
             return true;
 
         var style = GetWindowLongPtr(window, Style);
         var extended = GetWindowLongPtr(window, ExtendedStyle);
-        SetWindowPos(window, -2, 0, 0, 0, 0, NoMove | NoSize | NoActivate | HideWindow);
+        if (!preserveVisibility)
+            SetWindowPos(window, NonTopmostWindow, 0, 0, 0, 0, NoMove | NoSize | NoActivate | HideWindow);
         SetWindowLongPtr(window, ExtendedStyle, (extended | ToolWindow) & ~(Topmost | AppWindow));
         SetWindowLongPtr(window, Style, (style | Child) & ~Popup);
         _ = SetParent(window, host);
@@ -57,6 +62,36 @@ public static class DesktopWindowLayer
         // Insert above the desktop icon view, inside this parent only.
         RemovePropW(window, DesktopSurfaceProperty);
         return SetWindowPos(window, 0, 0, 0, 0, 0, NoMove | NoSize | NoActivate | FrameChanged);
+    }
+
+    internal static bool TryPlaceForegroundPanel(nint window, ScreenPixelRect bounds, bool raise)
+    {
+        if (!IsAlive(window))
+            return false;
+
+        var style = GetWindowLongPtr(window, Style);
+        var wasChild = (style & Child) != 0;
+        var wasSibling = RemovePropW(window, DesktopSurfaceProperty) != 0;
+        if (wasChild)
+        {
+            _ = SetParent(window, 0);
+            var parent = GetAncestor(window, Parent);
+            if (parent != 0 && parent != GetDesktopWindow())
+                return false;
+            SetWindowLongPtr(window, Style, (style | Popup) & ~Child);
+        }
+
+        var flags = NoActivate | NoOwnerZOrder | (wasChild ? FrameChanged : 0);
+        if (!raise && !wasChild && !wasSibling)
+            flags |= NoZOrder;
+        var raiseVisiblePanel = raise && IsWindowVisible(window);
+        if (!SetWindowPos(window, raiseVisiblePanel ? TopmostWindow : 0,
+            bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, flags))
+            return false;
+
+        // HWND_TOP alone can leave a nonactivating panel behind the foreground app.
+        // Demoting immediately puts it at the head of the ordinary window band.
+        return !raiseVisiblePanel || SetWindowPos(window, NonTopmostWindow, 0, 0, 0, 0, NoMove | NoSize | NoActivate | NoOwnerZOrder);
     }
 
     public static bool IsAttached(nint window) =>
@@ -124,14 +159,15 @@ public static class DesktopWindowLayer
             (foreground == GetShellWindow() && IsWindowVisible(host));
     }
 
-    private static bool AttachSibling(nint window, nint host)
+    private static bool AttachSibling(nint window, nint host, bool preserveVisibility)
     {
         if (IsDesktopSibling(window))
             return true;
 
         var style = GetWindowLongPtr(window, Style);
         var extended = GetWindowLongPtr(window, ExtendedStyle);
-        SetWindowPos(window, -2, 0, 0, 0, 0, NoMove | NoSize | NoActivate | HideWindow);
+        if (!preserveVisibility)
+            SetWindowPos(window, NonTopmostWindow, 0, 0, 0, 0, NoMove | NoSize | NoActivate | HideWindow);
         if ((style & Child) != 0)
         {
             _ = SetParent(window, 0);
@@ -208,6 +244,9 @@ public static class DesktopWindowLayer
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetShellWindow();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetDesktopWindow();
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetForegroundWindow();

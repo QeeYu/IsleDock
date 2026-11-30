@@ -112,28 +112,24 @@ internal sealed partial class DockWindow
 
     private void PlayClickMotion(Button button)
     {
-        if (!MotionEnabled || button.Content is not FrameworkElement { RenderTransform: TransformGroup group })
+        if (!MotionEnabled || button.Content is not FrameworkElement { RenderTransform: TranslateTransform offset })
             return;
 
-        var size = (ScaleTransform)group.Children[0];
-        var offset = (TranslateTransform)group.Children[1];
         Point position = Movement(0, DockPointerMotion.ClickLift);
-        Pulse(size, ScaleTransform.ScaleXProperty, 1, DockPointerMotion.ClickScale);
-        Pulse(size, ScaleTransform.ScaleYProperty, 1, DockPointerMotion.ClickScale);
-        Pulse(offset, TranslateTransform.XProperty, 0, position.X);
-        Pulse(offset, TranslateTransform.YProperty, 0, position.Y);
+        if (DockGeometry.Horizontal(effective.Layout.Edge))
+            Nudge(offset, TranslateTransform.YProperty, position.Y);
+        else
+            Nudge(offset, TranslateTransform.XProperty, position.X);
     }
 
-    private static void Pulse(Animatable target, DependencyProperty property, double rest, double peak)
+    private static void Nudge(TranslateTransform target, DependencyProperty property, double distance)
     {
-        if (rest == peak)
-            return;
         var transition = new DoubleAnimationUsingKeyFrames { FillBehavior = FillBehavior.Stop };
         transition.KeyFrames.Add(new LinearDoubleKeyFrame((double)target.GetValue(property), KeyTime.FromTimeSpan(TimeSpan.Zero)));
-        transition.KeyFrames.Add(new EasingDoubleKeyFrame(peak, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(75)),
-            new QuadraticEase { EasingMode = EasingMode.EaseOut }));
-        transition.KeyFrames.Add(new EasingDoubleKeyFrame(rest, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(205)),
-            new QuadraticEase { EasingMode = EasingMode.EaseInOut }));
+        transition.KeyFrames.Add(new EasingDoubleKeyFrame(distance, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(50)),
+            new CubicEase { EasingMode = EasingMode.EaseOut }));
+        transition.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(155)),
+            new SineEase { EasingMode = EasingMode.EaseInOut }));
         target.BeginAnimation(property, transition);
     }
 }

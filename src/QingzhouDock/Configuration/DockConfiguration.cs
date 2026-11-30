@@ -81,4 +81,5 @@ public sealed record DockBehavior(
     bool ReduceMotion = false,
     bool StartWithWindows = false,
     DockHotkey? ShowDockHotkey = null,
-    DockNewWindowGesture NewWindowGesture = DockNewWindowGesture.ControlClick);
+    DockNewWindowGesture NewWindowGesture = DockNewWindowGesture.ControlClick,
+    bool AutoCloseHeldFoldersOnPointerLeave = false);

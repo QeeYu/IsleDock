@@ -117,10 +117,15 @@ internal static class Program
         SliderAt(window, "Dock 背景不透明度").Value = 28;
         Go(window, 3);
         SliderAt(window, "面板图标大小").Value = 70;
+        Find<CheckBox>(window, check => Equals(check.Content, "指针移开后关闭点击打开的面板")).IsChecked = true;
+        SliderAt(window, "移开后关闭等待").Value = 800;
         Click(window, "保存设置");
         WaitUntil(() => session.Committed.Layout.IconSize == 64 && !Busy(window));
-        Check(Wait(store.LoadAsync()).Configuration.Layout is { IconSize: 64, FolderPanelIconSize: 70, BackgroundOpacity: 0.28 },
+        var saved = Wait(store.LoadAsync()).Configuration;
+        Check(saved.Layout is { IconSize: 64, FolderPanelIconSize: 70, BackgroundOpacity: 0.28 },
             "appearance persists after reloading from disk");
+        Check(saved.Behavior is { AutoCloseHeldFoldersOnPointerLeave: true, FolderLeaveDelayMs: 800 },
+            "held-folder auto-close and its delay persist");
 
         Go(window, 4);
         Capture(window, Path.Combine(run, "04-behavior.png"));

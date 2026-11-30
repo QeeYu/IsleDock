@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 namespace QingzhouDock.Shell;
@@ -16,20 +15,50 @@ internal sealed class WindowsApplicationWindows
     private const int Restore = 9;
     private readonly Dictionary<string, Window> lastWindows = new(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly Regex BrowserApp = new(@"(?:^|\s)""?--app(?:-id)?(?=[=\s""]|$)", RegexOptions.IgnoreCase);
-    private static readonly Regex BrowserProfile = new(
-        @"(?:^|\s)""?--(?:profile-directory|user-data-dir|guest|incognito|inprivate)(?=[=\s""]|$)", RegexOptions.IgnoreCase);
-    private static readonly Regex NewWindow = new(@"(?:^|\s)""?--new-window(?=[=\s""]|$)", RegexOptions.IgnoreCase);
-
     internal static bool IsChromiumBrowser(string executable) => Path.GetFileName(executable).ToLowerInvariant() is
         "msedge.exe" or "chrome.exe" or "chromium.exe";
 
-    internal static bool HasBrowserApp(string? arguments) => arguments is not null && BrowserApp.IsMatch(arguments);
+    internal static bool HasBrowserTarget(string? arguments) => ReadBrowserSwitches(arguments).Any(name => name is
+        "--app" or "--app-id" or "--profile-directory" or "--user-data-dir" or "--guest" or "--incognito" or "--inprivate");
 
-    internal static bool HasBrowserTarget(string? arguments) => HasBrowserApp(arguments) ||
-        (arguments is not null && BrowserProfile.IsMatch(arguments));
+    internal static string? BrowserNewWindowArguments(string? existingArguments, string? extraArguments)
+    {
+        if (ReadBrowserSwitches(existingArguments).Concat(ReadBrowserSwitches(extraArguments)).Any(name => name is
+            "--app" or "--app-id" or "--new-window"))
+            return extraArguments;
 
-    internal static bool HasNewWindowSwitch(string? arguments) => arguments is not null && NewWindow.IsMatch(arguments);
+        return string.IsNullOrWhiteSpace(extraArguments) ? "--new-window" : "--new-window " + extraArguments;
+    }
+
+    private static IEnumerable<string> ReadBrowserSwitches(string? arguments)
+    {
+        if (string.IsNullOrWhiteSpace(arguments))
+            yield break;
+
+        // The Windows parser treats the first token as the executable name.
+        var values = CommandLineToArgvW("browser.exe " + arguments, out var count);
+        if (values == 0)
+            yield break;
+
+        try
+        {
+            for (int index = 1; index < count; index++)
+            {
+                var argument = Marshal.PtrToStringUni(Marshal.ReadIntPtr(values, index * nint.Size))!;
+                if (argument == "--")
+                    yield break;
+                if (argument.StartsWith("--", StringComparison.Ordinal))
+                {
+                    int equals = argument.IndexOf('=');
+                    yield return (equals < 0 ? argument : argument[..equals]).ToLowerInvariant();
+                }
+            }
+        }
+        finally
+        {
+            _ = LocalFree(values);
+        }
+    }
 
     internal static bool IsCommandLauncher(string executable, string? arguments) =>
         !string.IsNullOrWhiteSpace(arguments) && Path.GetFileName(executable).ToLowerInvariant() is
@@ -210,6 +239,12 @@ internal sealed class WindowsApplicationWindows
 
     [DllImport("dwmapi.dll", ExactSpelling = true)]
     private static extern int DwmGetWindowAttribute(nint window, int attribute, out uint value, int size);
+
+    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern nint CommandLineToArgvW(string commandLine, out int arguments);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern nint LocalFree(nint memory);
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint process);

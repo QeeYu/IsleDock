@@ -13,7 +13,7 @@ namespace QingzhouDock.Dock;
 
 internal sealed partial class DockWindow : Window, IDockSurface
 {
-    private const double FrameSize = 14;
+    private const double FramePadding = 2;
     private readonly DockSurfaceContext context;
     private readonly Dictionary<Guid, DockTile> tiles = [];
     private readonly DispatcherTimer hover;
@@ -21,11 +21,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
     private readonly DispatcherTimer noticeTimer;
     private readonly CancellationTokenSource lifetime = new();
     private readonly DockWindows.WindowEvent windowEvent;
-    private readonly DispatcherTimer labelTimer;
     private DockDesktopNote? notice;
-    private Button? labelTarget;
-    private string? labelText;
-    private bool noticeIsLabel;
     private HwndSource? source;
     private nint nativeWindow;
     private nint foregroundHook;
@@ -61,12 +57,23 @@ internal sealed partial class DockWindow : Window, IDockSurface
         hover = NewTimer(OnHoverElapsed);
         leave = NewTimer(OnLeaveElapsed);
         noticeTimer = NewTimer(HideNotice);
-        labelTimer = NewTimer(ShowHoverLabel);
+        Bar.Padding = new Thickness(FramePadding);
 
         Bar.MouseEnter += (_, _) => leave.Stop();
         Bar.MouseLeave += (_, _) => { ClearPointerMotion(); ScheduleLeave(); };
-        Bar.PreviewMouseMove += (_, e) => UpdatePointerMotion(e.GetPosition(Slots));
+        Bar.PreviewMouseMove += (_, e) =>
+        {
+            if (DragGrip.IsMouseOver)
+                ClearPointerMotion();
+            else
+                UpdatePointerMotion(e.GetPosition(Slots));
+        };
         RegisterDockEditing();
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible)
+                CloseDockMenu();
+        };
         EdgeSensor.MouseEnter += (_, _) => RevealFromEdge();
         Viewport.PreviewMouseWheel += ScrollDock;
         Viewport.ScrollChanged += (_, _) =>
@@ -228,9 +235,9 @@ internal sealed partial class DockWindow : Window, IDockSurface
 
         uint dpi = DockWindows.ReadDpi(nativeWindow);
         ScreenPixelRect area = effective.Layout.RespectWorkArea ? display.WorkArea : display.Bounds;
-        double runLength = FrameSize + 2 * iconClearance + slotSize * Slots.Children.Count +
+        double runLength = 2 * (FramePadding + iconClearance) + slotSize * Slots.Children.Count +
             spacing * Math.Max(0, Slots.Children.Count - 1) + (effective.Layout.PositionLocked ? 0 : GripSize);
-        double thickness = slotSize + FrameSize + liftClearance;
+        double thickness = slotSize + 2 * FramePadding + liftClearance;
         var position = positionDraft ?? (effective.Layout.AnchorFraction, effective.Layout.EdgeOffset);
         var placement = DockGeometry.Place(area, effective.Layout.Edge, dpi, runLength, thickness, !expanded,
             position.AnchorFraction, position.EdgeOffset);
@@ -316,27 +323,41 @@ internal sealed partial class DockWindow : Window, IDockSurface
     {
         iconSize = Math.Clamp(effective.Layout.IconSize, 12, 256);
         spacing = Math.Clamp(effective.Layout.IconSpacing, 0, 64);
-        slotSize = iconSize + 10;
+        slotSize = iconSize + 6;
         double extra = slotSize * (MotionMagnification - 1);
         iconClearance = MotionEnabled ? DockPointerMotion.RunClearance(extra) : 0;
-        liftClearance = MotionEnabled ? DockPointerMotion.EdgeClearance(extra) : 0;
+        liftClearance = MotionEnabled ? DockPointerMotion.EdgeClearance(extra, MotionMagnification) : 0;
         bool horizontal = DockGeometry.Horizontal(effective.Layout.Edge);
         DragGrip.Visibility = effective.Layout.PositionLocked ? Visibility.Collapsed : Visibility.Visible;
         DragGrip.Width = horizontal ? GripSize : double.NaN;
         DragGrip.Height = horizontal ? double.NaN : GripSize;
-        DockPanel.SetDock(DragGrip, horizontal ? System.Windows.Controls.Dock.Left : System.Windows.Controls.Dock.Top);
+        DragGrip.HorizontalAlignment = horizontal ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+        DragGrip.VerticalAlignment = horizontal ? VerticalAlignment.Stretch : VerticalAlignment.Top;
         Slots.Orientation = horizontal ? Orientation.Horizontal : Orientation.Vertical;
-        Slots.Margin = effective.Layout.Edge switch
+        // The drawable window has room for motion around the smaller visible plate.
+        var clearance = effective.Layout.Edge switch
         {
-            DockEdge.Top => new(iconClearance, 0, iconClearance, liftClearance),
-            DockEdge.Bottom => new(iconClearance, liftClearance, iconClearance, 0),
-            DockEdge.Left => new(0, iconClearance, liftClearance, iconClearance),
-            _ => new(liftClearance, iconClearance, 0, iconClearance)
+            DockEdge.Top => new Thickness(iconClearance, 0, iconClearance, liftClearance),
+            DockEdge.Bottom => new Thickness(iconClearance, liftClearance, iconClearance, 0),
+            DockEdge.Left => new Thickness(0, iconClearance, liftClearance, iconClearance),
+            _ => new Thickness(liftClearance, iconClearance, 0, iconClearance)
         };
-        Backplate.Margin = Slots.Margin;
+        Backplate.Margin = clearance;
+        DragGrip.Margin = horizontal ? new Thickness(clearance.Left, clearance.Top, 0, clearance.Bottom)
+            : new Thickness(clearance.Left, clearance.Top, clearance.Right, 0);
+        double grip = effective.Layout.PositionLocked ? 0 : GripSize;
+        Slots.Margin = new Thickness(clearance.Left + (horizontal ? grip : 0),
+            clearance.Top + (horizontal ? 0 : grip), clearance.Right, clearance.Bottom);
         Viewport.HorizontalScrollBarVisibility = horizontal ? ScrollBarVisibility.Hidden : ScrollBarVisibility.Disabled;
         Viewport.VerticalScrollBarVisibility = horizontal ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Hidden;
 
+        var iconMargin = effective.Layout.Edge switch
+        {
+            DockEdge.Top => new Thickness(0, 0, 0, 2),
+            DockEdge.Bottom => new Thickness(0, 2, 0, 0),
+            DockEdge.Left => new Thickness(0, 0, 2, 0),
+            _ => new Thickness(2, 0, 0, 0)
+        };
         for (int index = 0; index < Slots.Children.Count; index++)
         {
             var button = (Button)Slots.Children[index];
@@ -344,10 +365,13 @@ internal sealed partial class DockWindow : Window, IDockSurface
             button.Height = slotSize;
             double gap = index + 1 == Slots.Children.Count ? 0 : spacing;
             button.Margin = horizontal ? new Thickness(0, 0, gap, 0) : new Thickness(0, 0, 0, gap);
-            if (button.Content is FrameworkElement icon)
+            if (button.Content is Grid icon)
+            {
                 icon.Width = icon.Height = iconSize;
-            if (button.Content is Grid iconGrid && iconGrid.Children[0] is TextBlock glyph)
-                glyph.FontSize = iconSize * 0.72;
+                icon.Margin = iconMargin;
+                if (icon.Children[0] is TextBlock glyph)
+                    glyph.FontSize = iconSize * 0.72;
+            }
         }
         ClearPointerMotion(animate: false);
         if (Bar.IsMouseOver && IsVisible)
@@ -364,9 +388,6 @@ internal sealed partial class DockWindow : Window, IDockSurface
             Resources["DockBackground"] = SystemColors.WindowBrush;
             Resources["DockForeground"] = SystemColors.WindowTextBrush;
             Resources["DockBorder"] = SystemColors.WindowTextBrush;
-            Resources["DockHover"] = SystemColors.WindowBrush;
-            Resources["DockHoverOutline"] = SystemColors.HighlightBrush;
-            Resources["DockPressed"] = SystemColors.ControlBrush;
             Resources["DockFocus"] = SystemColors.HighlightBrush;
             EdgeSensor.Background = SystemColors.WindowTextBrush;
             return;
@@ -379,9 +400,6 @@ internal sealed partial class DockWindow : Window, IDockSurface
         Resources["DockBackground"] = Brush(dark ? 0x2C2C2C : 0xF9F9F9, Math.Max((byte)1, opacity));
         Resources["DockForeground"] = Brush(dark ? 0xFFFFFF : 0x1B1B1B);
         Resources["DockBorder"] = Brush(dark ? 0x484848 : 0xD6D6D6, opacity);
-        Resources["DockHover"] = Brush(dark ? 0x3E3E3E : 0xEDEDED, opacity);
-        Resources["DockHoverOutline"] = Brushes.Transparent;
-        Resources["DockPressed"] = Brush(dark ? 0x373737 : 0xE5E5E5, opacity);
         Resources["DockFocus"] = SystemColors.AccentColorBrush;
         EdgeSensor.Background = new SolidColorBrush(Color.FromArgb(24, 174, 181, 192));
     }
@@ -427,6 +445,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
     protected override void OnClosed(EventArgs e)
     {
         closed = true;
+        CloseDockMenu();
         base.OnClosed(e);
     }
 
@@ -442,7 +461,6 @@ internal sealed partial class DockWindow : Window, IDockSurface
         hover.Stop();
         leave.Stop();
         noticeTimer.Stop();
-        labelTimer.Stop();
         if (notice is { ClosedByDesktop: false })
             notice.Close();
         if (folderRequest is { } request)

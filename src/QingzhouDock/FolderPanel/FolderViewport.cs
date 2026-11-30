@@ -42,7 +42,6 @@ internal sealed class FolderViewport : ScrollViewer
 
     internal event Action<DirectoryEntry, bool>? Invoked;
     internal event Action<DirectoryEntry>? ItemFocused;
-    internal event Action<string?>? HoverHintChanged;
     internal event Action? SlotsReady;
     internal event Action<DirectoryEntry, ScreenPixelPoint>? MenuRequested;
     internal event Action? GestureEnded;
@@ -206,8 +205,6 @@ internal sealed class FolderViewport : ScrollViewer
     private FolderTile CreateTile()
     {
         var tile = new FolderTile(icons, () => IconsRequested++);
-        tile.MouseEnter += (_, _) => HoverHintChanged?.Invoke(tile.Entry?.DisplayName);
-        tile.MouseLeave += (_, _) => HoverHintChanged?.Invoke(null);
         tile.GotKeyboardFocus += (_, _) =>
         {
             if (tile.Entry is { } item)
@@ -353,9 +350,9 @@ internal sealed class FolderTile : Button
             return;
         this.selected = selected;
         if (selected)
-            SetResourceReference(BackgroundProperty, FolderPanelWindow.SelectionColor);
+            SetResourceReference(BorderBrushProperty, FolderPanelWindow.SelectionColor);
         else
-            Background = Brushes.Transparent;
+            ClearValue(BorderBrushProperty);
     }
 
     internal void Unbind()

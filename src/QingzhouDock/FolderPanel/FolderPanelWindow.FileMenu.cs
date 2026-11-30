@@ -2,21 +2,22 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
-using System.Windows.Media;
+using System.Windows.Interop;
 using System.Windows.Media.Effects;
 using QingzhouDock.Services;
 
 namespace QingzhouDock.FolderPanel;
 
-internal enum FolderFileCommand { Open, Cut, Copy, Recycle, Properties }
+internal enum FolderFileCommand { Open, Locate, RunAs, NewWindow, Properties, Cut, Copy, Recycle, MoreOptions }
 
 internal sealed partial class FolderPanelWindow
 {
-    private readonly Canvas fileMenuSurface = new()
+    private readonly Popup fileMenu = new()
     {
-        Visibility = Visibility.Collapsed,
-        Background = Brushes.Transparent,
-        ClipToBounds = true
+        AllowsTransparency = true,
+        Placement = PlacementMode.RelativePoint,
+        PopupAnimation = PopupAnimation.None,
+        StaysOpen = true
     };
 
     internal event Action? FileMenuDismissRequested;
@@ -24,36 +25,49 @@ internal sealed partial class FolderPanelWindow
 
     private void AddFileMenuSurface(Grid grid)
     {
-        Grid.SetRowSpan(fileMenuSurface, grid.RowDefinitions.Count);
-        grid.Children.Add(fileMenuSurface);
-        fileMenuSurface.PreviewMouseDown += (_, e) =>
-        {
-            if (e.OriginalSource == fileMenuSurface)
-            {
-                e.Handled = true;
-                FileMenuDismissRequested?.Invoke();
-            }
-        };
+        fileMenu.PlacementTarget = surface;
+        grid.Children.Add(fileMenu);
     }
 
-    internal void ShowFileMenu(ScreenPixelPoint position, bool supportsFileActions)
+    internal bool IsFileMenuInput(nint target) => fileMenu.IsOpen && fileMenu.Child is { } child &&
+        PresentationSource.FromVisual(child) is HwndSource host && PanelNative.IsInputFor(target, host.Handle);
+    internal bool IsPointerOverFileMenu => fileMenu.Child is { IsMouseOver: true };
+
+    internal void ShowFileMenu(ScreenPixelPoint position, bool supportsFileActions, bool canLocate, bool canRunAs,
+        bool canOpenNewWindow, bool canShowMore)
     {
         CloseBreadcrumbMenu();
-        ScheduleHint(null);
         ClearFileMenu();
-        fileMenuSurface.Visibility = Visibility.Visible;
-        UpdateLayout();
-
-        var card = new Border { BorderThickness = new(1), CornerRadius = new(8), Padding = new(4) };
+        var card = new Border { BorderThickness = new(1), CornerRadius = new(8), Padding = new(4), Margin = new(5), MinWidth = 180 };
         card.SetResourceReference(Border.BackgroundProperty, ControlColor);
         card.SetResourceReference(Border.BorderBrushProperty, BorderColor);
         if (!SystemParameters.HighContrast)
             card.Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 2, Opacity = .22 };
         KeyboardNavigation.SetTabNavigation(card, KeyboardNavigationMode.Cycle);
         KeyboardNavigation.SetDirectionalNavigation(card, KeyboardNavigationMode.Cycle);
+        card.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape)
+                return;
+            e.Handled = true;
+            FileMenuDismissRequested?.Invoke();
+        };
         var commands = new StackPanel();
         card.Child = commands;
 
+        var open = TextCommand("\uE8E5", "打开", FolderFileCommand.Open);
+        commands.Children.Add(open);
+        if (canLocate)
+            commands.Children.Add(TextCommand("\uE838", "打开文件所在位置", FolderFileCommand.Locate));
+        if (canRunAs)
+            commands.Children.Add(TextCommand("\uE72E", "以管理员身份打开", FolderFileCommand.RunAs));
+        if (canOpenNewWindow)
+            commands.Children.Add(TextCommand("\uE8A7", "打开新窗口", FolderFileCommand.NewWindow));
+        var properties = TextCommand("\uE946", "属性", FolderFileCommand.Properties);
+        properties.IsEnabled = supportsFileActions;
+        commands.Children.Add(properties);
+
+        AddSeparator(commands);
         var fileTools = new UniformGrid { Rows = 1 };
         var cut = IconCommand("\uE8C6", "剪切", "剪切", FolderFileCommand.Cut);
         cut.IsEnabled = supportsFileActions;
@@ -65,36 +79,30 @@ internal sealed partial class FolderPanelWindow
         recycle.IsEnabled = supportsFileActions;
         fileTools.Children.Add(recycle);
         commands.Children.Add(fileTools);
-        var separator = new Border { Height = 1, Margin = new Thickness(4, 3, 4, 3) };
-        separator.SetResourceReference(Border.BackgroundProperty, BorderColor);
-        commands.Children.Add(separator);
-        var open = TextCommand("\uE8E5", "打开", FolderFileCommand.Open);
-        commands.Children.Add(open);
-        var properties = TextCommand("\uE946", "属性", FolderFileCommand.Properties);
-        properties.IsEnabled = supportsFileActions;
-        commands.Children.Add(properties);
-
-        var width = Math.Max(1, Math.Min(184, fileMenuSurface.ActualWidth - 8));
-        card.Width = width;
-        card.Measure(new(width, double.PositiveInfinity));
-        if (card.DesiredSize.Height > fileMenuSurface.ActualHeight - 8)
+        if (canShowMore)
         {
-            card.Child = new ScrollViewer { Content = commands, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            card.Height = Math.Max(1, fileMenuSurface.ActualHeight - 8);
-            card.Measure(new(width, card.Height));
+            AddSeparator(commands);
+            commands.Children.Add(TextCommand("\uE712", "显示更多选项", FolderFileCommand.MoreOptions));
         }
-        var point = PresentationSource.FromVisual(fileMenuSurface) is not null
-            ? fileMenuSurface.PointFromScreen(new Point(position.X, position.Y)) : new Point(4, 4);
-        Canvas.SetLeft(card, Math.Clamp(point.X, 4, Math.Max(4, fileMenuSurface.ActualWidth - width - 4)));
-        Canvas.SetTop(card, Math.Clamp(point.Y, 4, Math.Max(4, fileMenuSurface.ActualHeight - card.DesiredSize.Height - 4)));
-        fileMenuSurface.Children.Add(card);
+
+        var point = surface.PointFromScreen(new Point(position.X, position.Y));
+        fileMenu.PlacementRectangle = new Rect(point, new Size());
+        fileMenu.Child = card;
+        fileMenu.IsOpen = true;
         open.Focus();
     }
 
     internal void ClearFileMenu()
     {
-        fileMenuSurface.Children.Clear();
-        fileMenuSurface.Visibility = Visibility.Collapsed;
+        fileMenu.IsOpen = false;
+        fileMenu.Child = null;
+    }
+
+    private static void AddSeparator(Panel commands)
+    {
+        var separator = new Border { Height = 1, Margin = new Thickness(4, 3, 4, 3) };
+        separator.SetResourceReference(Border.BackgroundProperty, BorderColor);
+        commands.Children.Add(separator);
     }
 
     private Button IconCommand(string glyph, string caption, string label, FolderFileCommand command)

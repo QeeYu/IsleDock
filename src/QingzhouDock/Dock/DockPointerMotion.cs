@@ -4,8 +4,7 @@ internal static class DockPointerMotion
 {
     private const double Radius = 2.2;
     internal const double HoverLift = 5;
-    internal const double ClickLift = 4;
-    internal const double ClickScale = 1.055;
+    internal const double ClickLift = 3;
 
     internal static double Weight(double pointerIndex, int index)
     {
@@ -34,6 +33,7 @@ internal static class DockPointerMotion
         return growth;
     }
 
-    internal static double RunClearance(double growth) => Math.Ceiling(growth * Radius + 5);
-    internal static double EdgeClearance(double growth) => Math.Ceiling(growth + HoverLift + ClickLift + 4);
+    internal static double RunClearance(double growth) => Math.Ceiling(growth * Radius);
+    internal static double EdgeClearance(double growth, double magnification) =>
+        Math.Ceiling(growth + HoverLift + magnification * ClickLift + 2);
 }

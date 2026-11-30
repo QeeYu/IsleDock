@@ -53,7 +53,8 @@ internal static class Program
             var configuration = new DockConfiguration { Items = [tool, temp, appItem] };
             var session = new ConfigurationSession(new ConfigurationStore(Path.GetTempPath()),
                 new ConfigurationLoadResult(configuration, ConfigurationLoadStatus.Loaded));
-            var context = new DockSurfaceContext(session, panel, calls, calls, () => { }, Console.WriteLine);
+            var context = new DockSurfaceContext(session, panel, calls, calls, () => { }, Console.WriteLine,
+                Commands: calls);
             using IDockSurface dock = services.CreateDock!(context);
             nint previousForeground = GetForegroundWindow();
             dock.Show();
@@ -72,7 +73,8 @@ internal static class Program
             var (toolTile, tempTile, launchTile) = (Tile(window, "Tool"), Tile(window, "Temp"), Tile(window, "示例程序"));
             CheckPointerRendering(window, dock, tool, toolTile, tempTile, calls);
             Click(toolTile);
-            Check(panel.Request is { Item.DisplayName: "Tool", Activity: DockFolderActivity.Held }, "click opens held");
+            Check(panel.Request is { Item.DisplayName: "Tool", Activity: DockFolderActivity.Held, ExplicitClick: false },
+                "a routed button invocation opens held without taking mouse-click focus");
             long first = panel.Request!.Generation;
             panel.Publish(menu: true);
             Click(tempTile);
@@ -85,8 +87,14 @@ internal static class Program
 
             // Enter through the same production path as the completed hover timer without injecting mouse input.
             PreviewFolder(window, tool);
-            Check(panel.Request is { Activity: DockFolderActivity.Preview }, "preview starts without held activity");
+            Check(panel.Request is { Activity: DockFolderActivity.Preview, ExplicitClick: false }, "preview never requests click focus");
             long previewGeneration = panel.Request!.Generation;
+            ShowFolder(window, tool, DockFolderActivity.Held, explicitClick: true);
+            Check(panel.Request is { Activity: DockFolderActivity.Held, ExplicitClick: true } &&
+                panel.Request.Generation == previewGeneration, "explicit click promotes the existing preview request");
+            Click(toolTile);
+            PreviewFolder(window, tool);
+            previewGeneration = panel.Request!.Generation;
             panel.Publish(activity: DockFolderActivity.Held);
             Pump(420);
             Check(panel.Request?.Generation == previewGeneration, "panel interaction promotion survives pointer leave");
@@ -97,6 +105,7 @@ internal static class Program
             Click(launchTile);
             Check(calls.Launches.Count == 2 && calls.Launches.All(call => call.Source.FileSystemPath == appItem.Source.Path),
                 "each click dispatches the original source once");
+            CheckDockMenu(window, toolTile, launchTile);
 
             SettingsEdit edit = session.BeginEdit();
             session.Preview(edit, configuration with { Layout = configuration.Layout with { IconSize = 56, Edge = DockEdge.Left, Theme = DockTheme.Dark } });
@@ -120,6 +129,16 @@ internal static class Program
             Pump();
             Check(window.FindName("DragGrip") is FrameworkElement { IsVisible: false } && RectOf(Handle(window)) == centered,
                 "locking and centered placement restore the original bounds");
+
+            edit = session.BeginEdit();
+            session.Preview(edit, configuration with { Layout = configuration.Layout with { EdgeOffset = 0, BackgroundOpacity = 0 } });
+            Pump();
+            var plate = (Border)window.FindName("Backplate");
+            var bottom = plate.PointToScreen(new Point(0, plate.ActualHeight));
+            var workArea = DockDisplay.Find(configuration.Layout.MonitorId)!.WorkArea;
+            Check(Math.Abs(bottom.Y - workArea.Bottom) <= 1 && plate.Background is SolidColorBrush { Color.A: 1 } &&
+                plate.BorderBrush is SolidColorBrush { Color.A: 0 }, "transparent plate keeps its hit area and reaches the work-area edge");
+            session.CancelPreview(edit);
 
             window.Close();
             Check(!window.IsVisible, "close retains hidden instance");
@@ -528,9 +547,11 @@ internal static class Program
         encoder.Save(stream);
     }
 
-    private static void PreviewFolder(Window window, DockItem item) => window.GetType()
+    private static void PreviewFolder(Window window, DockItem item) => ShowFolder(window, item, DockFolderActivity.Preview);
+
+    private static void ShowFolder(Window window, DockItem item, DockFolderActivity activity, bool explicitClick = false) => window.GetType()
         .GetMethod("ShowFolder", BindingFlags.Instance | BindingFlags.NonPublic)!
-        .Invoke(window, [item, DockFolderActivity.Preview]);
+        .Invoke(window, [item, activity, explicitClick]);
 
     private static void CheckGeometry()
     {
@@ -608,6 +629,13 @@ internal static class Program
         Pump(165);
         Check(Scale(first).ScaleX > Scale(next).ScaleX && Move(first).Y < 0 && Move(next).X > 0,
             "hover lifts the centered icon and pushes its neighbor to the side");
+        Rect Bounds(FrameworkElement element) => element.TransformToAncestor(window)
+            .TransformBounds(new Rect(new Size(element.ActualWidth, element.ActualHeight)));
+        var icon = (FrameworkElement)first.Content;
+        var frame = Bounds((FrameworkElement)window.FindName("Backplate"));
+        var viewport = Bounds((FrameworkElement)window.FindName("Viewport"));
+        Check(frame.Height <= icon.ActualHeight + 11 && Bounds(icon).Top < frame.Top && viewport.Contains(Bounds(icon)),
+            "a compact visible frame allows the lifted icon to draw completely above it");
         var midpoint = (VisualTreeHelper.GetOffset(first).X + VisualTreeHelper.GetOffset(next).X + first.ActualWidth) / 2;
         update.Invoke(window, [new Point(midpoint, first.ActualHeight / 2)]);
         Check(Math.Abs(Scale(first).ScaleX - Scale(next).ScaleX) < 0.01 && Scale(first).ScaleX > 1,
@@ -616,17 +644,50 @@ internal static class Program
             "animated icons do not move the folder popup anchor");
         clear.Invoke(window, [false]);
         Check(Scale(first).ScaleX == 1 && Move(next).X == 0, "leaving restores the icon size and position");
-        Check(icons.IconSizes.Count > 0 && icons.IconSizes.Min() >= 48,
+        Check(icons.IconSizes.Count > 0 && icons.IconSizes.Min() >= 47,
             "icons are fetched once at their maximum animated size at 100% DPI or above");
         var pulse = typeof(DockWindow).GetMethod("PlayClickMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        Pump(130);
+        double hoverScale = Scale(first).ScaleX;
         pulse.Invoke(window, [first]);
-        var pulseTransforms = ((TransformGroup)((FrameworkElement)first.Content).RenderTransform).Children;
-        var pulseScale = (ScaleTransform)pulseTransforms[0];
-        var pulseOffset = (TranslateTransform)pulseTransforms[1];
-        Pump(85);
-        Check(pulseScale.ScaleX > 1 && pulseOffset.Y < 0, "click gives a distinct lift and magnification");
-        Pump(180);
-        Check(pulseScale.ScaleX == 1 && pulseOffset.Y == 0, "the click pulse returns to its resting size");
+        var pulseOffset = (TranslateTransform)icon.RenderTransform;
+        Pump(65);
+        Check(Scale(first).ScaleX == hoverScale && pulseOffset.Y < 0 && viewport.Contains(Bounds(icon)),
+            "click briefly lifts the icon within the drawable area and keeps the hover magnification");
+        Pump(120);
+        Check(Scale(first).ScaleX == hoverScale && pulseOffset.Y == 0, "the click settles into the existing hover position");
+        clear.Invoke(window, [false]);
+    }
+
+    private static void CheckDockMenu(Window window, Button folder, Button application)
+    {
+        var menuField = typeof(DockWindow).GetField("dockMenu", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var dismiss = typeof(DockWindow).GetMethod("DismissDockMenuAtPoint", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        ContextMenu Open(Button tile)
+        {
+            tile.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Right)
+            {
+                RoutedEvent = UIElement.PreviewMouseUpEvent
+            });
+            Pump();
+            return (ContextMenu)menuField.GetValue(window)!;
+        }
+        string[] Headers(ContextMenu menu) => menu.Items.OfType<MenuItem>().Select(item => (string)item.Header).ToArray();
+
+        ContextMenu menu = Open(folder);
+        var titles = Headers(menu);
+        Check(menu.IsOpen && titles.Take(4).SequenceEqual(["打开", "打开文件所在位置", "以管理员身份打开", "在资源管理器中打开文件夹"]) &&
+            titles[^1] == "显示更多选项", "folder menu puts Windows and Explorer actions before Dock options");
+        dismiss.Invoke(window, [menu, new ScreenPixelPoint(int.MinValue, int.MinValue)]);
+        Check(!menu.IsOpen, "a click away dismisses the open Dock menu");
+
+        menu = Open(application);
+        titles = Headers(menu);
+        Check(menu.IsOpen && titles.Take(4).SequenceEqual(["打开", "打开文件所在位置", "以管理员身份打开", "打开新窗口"]) &&
+            titles[^1] == "显示更多选项", "application menu includes a direct new-window action");
+        menu.IsOpen = false;
+        Pump();
     }
 
     private static void CheckDockEdits()
@@ -782,7 +843,7 @@ internal static class Program
         public void Dispose() { }
     }
 
-    private sealed class DemoLauncher(Action? onLaunch) : IShellLaunchService, IShellIconService
+    private sealed class DemoLauncher(Action? onLaunch) : IShellLaunchService, IShellIconService, IDockShellCommands
     {
         public List<LaunchRequest> Launches { get; } = [];
         public List<int> IconSizes { get; } = [];
@@ -799,5 +860,16 @@ internal static class Program
             IconSizes.Add(request.PixelSize);
             return Task.FromResult(new ShellIconResult(request.Generation, request.Source.StableId, ShellIconStatus.Unavailable));
         }
+
+        public bool CanLocate(ShellSourceIdentity source) => true;
+        public bool CanRunAs(ShellSourceIdentity source, DockItemKind kind) =>
+            kind is DockItemKind.Application or DockItemKind.Shortcut;
+        public bool CanShowMoreOptions(ShellSourceIdentity source) => true;
+        public Task<LaunchResult> LocateAsync(LaunchRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new LaunchResult(request.Generation, ShellLaunchStatus.Dispatched));
+        public Task<LaunchResult> RunAsAsync(LaunchRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new LaunchResult(request.Generation, ShellLaunchStatus.Dispatched));
+        public Task<ShellMenuResult> ShowMoreOptionsAsync(ShellMenuRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ShellMenuResult(request.Generation, ShellMenuStatus.Canceled));
     }
 }

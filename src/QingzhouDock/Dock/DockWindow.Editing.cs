@@ -3,7 +3,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
 using QingzhouDock.Shell;
@@ -14,6 +16,8 @@ internal sealed partial class DockWindow
 {
     private const double GripSize = 18;
     private ContextMenu? dockMenu;
+    private DockWindows.MouseDownWatch? dockMenuMouseWatch;
+    private bool nativeDockMenuOpen;
     private PositionDrag? positionDrag;
     private (double AnchorFraction, double EdgeOffset)? positionDraft;
     private WindowsShellFileActions? dropFileActions;
@@ -40,8 +44,7 @@ internal sealed partial class DockWindow
     private void CloseDockEditing()
     {
         CancelPositionDrag();
-        if (dockMenu is { } menu)
-            menu.IsOpen = false;
+        CloseDockMenu();
         dropFileActions?.Dispose();
     }
 
@@ -122,9 +125,10 @@ internal sealed partial class DockWindow
         if (MenuOpen || EditingDock)
             return;
 
-        DockItem? item = ButtonFrom(e.OriginalSource) is { } button
-            ? tiles.Values.FirstOrDefault(tile => ReferenceEquals(tile.Button, button))?.Item
+        DockTile? tile = ButtonFrom(e.OriginalSource) is { } button
+            ? tiles.Values.FirstOrDefault(tile => ReferenceEquals(tile.Button, button))
             : null;
+        ScreenPixelPoint position = PointerOnScreen(e);
         StopDockHover();
         CloseFolder();
         e.Handled = true;
@@ -136,16 +140,44 @@ internal sealed partial class DockWindow
             FontFamily = FontFamily,
             FontSize = FontSize
         };
+        CloseDockMenu();
         dockMenu = menu;
+        menu.Opened += (_, _) =>
+        {
+            if (ReferenceEquals(dockMenu, menu) && menu.IsOpen)
+                dockMenuMouseWatch = new DockWindows.MouseDownWatch(point =>
+                    Dispatcher.BeginInvoke(DispatcherPriority.Input, () => DismissDockMenuAtPoint(menu, point)));
+        };
         menu.Closed += (_, _) =>
         {
-            dockMenu = null;
-            ScheduleLeave();
-            QueueDisplayUpdate();
+            if (!ReferenceEquals(dockMenu, menu))
+                return;
+            CloseDockMenu();
+            RefreshAfterDockMenu();
         };
 
-        if (item is not null)
+        var commands = context.Commands;
+        var identity = tile is null ? null : Identity(tile.Item);
+        if (tile is not null && identity is not null)
         {
+            DockItem item = tile.Item;
+            menu.Items.Add(DockCommand("打开", async (_, _) => await OnTileClick(tile, explicitClick: true)));
+            menu.Items.Add(DockCommand("打开文件所在位置", async (_, _) =>
+            {
+                if (commands is not null)
+                    await Launch(tile, ShellLaunchMode.Open, commands.LocateAsync);
+            }, commands?.CanLocate(identity) == true));
+            menu.Items.Add(DockCommand("以管理员身份打开", async (_, _) =>
+            {
+                if (commands is not null)
+                    await Launch(tile, ShellLaunchMode.Open, commands.RunAsAsync);
+            }, commands?.CanRunAs(identity, item.Kind) == true));
+            if (SupportsWindowActions(item))
+                menu.Items.Add(DockCommand("打开新窗口", async (_, _) => await OnTileClick(tile, ShellLaunchMode.NewWindow)));
+            if (OpensPanel(item))
+                menu.Items.Add(DockCommand("在资源管理器中打开文件夹", async (_, _) => await Launch(tile, ShellLaunchMode.Open)));
+            menu.Items.Add(new Separator());
+
             menu.Items.Add(DockCommand("更换图标…", (_, _) =>
             {
                 if (context.EditItem is { } editItem)
@@ -168,12 +200,90 @@ internal sealed partial class DockWindow
                 Layout = configuration.Layout with { PositionLocked = !configuration.Layout.PositionLocked }
             })));
         menu.Items.Add(DockCommand(App.String("TraySettings"), (_, _) => context.ShowSettings()));
+        if (identity is not null)
+        {
+            menu.Items.Add(new Separator());
+            menu.Items.Add(DockCommand("显示更多选项", async (_, _) =>
+            {
+                if (commands is not null)
+                    await ShowMoreDockOptions(commands, identity, position);
+            }, commands?.CanShowMoreOptions(identity) == true));
+        }
         menu.IsOpen = true;
     }
 
-    private static MenuItem DockCommand(string title, RoutedEventHandler? click = null)
+    private void DismissDockMenuAtPoint(ContextMenu menu, ScreenPixelPoint point)
     {
-        var item = new MenuItem { Header = title };
+        if (!ReferenceEquals(dockMenu, menu) || !menu.IsOpen || ContainsMenuWindow(menu, DockWindows.WindowUnderPoint(point)))
+            return;
+
+        CloseDockMenu();
+        RefreshAfterDockMenu();
+    }
+
+    private static bool ContainsMenuWindow(ItemsControl control, nint window)
+    {
+        if (HwndSource.FromVisual(control) is HwndSource source && source.Handle == window)
+            return true;
+
+        foreach (MenuItem item in control.Items.OfType<MenuItem>())
+        {
+            if (HwndSource.FromVisual(item) is HwndSource itemSource && itemSource.Handle == window ||
+                item.IsSubmenuOpen && ContainsMenuWindow(item, window))
+                return true;
+        }
+        return false;
+    }
+
+    private void CloseDockMenu()
+    {
+        var menu = dockMenu;
+        dockMenu = null;
+        dockMenuMouseWatch?.Dispose();
+        dockMenuMouseWatch = null;
+        if (menu is { IsOpen: true })
+            menu.IsOpen = false;
+    }
+
+    private async Task ShowMoreDockOptions(IDockShellCommands commands, ShellSourceIdentity identity, ScreenPixelPoint position)
+    {
+        if (disposed || nativeWindow == 0)
+            return;
+
+        nativeDockMenuOpen = true;
+        CloseDockMenu();
+        CancellationToken cancellationToken = lifetime.Token;
+        long generation = ++nextLaunchGeneration;
+        try
+        {
+            var result = await commands.ShowMoreOptionsAsync(new ShellMenuRequest(nativeWindow, identity, position, generation),
+                cancellationToken);
+            if (!disposed && result.Generation == generation && result.Status is ShellMenuStatus.Unavailable or ShellMenuStatus.Failed)
+                context.Notify("无法显示 Windows 右键菜单。");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine(error);
+            if (!disposed)
+                context.Notify("无法显示 Windows 右键菜单。");
+        }
+        finally
+        {
+            nativeDockMenuOpen = false;
+            RefreshAfterDockMenu();
+        }
+    }
+
+    private void RefreshAfterDockMenu()
+    {
+        ScheduleLeave();
+        QueueDisplayUpdate();
+    }
+
+    private static MenuItem DockCommand(string title, RoutedEventHandler? click = null, bool enabled = true)
+    {
+        var item = new MenuItem { Header = title, IsEnabled = enabled };
         if (click is not null)
             item.Click += click;
         return item;
@@ -228,7 +338,6 @@ internal sealed partial class DockWindow
         hover.Stop();
         hoverTile = null;
         leave.Stop();
-        labelTimer.Stop();
         HideNotice();
     }
 

@@ -454,7 +454,9 @@ internal sealed partial class DockSettingsSurface
             value => Change(use => use with { HoverFolderPreview = value })));
         timing.Children.Add(Range("悬停预览等待", 0, 1200, draft.Behavior.FolderHoverDelayMs, "ms",
             value => Change(use => use with { FolderHoverDelayMs = (int)value })));
-        timing.Children.Add(Range("离开面板后的宽限", 0, 1200, draft.Behavior.FolderLeaveDelayMs, "ms",
+        timing.Children.Add(Check("指针移开后关闭点击打开的面板", draft.Behavior.AutoCloseHeldFoldersOnPointerLeave,
+            value => Change(use => use with { AutoCloseHeldFoldersOnPointerLeave = value })));
+        timing.Children.Add(Range("移开后关闭等待", 0, Math.Max(5000, draft.Behavior.FolderLeaveDelayMs), draft.Behavior.FolderLeaveDelayMs, "ms",
             value => Change(use => use with { FolderLeaveDelayMs = (int)value })));
         page.Children.Add(Card(timing));
         return page;

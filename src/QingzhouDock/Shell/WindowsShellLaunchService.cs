@@ -83,18 +83,17 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
                     cancellationToken.ThrowIfCancellationRequested();
                     var browser = WindowsApplicationWindows.IsChromiumBrowser(target);
                     var existingArguments = isFileShortcut ? link?.Arguments : launch.Arguments;
-                    var separateBrowserTarget = browser && WindowsApplicationWindows.HasBrowserTarget(existingArguments);
-                    if (request.Mode == ShellLaunchMode.ToggleApplication && Path.IsPathFullyQualified(target) && !separateBrowserTarget &&
+                    if (request.Mode == ShellLaunchMode.ToggleApplication && Path.IsPathFullyQualified(target) &&
+                        (!browser || !WindowsApplicationWindows.HasBrowserTarget(existingArguments)) &&
                         !WindowsApplicationWindows.IsCommandLauncher(target, existingArguments) &&
                         applicationWindows.TryToggle(request.Source.StableId, target, browser))
                         return new(request.Generation, ShellLaunchStatus.Dispatched);
 
                     if (request.Mode == ShellLaunchMode.NewWindow)
                     {
-                        var extraArguments = launch.NewWindowArguments;
-                        if (string.IsNullOrWhiteSpace(extraArguments) && browser && !WindowsApplicationWindows.HasBrowserApp(existingArguments) &&
-                            !WindowsApplicationWindows.HasNewWindowSwitch(existingArguments))
-                            extraArguments = "--new-window";
+                        var extraArguments = browser
+                            ? WindowsApplicationWindows.BrowserNewWindowArguments(existingArguments, launch.NewWindowArguments)
+                            : launch.NewWindowArguments;
 
                         if (!string.IsNullOrWhiteSpace(extraArguments))
                             parameters = isFileShortcut || string.IsNullOrWhiteSpace(parameters)

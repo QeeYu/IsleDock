@@ -18,13 +18,14 @@ public sealed partial class AppModules : IDisposable
     public IDirectoryService Directories { get; set; } = UnavailableServices.Instance;
     public IShellIconService Icons { get; set; } = UnavailableServices.Instance;
     public IShellMenuService Menus { get; set; } = UnavailableServices.Instance;
+    public IDockShellCommands? Commands { get; set; }
     public Func<DockSurfaceContext, IDockSurface>? CreateDock { get; set; }
     public Func<FolderPanelContext, IFolderPanel>? CreateFolderPanel { get; set; }
     public Func<SettingsSurfaceContext, ISettingsSurface>? CreateSettings { get; set; }
 
     public void Dispose()
     {
-        object[] services = [Launcher, Directories, Icons, Menus];
+        object?[] services = [Launcher, Directories, Icons, Menus, Commands];
         foreach (var service in services.OfType<IDisposable>().Distinct<IDisposable>(ReferenceEqualityComparer.Instance))
             service.Dispose();
     }
@@ -42,7 +43,8 @@ public sealed record DockSurfaceContext(
     IShellIconService Icons,
     Action ShowSettings,
     Action<string> Notify,
-    Action<Guid>? EditItem = null);
+    Action<Guid>? EditItem = null,
+    IDockShellCommands? Commands = null);
 
 public sealed record FolderPanelContext(
     ConfigurationSession Configuration,
@@ -50,7 +52,8 @@ public sealed record FolderPanelContext(
     IShellLaunchService Launcher,
     IShellIconService Icons,
     IShellMenuService Menus,
-    Action<string> Notify);
+    Action<string> Notify,
+    IDockShellCommands? Commands = null);
 
 public sealed record SettingsSurfaceContext(
     ConfigurationSession Configuration, IShellIconService Icons, Action<string> Notify,

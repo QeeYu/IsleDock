@@ -73,3 +73,13 @@ public interface IShellMenuService
     // Request closure of this session only. A late close must not affect a newer menu.
     Task CloseAsync(long generation);
 }
+
+public interface IDockShellCommands
+{
+    bool CanLocate(ShellSourceIdentity source);
+    bool CanRunAs(ShellSourceIdentity source, DockItemKind kind);
+    bool CanShowMoreOptions(ShellSourceIdentity source);
+    Task<LaunchResult> LocateAsync(LaunchRequest request, CancellationToken cancellationToken = default);
+    Task<LaunchResult> RunAsAsync(LaunchRequest request, CancellationToken cancellationToken = default);
+    Task<ShellMenuResult> ShowMoreOptionsAsync(ShellMenuRequest request, CancellationToken cancellationToken = default);
+}

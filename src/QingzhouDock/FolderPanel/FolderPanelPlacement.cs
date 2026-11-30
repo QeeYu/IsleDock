@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
 
@@ -125,9 +126,6 @@ internal static class PanelNative
         return (new(info.Work.Left, info.Work.Top, info.Work.Right, info.Work.Bottom), (dpi == 0 ? 96 : dpi) / 96d);
     }
 
-    internal static void Place(nint hwnd, ScreenPixelRect bounds) =>
-        SetWindowPos(hwnd, 0, bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, 0x0214);
-
     internal static void SetNoActivate(nint hwnd, bool enabled)
     {
         const int extendedStyle = -20;
@@ -152,6 +150,26 @@ internal static class PanelNative
 
     internal static nint HitWindow(ScreenPixelPoint point) => WindowFromPoint(new(point.X, point.Y));
 
+    internal static bool IsNativeMenuInput(nint target)
+    {
+        if (target == 0)
+            return false;
+
+        var root = GetAncestor(target, RootWindow);
+        _ = GetWindowThreadProcessId(root, out var processId);
+        if (processId != (uint)Environment.ProcessId)
+            return false;
+
+        var name = new StringBuilder(8);
+        return GetClassNameW(root, name, name.Capacity) > 0 && name.ToString() == "#32768";
+    }
+
+    internal static ScreenPixelPoint? CursorPosition() => GetCursorPos(out var point) ? new(point.X, point.Y) : null;
+
+    internal static bool IsPointerButtonDown() =>
+        GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 || GetAsyncKeyState(4) < 0 ||
+        GetAsyncKeyState(5) < 0 || GetAsyncKeyState(6) < 0;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect { public int Left, Top, Right, Bottom; }
 
@@ -174,10 +192,6 @@ internal static class PanelNative
     [DllImport("shcore.dll", ExactSpelling = true)]
     private static extern int GetDpiForMonitor(nint monitor, int dpiType, out uint x, out uint y);
 
-    [DllImport("user32.dll", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetWindowPos(nint hwnd, nint insertAfter, int x, int y, int width, int height, uint flags);
-
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     private static extern int GetWindowLong(nint hwnd, int index);
 
@@ -195,10 +209,23 @@ internal static class PanelNative
 
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint point);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsChild(nint parent, nint window);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetAncestor(nint window, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
+
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(nint window, StringBuilder name, int capacity);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetWindow(nint window, uint command);

@@ -51,11 +51,11 @@ public partial class App : Application
             configuration.EffectiveChanged += (_, _) => ApplyTheme();
             modules = new AppModules();
             folderPanel = modules.CreateFolderPanel?.Invoke(new FolderPanelContext(
-                configuration, modules.Directories, modules.Launcher, modules.Icons, modules.Menus, Notify))
+                configuration, modules.Directories, modules.Launcher, modules.Icons, modules.Menus, Notify, modules.Commands))
                 ?? new UnavailableFolderPanel();
             dock = modules.CreateDock?.Invoke(new DockSurfaceContext(
                 configuration, folderPanel, modules.Launcher, modules.Icons, ShowSettings, Notify,
-                itemId => OpenSettings(itemId)))
+                itemId => OpenSettings(itemId), modules.Commands))
                 ?? new BootstrapDockSurface(ShowSettings);
             BuildTray();
             ShowDock();

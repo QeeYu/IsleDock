@@ -7,7 +7,8 @@ public enum DockFolderActivity { Preview, Held }
 public sealed record DockAnchor(Guid ItemId, ScreenPixelRect Bounds, DockEdge Edge);
 
 public sealed record DockFolderRequest(
-    DockItem Item, DockAnchor Anchor, DockFolderActivity Activity, long Generation, nint OwnerHwnd);
+    DockItem Item, DockAnchor Anchor, DockFolderActivity Activity, long Generation, nint OwnerHwnd,
+    bool ExplicitClick = false);
 
 public sealed record FolderPanelState(
     long Generation, bool IsOpen, bool IsPointerInside, bool IsMenuOpen, DockFolderActivity? Activity = null);

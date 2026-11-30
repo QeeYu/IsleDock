@@ -6,7 +6,6 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
-using System.Windows.Threading;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
 using WpfDock = System.Windows.Controls.Dock;
@@ -17,7 +16,7 @@ internal sealed partial class FolderPanelWindow : Window
 {
     internal const string TileStyle = "FolderPanelTileStyle";
     internal const string ForegroundColor = "FolderPanelText";
-    internal const string SelectionColor = "FolderPanelSelection";
+    internal const string SelectionColor = "FolderPanelSelectionOutline";
     private const string SurfaceColor = "FolderPanelSurface";
     private const string ControlColor = "FolderPanelControl";
     private const string BorderColor = "FolderPanelBorder";
@@ -39,14 +38,12 @@ internal sealed partial class FolderPanelWindow : Window
     private readonly RowDefinition statusRow = new() { Height = new GridLength(0) };
     private readonly Border surface = new() { CornerRadius = new(8), BorderThickness = new(FolderPanelPlacement.FrameBorder),
         Padding = new(FolderPanelPlacement.FramePadding), Margin = new(FolderPanelPlacement.FrameMargin) };
-    private readonly TextBlock hintText = new() { TextWrapping = TextWrapping.Wrap };
-    private readonly Border hint = new() { CornerRadius = new(8), BorderThickness = new(1), Padding = new(8, 5, 8, 5),
-        VerticalAlignment = VerticalAlignment.Bottom, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
     private readonly Border ancestorChoices = new() { CornerRadius = new(8), BorderThickness = new(1),
         Padding = new Thickness(4), Visibility = Visibility.Collapsed };
-    private readonly DispatcherTimer hintDelay = new() { Interval = TimeSpan.FromMilliseconds(550) };
     private Border? searchField;
     private AnimationClock? openingClock;
+    private bool waitingToReveal;
+    private bool animateReveal;
     private bool attachedToDesktop;
     private bool heldOnDesktop;
 
@@ -69,7 +66,6 @@ internal sealed partial class FolderPanelWindow : Window
         surface.SetResourceReference(Border.BorderBrushProperty, BorderColor);
 
         Viewport = new(icons);
-        Viewport.HoverHintChanged += ScheduleHint;
         Search = new() { VerticalContentAlignment = VerticalAlignment.Center, BorderThickness = new Thickness(0),
             Padding = new Thickness(0), Background = Brushes.Transparent, MinHeight = 25 };
         ContextMenuService.SetIsEnabled(Search, false);
@@ -78,8 +74,6 @@ internal sealed partial class FolderPanelWindow : Window
         placeholder.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
         status.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
         empty.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
-        status.MouseEnter += (_, _) => ScheduleHint(status.Text);
-        status.MouseLeave += (_, _) => ScheduleHint(null);
 
         back = ToolbarButton("\uE72B", "返回上一级", 29);
         back.Click += (_, _) => BackRequested?.Invoke();
@@ -92,13 +86,6 @@ internal sealed partial class FolderPanelWindow : Window
         retry.Click += (_, _) => RetryRequested?.Invoke();
         Content = BuildUi();
         SizeChanged += (_, _) => CloseBreadcrumbMenu();
-        hintDelay.Tick += (_, _) =>
-        {
-            hintDelay.Stop();
-            if (IsVisible && IsMouseOver && hintText.Text.Length > 0 && ancestorChoices.Visibility != Visibility.Visible)
-                hint.Visibility = Visibility.Visible;
-        };
-        MouseLeave += (_, _) => ScheduleHint(null);
     }
 
     internal event Action<int>? BreadcrumbRequested;
@@ -113,48 +100,71 @@ internal sealed partial class FolderPanelWindow : Window
     internal bool IsStatusVisible => statusRow.Height.Value > 0;
     internal string EmptyMessage => empty.Text;
     internal bool IsPointerOverBreadcrumbMenu => ancestorChoices.IsMouseOver;
-    internal bool IsOpeningAnimated => openingClock is not null;
+    internal bool IsOpeningAnimated => openingClock is not null || waitingToReveal && animateReveal;
     internal void FocusSearchEntry() => (IsSearchVisible ? (Control)Search : openSearch).Focus();
     internal nint Handle => new WindowInteropHelper(this).Handle;
 
-    internal void AnimateOpening(bool reduceMotion)
+    internal void PrepareOpening(bool reduceMotion)
     {
         StopOpeningAnimation();
-        if (!IsVisible || reduceMotion || !SystemParameters.ClientAreaAnimation)
+        waitingToReveal = true;
+        animateReveal = !reduceMotion && SystemParameters.ClientAreaAnimation;
+        surface.Opacity = 0;
+    }
+
+    internal void RevealOpening()
+    {
+        if (!waitingToReveal)
             return;
-        var transition = new DoubleAnimation(.76, 1, TimeSpan.FromMilliseconds(120), FillBehavior.Stop)
+        waitingToReveal = false;
+        if (animateReveal)
         {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-        };
-        openingClock = transition.CreateClock();
-        openingClock.Completed += OpeningCompleted;
-        surface.ApplyAnimationClock(OpacityProperty, openingClock);
+            var transition = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150), FillBehavior.Stop)
+            {
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+            };
+            openingClock = transition.CreateClock();
+            openingClock.Completed += OpeningCompleted;
+            surface.ApplyAnimationClock(OpacityProperty, openingClock);
+        }
+        surface.Opacity = 1;
     }
 
     private void OpeningCompleted(object? sender, EventArgs e) => StopOpeningAnimation();
 
-    internal void StopOpeningAnimation()
+    internal void DisableOpeningMotion()
     {
-        if (openingClock is null)
-            return;
-        openingClock.Completed -= OpeningCompleted;
-        openingClock = null;
-        surface.ApplyAnimationClock(OpacityProperty, null);
+        if (waitingToReveal)
+            animateReveal = false;
+        else
+            StopOpeningAnimation();
     }
 
-    internal bool MoveTo(FolderPanelPlacement placement, bool attachToDesktop)
+    internal void StopOpeningAnimation()
+    {
+        waitingToReveal = false;
+        animateReveal = false;
+        if (openingClock is not null)
+        {
+            openingClock.Completed -= OpeningCompleted;
+            openingClock = null;
+            surface.ApplyAnimationClock(OpacityProperty, null);
+        }
+        surface.Opacity = 1;
+    }
+
+    internal bool MoveTo(FolderPanelPlacement placement, bool attachToDesktop, bool raise = false)
     {
         attachedToDesktop = attachToDesktop;
         Width = placement.Width;
         Height = placement.Height;
         new WindowInteropHelper(this).EnsureHandle();
         if (attachToDesktop)
-            return DesktopWindowLayer.TryAttach(Handle) && DesktopWindowLayer.TryPosition(Handle, placement.Bounds, show: IsVisible);
-        PanelNative.Place(Handle, placement.Bounds);
-        return true;
+            return DesktopWindowLayer.TryAttach(Handle, preserveVisibility: IsVisible) && DesktopWindowLayer.TryPosition(Handle, placement.Bounds, show: IsVisible);
+        return DesktopWindowLayer.TryPlaceForegroundPanel(Handle, placement.Bounds, raise);
     }
 
-    internal bool SetHeld(bool held, bool attachToDesktop)
+    internal bool SetHeld(bool held, bool attachToDesktop, bool focus = true)
     {
         if (Handle == 0)
             return false;
@@ -162,7 +172,7 @@ internal sealed partial class FolderPanelWindow : Window
         heldOnDesktop = held && attachToDesktop;
         var canActivate = held && (!attachToDesktop || DesktopWindowLayer.HasDesktopForeground());
         PanelNative.SetNoActivate(Handle, !canActivate);
-        if (!held || !IsVisible)
+        if (!held || !IsVisible || !focus)
             return false;
         if (!attachToDesktop)
             return Activate();
@@ -200,7 +210,6 @@ internal sealed partial class FolderPanelWindow : Window
     internal void SetPath(IReadOnlyList<string> frames, bool showBackAtRoot)
     {
         CloseBreadcrumbMenu();
-        ScheduleHint(null);
         back.Visibility = frames.Count > 1 || showBackAtRoot ? Visibility.Visible : Visibility.Collapsed;
         titleHost.Children.Clear();
         var title = frames[^1];
@@ -229,9 +238,7 @@ internal sealed partial class FolderPanelWindow : Window
 
     private TextBlock PathLabel(string name)
     {
-        var label = new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-        AddHint(label, name);
-        return label;
+        return new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
     }
 
     internal void SetSearchVisible(bool visible)
@@ -260,7 +267,7 @@ internal sealed partial class FolderPanelWindow : Window
         Resources[ForegroundColor] = contrast ? SystemColors.WindowTextBrush : Brush(dark ? 0xF5F5F5 : 0x1A1A1A);
         Resources[MutedColor] = contrast ? SystemColors.WindowTextBrush : Brush(dark ? 0xBFBFBF : 0x5B5B5B);
         Resources[BorderColor] = contrast ? SystemColors.WindowTextBrush : Brush(dark ? 0x484848 : 0xD9D9D9);
-        Resources[SelectionColor] = contrast ? SystemColors.ControlLightBrush : Brush(dark ? 0x394957 : 0xE2EEF9);
+        Resources[SelectionColor] = contrast ? SystemColors.HighlightBrush : Brush(dark ? 0x8E8E8E : 0x727272);
         Resources[HoverColor] = contrast ? SystemColors.ControlLightBrush : Brush(dark ? 0x363636 : 0xEDEDED);
         Resources[PressColor] = contrast ? SystemColors.ControlLightBrush : Brush(dark ? 0x404040 : 0xE1E1E1);
         Resources[AccentColor] = contrast ? SystemColors.HighlightBrush : AccentBrush(dark);
@@ -301,11 +308,6 @@ internal sealed partial class FolderPanelWindow : Window
         Grid.SetRow(emptyPanel, 3);
         grid.Children.Add(emptyPanel);
 
-        hint.Child = hintText;
-        hint.SetResourceReference(Border.BackgroundProperty, ControlColor);
-        hint.SetResourceReference(Border.BorderBrushProperty, BorderColor);
-        Grid.SetRow(hint, 3);
-        grid.Children.Add(hint);
         ancestorChoices.SetResourceReference(Border.BackgroundProperty, SurfaceColor);
         ancestorChoices.SetResourceReference(Border.BorderBrushProperty, BorderColor);
         Grid.SetRow(ancestorChoices, 1);
@@ -352,7 +354,6 @@ internal sealed partial class FolderPanelWindow : Window
             CloseBreadcrumbMenu();
             return;
         }
-        ScheduleHint(null);
         var choices = new StackPanel();
         for (var index = 0; index < frames.Count - 1; index++)
         {
@@ -390,23 +391,7 @@ internal sealed partial class FolderPanelWindow : Window
         button.SetResourceReference(StyleProperty, TileStyle);
         button.SetResourceReference(ForegroundProperty, ForegroundColor);
         AutomationProperties.SetName(button, meaning);
-        AddHint(button, meaning);
         return button;
-    }
-
-    private void AddHint(FrameworkElement target, string value)
-    {
-        target.MouseEnter += (_, _) => ScheduleHint(value);
-        target.MouseLeave += (_, _) => ScheduleHint(null);
-    }
-
-    private void ScheduleHint(string? value)
-    {
-        hintDelay.Stop();
-        hint.Visibility = Visibility.Collapsed;
-        hintText.Text = value ?? "";
-        if (hintText.Text.Length > 0)
-            hintDelay.Start();
     }
 
     private static Style BuildButtonStyle()
@@ -414,7 +399,7 @@ internal sealed partial class FolderPanelWindow : Window
         var border = new FrameworkElementFactory(typeof(Border), "outline");
         border.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
         border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-        border.SetValue(Border.BorderBrushProperty, Brushes.Transparent);
+        border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
         border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
         var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
         presenter.SetValue(MarginProperty, new TemplateBindingExtension(Control.PaddingProperty));
@@ -427,6 +412,7 @@ internal sealed partial class FolderPanelWindow : Window
         template.Triggers.Add(ColorTrigger(IsKeyboardFocusedProperty, AccentColor, Border.BorderBrushProperty));
         var style = new Style(typeof(Button));
         style.Setters.Add(new Setter(TemplateProperty, template));
+        style.Setters.Add(new Setter(Control.BorderBrushProperty, Brushes.Transparent));
         style.Setters.Add(new Setter(FrameworkElement.FocusVisualStyleProperty, null));
         return style;
     }
