@@ -71,10 +71,11 @@ internal sealed partial class DockWindow
 
     private (DockTileButton Button, Image Image) CreateTile(string label, string glyph)
     {
+        // Keep the button's base hit area in place while its artwork moves.
         var icon = new Grid
         {
-            IsHitTestVisible = false,
-            RenderTransform = new TranslateTransform()
+            RenderTransform = CreateMotionTransform(),
+            RenderTransformOrigin = new Point(0.5, 0.5)
         };
         var placeholder = new TextBlock
         {
@@ -93,9 +94,7 @@ internal sealed partial class DockWindow
         {
             Content = icon,
             Style = (Style)FindResource("DockTile"),
-            FocusVisualStyle = null,
-            RenderTransform = CreateMotionTransform(),
-            RenderTransformOrigin = new Point(0.5, 0.5)
+            FocusVisualStyle = null
         };
         button.Click += (_, _) => PlayClickMotion(button);
         AutomationProperties.SetName(button, label);
@@ -194,7 +193,8 @@ internal sealed partial class DockWindow
         hoverTile = null;
         if (OpensPanel(tile.Item))
         {
-            if (folderRequest is { Activity: DockFolderActivity.Held } active && active.Item.Id == tile.Item.Id)
+            if (folderRequest is { Activity: DockFolderActivity.Held } active && active.Item.Id == tile.Item.Id &&
+                (!explicitClick || active.ExplicitClick))
             {
                 CloseFolder();
                 ScheduleLeave();
@@ -218,13 +218,13 @@ internal sealed partial class DockWindow
         DockFolderRequest request;
         if (folderRequest is { } current && current.Item.Id == item.Id)
         {
-            if (current.Activity == activity)
+            if (current.Activity == activity && (!explicitClick || current.ExplicitClick))
                 return;
-            request = current with { Activity = activity, Anchor = anchor, ExplicitClick = explicitClick };
+            request = current with { Activity = activity, Anchor = anchor, ExplicitClick = current.ExplicitClick || explicitClick };
         }
         else
         {
-            CloseFolder();
+            // Let the panel replace its contents in place without hiding its window.
             request = new DockFolderRequest(item, anchor, activity, ++nextFolderGeneration, source.Handle, explicitClick);
         }
 
@@ -241,6 +241,7 @@ internal sealed partial class DockWindow
             return;
 
         folderRequest = null;
+        folderMenuWasOpen = false;
         context.FolderPanel.Close(request.Generation);
     }
 
@@ -268,6 +269,8 @@ internal sealed partial class DockWindow
         if (folderRequest is not { } request || state.Generation != request.Generation)
             return;
 
+        bool menuClosed = folderMenuWasOpen && !state.IsMenuOpen;
+        folderMenuWasOpen = state.IsOpen && state.IsMenuOpen;
         if (!state.IsOpen)
         {
             folderRequest = null;
@@ -288,7 +291,8 @@ internal sealed partial class DockWindow
         }
 
         ScheduleLeave();
-        QueueDisplayUpdate();
+        if (menuClosed)
+            QueueDisplayUpdate();
     }
 
     private void ScheduleLeave(int minimumDelay = 0)

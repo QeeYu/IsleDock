@@ -113,6 +113,9 @@ internal static class PanelNative
     private const uint RootWindow = 2;
     private const uint OwnerWindow = 4;
 
+    internal static bool IsAtBounds(nint window, ScreenPixelRect bounds) =>
+        GetWindowRect(window, out var rect) && bounds == new ScreenPixelRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
+
     internal static (ScreenPixelRect WorkArea, double Scale) GetMonitor(DockAnchor anchor, nint ownerHwnd)
     {
         var rectangle = new NativeRect { Left = anchor.Bounds.Left, Top = anchor.Bounds.Top, Right = anchor.Bounds.Right, Bottom = anchor.Bounds.Bottom };
@@ -181,6 +184,10 @@ internal static class PanelNative
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint MonitorFromRect(ref NativeRect rect, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(nint window, out NativeRect rect);
 
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -80,8 +80,10 @@ internal static class Program
             Click(tempTile);
             Check(panel.Request?.Generation == first && panel.Request?.Item == tool, "menu blocks switching");
             panel.Publish(menu: false);
+            int oldCloses = panel.CloseCount;
             Click(tempTile);
-            Check(panel.Request?.Generation > first && panel.Request?.Item == temp, "menu close allows switching");
+            Check(panel.Request?.Generation > first && panel.Request?.Item == temp && panel.CloseCount == oldCloses,
+                "switching sends a new request without hiding the current folder frame");
             Click(tempTile);
             Check(panel.Request is null, "second click closes held root");
 
@@ -98,6 +100,9 @@ internal static class Program
             panel.Publish(activity: DockFolderActivity.Held);
             Pump(420);
             Check(panel.Request?.Generation == previewGeneration, "panel interaction promotion survives pointer leave");
+            ShowFolder(window, tool, DockFolderActivity.Held, explicitClick: true);
+            Check(panel.Request is { Generation: var retained, ExplicitClick: true } && retained == previewGeneration,
+                "an already interactive preview can still become a foreground folder on explicit click");
             Click(toolTile);
             Check(panel.Request is null, "promoted preview behaves like held root");
 
@@ -639,11 +644,12 @@ internal static class Program
 
         var update = typeof(DockWindow).GetMethod("UpdatePointerMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var clear = typeof(DockWindow).GetMethod("ClearPointerMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        ScaleTransform Scale(Button button) => (ScaleTransform)((TransformGroup)button.RenderTransform).Children[0];
-        TranslateTransform Move(Button button) => (TranslateTransform)((TransformGroup)button.RenderTransform).Children[1];
+        TransformGroup Motion(Button button) => (TransformGroup)((FrameworkElement)button.Content).RenderTransform;
+        ScaleTransform Scale(Button button) => (ScaleTransform)Motion(button).Children[0];
+        TranslateTransform Move(Button button) => (TranslateTransform)Motion(button).Children[1];
         Check(dock.TryGetAnchor(firstItem.Id, out DockAnchor? before), "motion test has a visible folder anchor");
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
-        Pump(165);
+        Pump(220);
         Check(Scale(first).ScaleX > Scale(next).ScaleX && Move(first).Y < 0 && Move(next).X > 0,
             "hover lifts the centered icon and pushes its neighbor to the side");
         Rect Bounds(FrameworkElement element) => element.TransformToAncestor(window)
@@ -655,24 +661,29 @@ internal static class Program
             "a compact visible frame allows the lifted icon to draw completely above it");
         var midpoint = (VisualTreeHelper.GetOffset(first).X + VisualTreeHelper.GetOffset(next).X + first.ActualWidth) / 2;
         update.Invoke(window, [new Point(midpoint, first.ActualHeight / 2)]);
+        Check(Scale(first).ScaleX > Scale(next).ScaleX, "pointer movement does not instantly jump to the next scale");
+        Pump(220);
         Check(Math.Abs(Scale(first).ScaleX - Scale(next).ScaleX) < 0.01 && Scale(first).ScaleX > 1,
             "both real buttons enlarge between adjacent slots");
         Check(dock.TryGetAnchor(firstItem.Id, out DockAnchor? after) && before == after,
             "animated icons do not move the folder popup anchor");
-        clear.Invoke(window, [false]);
-        Check(Scale(first).ScaleX == 1 && Move(next).X == 0, "leaving restores the icon size and position");
+        clear.Invoke(window, [true]);
+        Pump(240);
+        var activeMotion = typeof(DockWindow).GetField("motionSubscribed", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Check(Scale(first).ScaleX == 1 && Move(next).X == 0 && activeMotion.GetValue(window) is false,
+            "leaving eases the icons to rest and turns off frame updates");
         Check(icons.IconSizes.Count > 0 && icons.IconSizes.Min() >= 47,
             "icons are fetched once at their maximum animated size at 100% DPI or above");
         var pulse = typeof(DockWindow).GetMethod("PlayClickMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
-        Pump(130);
+        Pump(235);
         double hoverScale = Scale(first).ScaleX;
         pulse.Invoke(window, [first]);
-        var pulseOffset = (TranslateTransform)icon.RenderTransform;
+        var pulseOffset = (TranslateTransform)Motion(first).Children[2];
         Pump(65);
         Check(Scale(first).ScaleX == hoverScale && pulseOffset.Y < 0 && viewport.Contains(Bounds(icon)),
             "click briefly lifts the icon within the drawable area and keeps the hover magnification");
-        Pump(120);
+        Pump(155);
         Check(Scale(first).ScaleX == hoverScale && pulseOffset.Y == 0, "the click settles into the existing hover position");
         clear.Invoke(window, [false]);
     }
@@ -680,30 +691,33 @@ internal static class Program
     private static void CheckDockMenu(Window window, Button folder, Button application)
     {
         var menuField = typeof(DockWindow).GetField("dockMenu", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var dismiss = typeof(DockWindow).GetMethod("DismissDockMenuAtPoint", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        ContextMenu Open(Button tile)
+        DockMenuWindow Open(Button tile)
         {
             tile.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Right)
             {
                 RoutedEvent = UIElement.PreviewMouseUpEvent
             });
             Pump();
-            return (ContextMenu)menuField.GetValue(window)!;
+            return (DockMenuWindow)menuField.GetValue(window)!;
         }
-        string[] Headers(ContextMenu menu) => menu.Items.OfType<MenuItem>().Select(item => (string)item.Header).ToArray();
+        string[] Headers(DockMenuWindow menu) => Children(menu).OfType<Button>().Select(AutomationProperties.GetName).ToArray();
 
-        ContextMenu menu = Open(folder);
+        DockMenuWindow menu = Open(folder);
         var titles = Headers(menu);
         Check(menu.IsOpen && titles.Take(4).SequenceEqual(["打开", "打开文件所在位置", "以管理员身份打开", "在资源管理器中打开文件夹"]) &&
             titles[^1] == "显示更多选项", "folder menu puts Windows and Explorer actions before Dock options");
-        dismiss.Invoke(window, [menu, new ScreenPixelPoint(int.MinValue, int.MinValue)]);
-        Check(!menu.IsOpen, "a click away dismisses the open Dock menu");
+        Check(Mouse.Captured is null, "an open Dock menu leaves mouse input free");
+        menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(menu), Environment.TickCount, Key.Escape)
+        {
+            RoutedEvent = Keyboard.PreviewKeyDownEvent
+        });
+        Check(!menu.IsOpen, "Escape dismisses the open Dock menu");
 
         menu = Open(application);
         titles = Headers(menu);
         Check(menu.IsOpen && titles.Take(4).SequenceEqual(["打开", "打开文件所在位置", "以管理员身份打开", "打开新窗口"]) &&
             titles[^1] == "显示更多选项", "application menu includes a direct new-window action");
-        menu.IsOpen = false;
+        menu.Close();
         Pump();
     }
 
@@ -828,6 +842,7 @@ internal static class Program
     {
         public FolderPanelState State { get; private set; } = new(0, false, false, false);
         public DockFolderRequest? Request { get; private set; }
+        public int CloseCount { get; private set; }
         public event EventHandler? StateChanged;
 
         public void Open(DockFolderRequest request)
@@ -846,6 +861,7 @@ internal static class Program
         {
             if (Request?.Generation != generation)
                 return;
+            CloseCount++;
             Request = null;
             State = new FolderPanelState(generation, false, false, false);
             StateChanged?.Invoke(this, EventArgs.Empty);

@@ -82,6 +82,7 @@ internal static class Program
         }
         if (desktop)
         {
+            await VerifyPendingClickAsync(context, fixture, anchor, attachToDesktop: true);
             await CheckDesktopLayerAsync((DockFolderPanel)registered, anchor, scale, fixture);
             return;
         }
@@ -106,6 +107,7 @@ internal static class Program
             var warmed = Application.Current.Windows.OfType<FolderPanelWindow>().Single();
             Require(warmed.Handle != 0 && !warmed.IsVisible, "the production panel prepares its native window without showing it");
             await VerifyFastReadAsync(context, fixture, anchor);
+            await VerifyPendingClickAsync(context, fixture, anchor, attachToDesktop: false);
             await VerifyInPlaceSwitchAsync(context, fixture, anchor);
             await VerifyStableSlotsAsync(context, fixture, anchor);
             await VerifyOpeningAnimationAsync(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, 1);
@@ -114,6 +116,7 @@ internal static class Program
 
         CheckPlacement();
         await VerifyFastReadAsync(context, fixture, anchor);
+        await VerifyPendingClickAsync(context, fixture, anchor, attachToDesktop: false);
         await VerifyInPlaceSwitchAsync(context, fixture, anchor);
         await VerifyStableSlotsAsync(context, fixture, anchor);
         await VerifyEntryLabelsAsync(context, fixture, anchor);
@@ -517,7 +520,9 @@ internal static class Program
         await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
         Require(window.IsOpeningAnimated == SystemParameters.ClientAreaAnimation, "opening follows the Windows animation setting");
         panel.Close(generation);
-        Require(!window.IsOpeningAnimated, "hidden panels stop their opening animation");
+        var visual = (UIElement)window.Content;
+        Require(!window.IsOpeningAnimated && visual.Opacity == 1 && visual.CacheMode is null,
+            "hidden panels stop the fade and release the temporary bitmap cache");
         Console.WriteLine("Opening animation preference and hidden cleanup: PASS.");
     }
 
@@ -597,6 +602,50 @@ internal static class Program
             "the initial new content replaces the old frame without replaying the opening animation");
         panel.Close(2);
         Console.WriteLine("Visible folder switches retain the previous frame until the new layout is ready: PASS.");
+    }
+
+    private static async Task VerifyPendingClickAsync(FolderPanelContext context, string fixture, DockAnchor anchor, bool attachToDesktop)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(fixture, "pending-click")).FullName;
+        var directories = new DeferredEmptyDirectory();
+        using var panel = new DockFolderPanel(context with { Directories = directories }, attachToDesktop);
+        await Dispatcher.Yield(DispatcherPriority.SystemIdle);
+        var existingWindows = Application.Current.Windows.OfType<FolderPanelWindow>().ToHashSet();
+        panel.ScheduleWarmUp();
+        await Dispatcher.Yield(DispatcherPriority.SystemIdle);
+        var window = Application.Current.Windows.OfType<FolderPanelWindow>().Single(candidate => !existingWindows.Contains(candidate));
+        var hwnd = window.Handle;
+        var hover = Request(directory, FolderOpenMode.Grid, anchor, 1);
+        panel.Open(hover);
+        Require(panel.State is { Activity: DockFolderActivity.Preview, IsOpen: true } && !window.IsVisible && panel.Bounds is null,
+            "a pending hover has a reusable native window and defers the first layout");
+        var anchorBounds = hover.Anchor.Bounds;
+        var clickAnchor = hover.Anchor with { Bounds = anchorBounds with { Left = anchorBounds.Left + 16, Right = anchorBounds.Right + 16 } };
+        panel.Open(hover with { Anchor = clickAnchor, Activity = DockFolderActivity.Held, ExplicitClick = true });
+        Require(panel.State is { Activity: DockFolderActivity.Held, IsOpen: true, Generation: 1 } && !window.IsVisible && directories.Reads == 1,
+            "click promotes the pending hover in place without a second read or provisional frame");
+        directories.Complete();
+        await UntilAsync(() => window.IsVisible && panel.Observe().Status == DirectoryBatchStatus.Completed);
+        var layout = context.Configuration.Effective.Layout;
+        var (area, scale) = PanelNative.GetMonitor(clickAnchor, 0);
+        var expected = FolderPanelPlacement.Calculate(clickAnchor, area, scale, 0, list: false, layout.FolderPanelIconSize,
+            searchVisible: false, preferredSpacing: layout.FolderPanelIconSpacing, dockGap: layout.FolderPanelGap);
+        Require(WindowsPanel() == window && window.Handle == hwnd && panel.Bounds == expected.Bounds &&
+            PanelNative.IsAtBounds(hwnd, expected.Bounds) && (!attachToDesktop || !DesktopWindowLayer.IsAttached(hwnd)),
+            "the first visible click frame uses the same window, newest anchor, and ordinary window layer");
+        await UntilAsync(() => !window.IsOpeningAnimated);
+        var visual = (UIElement)window.Content;
+        Require(visual.Opacity == 1 && visual.CacheMode is null,
+            "the same frame settles fully opaque and releases its opening cache");
+        panel.Close(1);
+
+        panel.Open(hover with { Generation = 2 });
+        await UntilAsync(() => window.IsVisible);
+        Require(WindowsPanel() == window && window.Handle == hwnd && directories.Reads == 2 &&
+            (!attachToDesktop || DesktopWindowLayer.IsAttached(hwnd) && DesktopWindowLayer.IsAtDesktopOrder(hwnd)),
+            "later hover reuses the window and returns it to the desktop layer when enabled");
+        panel.Close(2);
+        Console.WriteLine("Pending hover promotes to click and reuses the same visible frame and window: PASS.");
     }
 
     private static async Task VerifyEntryLabelsAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
@@ -982,7 +1031,7 @@ internal static class Program
         .Single(window => window.IsVisible && window.Title == (child ? "轻舟 Dock 子文件夹" : "轻舟 Dock 文件夹"));
 
     private static Popup FileMenuPopup(FolderPanelWindow window) =>
-        ((Grid)((Border)window.Content).Child).Children.OfType<Popup>().Single();
+        ((Grid)window.Viewport.Parent).Children.OfType<Popup>().Single();
 
     private static async Task UntilAsync(Func<bool> predicate)
     {
@@ -1064,12 +1113,14 @@ internal static class Program
     private sealed class DeferredEmptyDirectory : IDirectoryService
     {
         private readonly TaskCompletionSource completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Reads { get; private set; }
 
         public void Complete() => completed.SetResult();
 
         public async IAsyncEnumerable<DirectoryBatch> ReadAsync(DirectoryRequest request,
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
+            Reads++;
             await completed.Task.WaitAsync(cancellationToken);
             yield return new(request.Generation, DirectoryBatchStatus.Completed, []);
         }

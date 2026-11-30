@@ -29,6 +29,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
     private uint taskbarCreated;
     private DockConfiguration effective;
     private DockFolderRequest? folderRequest;
+    private bool folderMenuWasOpen;
     private long nextFolderGeneration;
     private long nextLaunchGeneration;
     private long iconGeneration;
@@ -76,7 +77,10 @@ internal sealed partial class DockWindow : Window, IDockSurface
         IsVisibleChanged += (_, _) =>
         {
             if (!IsVisible)
+            {
+                ClearPointerMotion(animate: false);
                 CloseDockMenu();
+            }
         };
         EdgeSensor.MouseEnter += (_, _) => RevealFromEdge();
         Viewport.PreviewMouseWheel += ScrollDock;
@@ -489,6 +493,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
             return;
 
         disposed = true;
+        ClearPointerMotion(animate: false);
         CloseDockEditing();
         context.Configuration.EffectiveChanged -= OnConfigurationChanged;
         context.FolderPanel.StateChanged -= OnPanelStateChanged;

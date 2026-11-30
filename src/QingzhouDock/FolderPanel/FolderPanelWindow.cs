@@ -5,7 +5,6 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
@@ -25,7 +24,11 @@ internal sealed partial class FolderPanelWindow : Window
     private const string HoverColor = "FolderPanelHover";
     private const string PressColor = "FolderPanelPressed";
     private const string AccentColor = "FolderPanelAccent";
+    private const int MaxSoftwareCachePixels = 2048;
+    private static readonly BitmapCache OpeningCache = CreateOpeningCache();
 
+    private readonly Grid openingVisual = new();
+    private readonly Grid shadow = new() { IsHitTestVisible = false };
     private readonly Grid titleHost = new() { ClipToBounds = true };
     private readonly TextBlock status = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis,
         VerticalAlignment = VerticalAlignment.Center, Margin = new(3, 0, 3, 0) };
@@ -109,7 +112,7 @@ internal sealed partial class FolderPanelWindow : Window
     internal void WarmUp()
     {
         new WindowInteropHelper(this).EnsureHandle();
-        surface.Measure(new Size(240, 140));
+        openingVisual.Measure(new Size(240, 140));
     }
 
     internal void PrepareOpening(bool reduceMotion)
@@ -117,12 +120,12 @@ internal sealed partial class FolderPanelWindow : Window
         StopOpeningAnimation();
         waitingToReveal = true;
         animateReveal = !reduceMotion && SystemParameters.ClientAreaAnimation;
-        surface.Opacity = animateReveal ? 0 : 1;
+        openingVisual.Opacity = animateReveal ? 0 : 1;
     }
 
     internal void RevealOpening()
     {
-        if (!waitingToReveal)
+        if (!waitingToReveal || pendingReveal is not null)
             return;
         if (!animateReveal)
         {
@@ -136,11 +139,15 @@ internal sealed partial class FolderPanelWindow : Window
             waitingToReveal = false;
             var transition = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))
             {
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
             };
             openingClock = transition.CreateClock();
             openingClock.Completed += OpeningCompleted;
-            surface.ApplyAnimationClock(OpacityProperty, openingClock);
+            var dpi = VisualTreeHelper.GetDpi(openingVisual);
+            if (openingVisual.ActualWidth * dpi.DpiScaleX <= MaxSoftwareCachePixels &&
+                openingVisual.ActualHeight * dpi.DpiScaleY <= MaxSoftwareCachePixels)
+                openingVisual.CacheMode = OpeningCache;
+            openingVisual.ApplyAnimationClock(OpacityProperty, openingClock);
         }));
     }
 
@@ -154,24 +161,41 @@ internal sealed partial class FolderPanelWindow : Window
         animateReveal = false;
         pendingReveal?.Abort();
         pendingReveal = null;
-        surface.Opacity = 1;
+        openingVisual.Opacity = 1;
         if (openingClock is not null)
         {
             openingClock.Completed -= OpeningCompleted;
             openingClock = null;
-            surface.ApplyAnimationClock(OpacityProperty, null);
+            openingVisual.ApplyAnimationClock(OpacityProperty, null);
+            openingVisual.CacheMode = null;
         }
+    }
+
+    private static BitmapCache CreateOpeningCache()
+    {
+        var cache = new BitmapCache { SnapsToDevicePixels = true };
+        cache.Freeze();
+        return cache;
     }
 
     internal bool MoveTo(FolderPanelPlacement placement, bool attachToDesktop, bool raise = false)
     {
         attachedToDesktop = attachToDesktop;
-        Width = placement.Width;
-        Height = placement.Height;
-        new WindowInteropHelper(this).EnsureHandle();
+        // WPF follows the native size from WM_SIZE. Setting Width and Height separately would resize twice more.
+        var hwnd = new WindowInteropHelper(this).EnsureHandle();
         if (attachToDesktop)
-            return DesktopWindowLayer.TryAttach(Handle, preserveVisibility: IsVisible) && DesktopWindowLayer.TryPosition(Handle, placement.Bounds, show: IsVisible);
-        return DesktopWindowLayer.TryPlaceForegroundPanel(Handle, placement.Bounds, raise);
+            return DesktopWindowLayer.TryAttach(hwnd, preserveVisibility: IsVisible) && DesktopWindowLayer.TryPosition(hwnd, placement.Bounds, show: IsVisible);
+        return DesktopWindowLayer.TryPlaceForegroundPanel(hwnd, placement.Bounds, raise);
+    }
+
+    internal bool ConfirmShownPosition(FolderPanelPlacement placement, bool raise)
+    {
+        var hwnd = Handle;
+        var atBounds = PanelNative.IsAtBounds(hwnd, placement.Bounds);
+        if (attachedToDesktop)
+            return atBounds && DesktopWindowLayer.IsAtDesktopOrder(hwnd) ||
+                DesktopWindowLayer.TryAttach(hwnd, preserveVisibility: true) && DesktopWindowLayer.TryPosition(hwnd, placement.Bounds);
+        return !raise && atBounds || DesktopWindowLayer.TryPlaceForegroundPanel(hwnd, placement.Bounds, raise);
     }
 
     internal bool SetHeld(bool held, bool attachToDesktop, bool focus = true)
@@ -281,7 +305,7 @@ internal sealed partial class FolderPanelWindow : Window
         Resources[HoverColor] = contrast ? SystemColors.ControlLightBrush : Brush(dark ? 0x363636 : 0xEDEDED);
         Resources[PressColor] = contrast ? SystemColors.ControlLightBrush : Brush(dark ? 0x404040 : 0xE1E1E1);
         Resources[AccentColor] = contrast ? SystemColors.HighlightBrush : AccentBrush(dark);
-        surface.Effect = contrast ? null : new DropShadowEffect { BlurRadius = 14, ShadowDepth = 2, Opacity = 0.24 };
+        shadow.Visibility = contrast ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private UIElement BuildUi()
@@ -324,7 +348,21 @@ internal sealed partial class FolderPanelWindow : Window
         Grid.SetRowSpan(ancestorChoices, 3);
         grid.Children.Add(ancestorChoices);
         AddFileMenuSurface(grid);
-        return surface;
+
+        // Draw only the narrow shadow around the frame. A blur effect would composite the whole panel.
+        shadow.Children.Add(ShadowOutline(8, new Thickness(0, 1, 0, 0), 12));
+        shadow.Children.Add(ShadowOutline(13, new Thickness(1, 2, 1, 1), 11));
+        shadow.Children.Add(ShadowOutline(20, new Thickness(2, 3, 2, 2), 10));
+        openingVisual.Children.Add(shadow);
+        openingVisual.Children.Add(surface);
+        return openingVisual;
+    }
+
+    private static Border ShadowOutline(byte alpha, Thickness margin, double radius)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(alpha, 0, 0, 0));
+        brush.Freeze();
+        return new Border { Margin = margin, CornerRadius = new(radius), BorderThickness = new(2), BorderBrush = brush };
     }
 
     private Border BuildFilter()

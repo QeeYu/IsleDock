@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Interop;
 using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
@@ -101,7 +102,7 @@ internal static class WindowsExtendedMenu
         // can show the menu without dismissing it on outside clicks. Keep those clicks unhandled.
         using var outsideClick = GetForegroundWindow() == owner ? null : new WindowsMouseDownWatch(point =>
         {
-            if (GetWindowThreadProcessId(WindowsMouseDownWatch.WindowAt(point), out _) != ownerThread)
+            if (!IsOverThreadMenu(ownerThread, point))
                 PostMessageW(owner, CancelMode, 0, 0);
         });
         if (outsideClick is { IsActive: false })
@@ -112,6 +113,18 @@ internal static class WindowsExtendedMenu
         uint command = TrackPopupMenuEx(popup, ReturnCommandAndAllowRightButton, position.X, position.Y, owner, 0);
         _ = PostMessageW(owner, 0, 0, 0);
         return command;
+    }
+
+    private static bool IsOverThreadMenu(uint thread, ScreenPixelPoint point)
+    {
+        // The low-level hook runs before the click is delivered. Inspect only this
+        // apartment's native menu rectangles, since hit testing can synchronously
+        // send messages to a window whose input thread is waiting for the hook.
+        var name = new StringBuilder(8);
+        return !EnumThreadWindows(thread, (window, _) =>
+            !IsWindowVisible(window) || GetClassNameW(window, name, name.Capacity) == 0 || name.ToString() != "#32768" ||
+            !GetWindowRect(window, out var rect) ||
+            point.X < rect.Left || point.X >= rect.Right || point.Y < rect.Top || point.Y >= rect.Bottom, 0);
     }
 
     private static nint Forward(IContextMenu context, int message, nint wParam, nint lParam, ref bool handled)
@@ -137,6 +150,11 @@ internal static class WindowsExtendedMenu
         try { return (T)Marshal.GetObjectForIUnknown(pointer); }
         finally { Marshal.Release(pointer); }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativeRect(int Left, int Top, int Right, int Bottom);
+
+    private delegate bool ThreadWindow(nint window, nint parameter);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct InvokeCommandInfo
@@ -208,6 +226,14 @@ internal static class WindowsExtendedMenu
     private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool IsWindow(nint window);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindowVisible(nint window);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool EnumThreadWindows(uint thread, ThreadWindow enumerate, nint parameter);
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(nint window, StringBuilder name, int capacity);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool GetWindowRect(nint window, out NativeRect bounds);
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool PostMessageW(nint window, uint message, nint wParam, nint lParam);
 }
