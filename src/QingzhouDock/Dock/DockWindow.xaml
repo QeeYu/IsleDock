@@ -7,10 +7,21 @@
         Background="Transparent" UseLayoutRounding="True" SnapsToDevicePixels="True"
         FontFamily="Segoe UI Variable, Microsoft YaHei UI, Segoe UI" FontSize="13">
     <Window.Resources>
+        <Style x:Key="DockKeyboardFocus" TargetType="Control">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Control">
+                        <Border BorderBrush="{DynamicResource DockForeground}" BorderThickness="1" CornerRadius="4"
+                                Opacity="0.65" IsHitTestVisible="False"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="DockTile" TargetType="Button">
             <Setter Property="Padding" Value="0"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Foreground" Value="{DynamicResource DockForeground}"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource DockKeyboardFocus}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -18,11 +29,6 @@
                                 BorderBrush="Transparent" BorderThickness="1">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsKeyboardFocused" Value="True">
-                                <Setter TargetName="Tile" Property="BorderBrush" Value="{DynamicResource DockFocus}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>

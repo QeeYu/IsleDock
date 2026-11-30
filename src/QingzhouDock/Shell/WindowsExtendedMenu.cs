@@ -9,21 +9,21 @@ namespace QingzhouDock.Shell;
 
 // This is the native Shell menu opened by an Explorer-style "Show more options" action.
 // Its COM objects and modal Win32 menu run on the same Shell apartment.
-internal static class WindowsExtendedMenu
+internal sealed class WindowsExtendedMenu : IDisposable
 {
     private const uint FirstCommand = 1;
     private const uint LastCommand = 0x7FFF;
+    private const uint AsyncVerbState = 0x00000400;
     private const uint CancelMode = 0x001F;
     private const uint ReturnCommandAndAllowRightButton = 0x0102;
+    private readonly HwndSource host;
+    private nint id;
+    private nint popup;
+    private IShellFolder? folder;
+    private IContextMenu? context;
 
-    internal static ShellMenuResult Show(ShellMenuRequest request, CancellationToken cancellationToken,
-        Action tracking, Action invoking)
+    private WindowsExtendedMenu()
     {
-        nint id = 0;
-        nint popup = 0;
-        IShellFolder? folder = null;
-        IContextMenu? context = null;
-
         var parameters = new HwndSourceParameters("QingzhouDock Shell menu", 1, 1)
         {
             WindowStyle = unchecked((int)0x80000000),
@@ -31,66 +31,96 @@ internal static class WindowsExtendedMenu
             PositionX = -32000,
             PositionY = -32000
         };
-        using var host = new HwndSource(parameters);
-        nint owner = host.Handle;
-        nint previous = 0;
-        bool invoked = false;
+        host = new HwndSource(parameters);
+    }
+
+    internal static WindowsExtendedMenu? Prepare(ShellSourceIdentity source, Func<bool> canContinue)
+    {
+        string? name = ShellIdentity.ParsingName(source);
+        if ((name is null && source.AbsolutePidl.IsEmpty) || !canContinue())
+            return null;
+
+        var menu = new WindowsExtendedMenu();
+        bool ready = false;
         try
         {
-            string? name = ShellIdentity.ParsingName(request.Source);
-            if (name is null && request.Source.AbsolutePidl.IsEmpty)
-                return new(request.Generation, ShellMenuStatus.Unavailable);
-            id = request.Source.AbsolutePidl.IsEmpty
+            menu.id = source.AbsolutePidl.IsEmpty
                 ? ShellNative.ParsePath(Environment.ExpandEnvironmentVariables(name!))
-                : ShellNative.CopyPidl(request.Source.AbsolutePidl);
+                : ShellNative.CopyPidl(source.AbsolutePidl);
+            if (!canContinue())
+                return null;
+
             Guid folderGuid = typeof(IShellFolder).GUID;
-            Marshal.ThrowExceptionForHR(SHBindToParent(id, folderGuid, out var folderHandle, out var child));
-            folder = Unwrap<IShellFolder>(folderHandle);
+            Marshal.ThrowExceptionForHR(SHBindToParent(menu.id, folderGuid, out var folderHandle, out var child));
+            menu.folder = Unwrap<IShellFolder>(folderHandle);
+            if (!canContinue())
+                return null;
+
             Guid menuGuid = typeof(IContextMenu).GUID;
-            folder.GetUIObjectOf(owner, 1, in child, menuGuid, 0, out var contextHandle);
-            context = Unwrap<IContextMenu>(contextHandle);
-            popup = CreatePopupMenu();
-            if (popup == 0)
+            menu.folder.GetUIObjectOf(menu.host.Handle, 1, in child, menuGuid, 0, out var contextHandle);
+            menu.context = Unwrap<IContextMenu>(contextHandle);
+            if (!canContinue())
+                return null;
+
+            menu.popup = CreatePopupMenu();
+            if (menu.popup == 0)
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            Marshal.ThrowExceptionForHR(context.QueryContextMenu(popup, 0, FirstCommand, LastCommand, 0));
-            if (GetMenuItemCount(popup) <= 0)
-                return new(request.Generation, ShellMenuStatus.Unavailable);
-
-            HwndSourceHook hook = (nint hwnd, int message, nint wParam, nint lParam, ref bool handled) =>
-                Forward(context, message, wParam, lParam, ref handled);
-            host.AddHook(hook);
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                previous = GetForegroundWindow();
-                ShowWindow(owner, 4);
-                uint command = Track(popup, owner, request.Position, cancellationToken, tracking);
-                if (cancellationToken.IsCancellationRequested || command < FirstCommand || command > LastCommand)
-                    return new(request.Generation, ShellMenuStatus.Canceled);
-
-                var invocation = new InvokeCommandInfo
-                {
-                    Size = (uint)Marshal.SizeOf<InvokeCommandInfo>(),
-                    Window = request.OwnerHwnd != 0 && IsWindow(request.OwnerHwnd) ? request.OwnerHwnd : owner,
-                    Verb = (nint)(command - FirstCommand),
-                    Show = 1
-                };
-                invoking();
-                context.InvokeCommand(invocation);
-                invoked = true;
-                return new(request.Generation, ShellMenuStatus.CommandDispatched);
-            }
-            finally { host.RemoveHook(hook); }
+            Marshal.ThrowExceptionForHR(menu.context.QueryContextMenu(menu.popup, 0, FirstCommand, LastCommand, AsyncVerbState));
+            ready = canContinue() && GetMenuItemCount(menu.popup) > 0;
+            return ready ? menu : null;
         }
         finally
         {
-            if (popup != 0) DestroyMenu(popup);
-            if (context is not null) Marshal.ReleaseComObject(context);
-            if (folder is not null) Marshal.ReleaseComObject(folder);
-            if (id != 0) Marshal.FreeCoTaskMem(id);
+            if (!ready)
+                menu.Dispose();
+        }
+    }
+
+    internal ShellMenuResult Show(ShellMenuRequest request, CancellationToken cancellationToken,
+        Action tracking, Action invoking)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var preparedContext = context!;
+        nint owner = host.Handle;
+        nint previous = GetForegroundWindow();
+        bool invoked = false;
+        HwndSourceHook hook = (nint hwnd, int message, nint wParam, nint lParam, ref bool handled) =>
+            Forward(preparedContext, message, wParam, lParam, ref handled);
+        host.AddHook(hook);
+        try
+        {
+            ShowWindow(owner, 4);
+            uint command = Track(popup, owner, request.Position, cancellationToken, tracking);
+            if (cancellationToken.IsCancellationRequested || command < FirstCommand || command > LastCommand)
+                return new(request.Generation, ShellMenuStatus.Canceled);
+
+            var invocation = new InvokeCommandInfo
+            {
+                Size = (uint)Marshal.SizeOf<InvokeCommandInfo>(),
+                Window = request.OwnerHwnd != 0 && IsWindow(request.OwnerHwnd) ? request.OwnerHwnd : owner,
+                Verb = (nint)(command - FirstCommand),
+                Show = 1
+            };
+            invoking();
+            preparedContext.InvokeCommand(invocation);
+            invoked = true;
+            return new(request.Generation, ShellMenuStatus.CommandDispatched);
+        }
+        finally
+        {
+            host.RemoveHook(hook);
             if (!invoked && previous != 0 && GetForegroundWindow() == owner)
                 SetForegroundWindow(previous);
         }
+    }
+
+    public void Dispose()
+    {
+        if (popup != 0) DestroyMenu(popup);
+        if (context is not null) Marshal.ReleaseComObject(context);
+        if (folder is not null) Marshal.ReleaseComObject(folder);
+        if (id != 0) Marshal.FreeCoTaskMem(id);
+        host.Dispose();
     }
 
     private static uint Track(nint popup, nint owner, ScreenPixelPoint position, CancellationToken cancellationToken,
@@ -98,14 +128,14 @@ internal static class WindowsExtendedMenu
     {
         SetForegroundWindow(owner);
         uint ownerThread = GetWindowThreadProcessId(owner, out _);
-        // A non-activating Dock click can leave the foreground with another app. In that case Win32
-        // can show the menu without dismissing it on outside clicks. Keep those clicks unhandled.
-        using var outsideClick = GetForegroundWindow() == owner ? null : new WindowsMouseDownWatch(point =>
+        // Desktop and taskbar clicks can leave the foreground unchanged. Observe outside clicks only
+        // while the native menu is tracking and leave them unhandled for the clicked window.
+        using var outsideClick = new WindowsMouseDownWatch(point =>
         {
             if (!IsOverThreadMenu(ownerThread, point))
                 PostMessageW(owner, CancelMode, 0, 0);
         });
-        if (outsideClick is { IsActive: false })
+        if (!outsideClick.IsActive && GetForegroundWindow() != owner)
             return 0;
         using var cancellation = cancellationToken.Register(() => PostMessageW(owner, CancelMode, 0, 0));
         cancellationToken.ThrowIfCancellationRequested();

@@ -34,7 +34,7 @@ internal sealed partial class FolderPanelWindow
     internal bool IsPointerOverFileMenu => fileMenu.Child is { IsMouseOver: true };
 
     internal void ShowFileMenu(ScreenPixelPoint position, bool supportsFileActions, bool canLocate, bool canRunAs,
-        bool canOpenNewWindow, bool canShowMore)
+        bool canOpenNewWindow, bool canShowMore, Action? prepareMore = null)
     {
         CloseBreadcrumbMenu();
         ClearFileMenu();
@@ -82,7 +82,13 @@ internal sealed partial class FolderPanelWindow
         if (canShowMore)
         {
             AddSeparator(commands);
-            commands.Children.Add(TextCommand("\uE712", "显示更多选项", FolderFileCommand.MoreOptions));
+            var more = TextCommand("\uE712", "显示更多选项", FolderFileCommand.MoreOptions);
+            if (prepareMore is not null)
+            {
+                more.MouseEnter += (_, _) => prepareMore();
+                more.GotKeyboardFocus += (_, _) => prepareMore();
+            }
+            commands.Children.Add(more);
         }
 
         var point = surface.PointFromScreen(new Point(position.X, position.Y));

@@ -24,9 +24,9 @@ internal sealed partial class FolderPanelWindow : Window
     private const string HoverColor = "FolderPanelHover";
     private const string PressColor = "FolderPanelPressed";
     private const string AccentColor = "FolderPanelAccent";
-    private const int MaxSoftwareCachePixels = 2048;
-    private static readonly BitmapCache OpeningCache = CreateOpeningCache();
+    private static readonly TimeSpan OpeningDuration = TimeSpan.FromMilliseconds(210);
 
+    private readonly Grid openingHost = new();
     private readonly Grid openingVisual = new();
     private readonly Grid shadow = new() { IsHitTestVisible = false };
     private readonly Grid titleHost = new() { ClipToBounds = true };
@@ -45,10 +45,12 @@ internal sealed partial class FolderPanelWindow : Window
     private readonly Border ancestorChoices = new() { CornerRadius = new(8), BorderThickness = new(1),
         Padding = new Thickness(4), Visibility = Visibility.Collapsed };
     private Border? searchField;
+    private RectangleGeometry? openingClip;
+    private TranslateTransform? openingOffset;
+    private Rect fullOpeningRect;
     private AnimationClock? openingClock;
-    private DispatcherOperation? pendingReveal;
-    private bool waitingToReveal;
-    private bool animateReveal;
+    private DispatcherOperation? pendingPresentation;
+    private bool openingCloaked;
     private bool attachedToDesktop;
     private bool heldOnDesktop;
 
@@ -105,7 +107,7 @@ internal sealed partial class FolderPanelWindow : Window
     internal bool IsStatusVisible => statusRow.Height.Value > 0;
     internal string EmptyMessage => empty.Text;
     internal bool IsPointerOverBreadcrumbMenu => ancestorChoices.IsMouseOver;
-    internal bool IsOpeningAnimated => openingClock is not null || waitingToReveal && animateReveal;
+    internal bool IsOpeningAnimated => openingClip is not null;
     internal void FocusSearchEntry() => (IsSearchVisible ? (Control)Search : openSearch).Focus();
     internal nint Handle => new WindowInteropHelper(this).Handle;
 
@@ -115,67 +117,101 @@ internal sealed partial class FolderPanelWindow : Window
         openingVisual.Measure(new Size(240, 140));
     }
 
-    internal void PrepareOpening(bool reduceMotion)
+    internal void PrepareOpening(FolderPanelPlacement placement, bool reduceMotion)
     {
-        StopOpeningAnimation();
-        waitingToReveal = true;
-        animateReveal = !reduceMotion && SystemParameters.ClientAreaAnimation;
-        openingVisual.Opacity = animateReveal ? 0 : 1;
+        CancelOpening();
+        // A reused layered HWND can show its previous pixels before WPF submits the new visual.
+        openingCloaked = PanelNative.SetWindowCloak(Handle, true);
+        if (reduceMotion || !SystemParameters.ClientAreaAnimation)
+            return;
+
+        var width = (placement.Bounds.Right - placement.Bounds.Left) / placement.Scale;
+        var height = (placement.Bounds.Bottom - placement.Bounds.Top) / placement.Scale;
+        fullOpeningRect = new Rect(0, 0, width, height);
+        var horizontal = placement.RevealFrom is DockEdge.Left or DockEdge.Right;
+        var extent = horizontal ? width : height;
+        var visible = Math.Min(extent, Math.Max(32, extent * 0.24));
+        var offset = Math.Min(14, Math.Max(0, (visible - FolderPanelPlacement.FrameMargin) / 2));
+        var firstRect = placement.RevealFrom switch
+        {
+            DockEdge.Top => new Rect(0, 0, width, visible),
+            DockEdge.Bottom => new Rect(0, height - visible, width, visible),
+            DockEdge.Left => new Rect(0, 0, visible, height),
+            _ => new Rect(width - visible, 0, visible, height)
+        };
+        var fromFarEdge = placement.RevealFrom is DockEdge.Right or DockEdge.Bottom;
+        offset = fromFarEdge ? offset : -offset;
+        openingClip = new RectangleGeometry(firstRect);
+        openingOffset = horizontal ? new TranslateTransform(offset, 0) : new TranslateTransform(0, offset);
+        openingHost.Clip = openingClip;
+        openingVisual.RenderTransform = openingOffset;
     }
 
     internal void RevealOpening()
     {
-        if (!waitingToReveal || pendingReveal is not null)
-            return;
-        if (!animateReveal)
+        if (openingCloaked || openingClip is not null)
+            CompositionTarget.Rendering += QueueOpeningPresentation;
+    }
+
+    private void QueueOpeningPresentation(object? sender, EventArgs e)
+    {
+        CompositionTarget.Rendering -= QueueOpeningPresentation;
+        pendingPresentation = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(PresentOpening));
+    }
+
+    private void PresentOpening()
+    {
+        pendingPresentation = null;
+        if (openingCloaked)
         {
-            StopOpeningAnimation();
-            return;
+            // Rendering fires before WPF submits this frame. Release the cloak after the compositor sees it.
+            PanelNative.FlushComposition();
+            PanelNative.SetWindowCloak(Handle, false);
+            openingCloaked = false;
         }
-        // Keep the base opacity at zero until the laid-out visual starts its fade.
-        pendingReveal = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
-        {
-            pendingReveal = null;
-            waitingToReveal = false;
-            var transition = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150))
-            {
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-            };
-            openingClock = transition.CreateClock();
-            openingClock.Completed += OpeningCompleted;
-            var dpi = VisualTreeHelper.GetDpi(openingVisual);
-            if (openingVisual.ActualWidth * dpi.DpiScaleX <= MaxSoftwareCachePixels &&
-                openingVisual.ActualHeight * dpi.DpiScaleY <= MaxSoftwareCachePixels)
-                openingVisual.CacheMode = OpeningCache;
-            openingVisual.ApplyAnimationClock(OpacityProperty, openingClock);
-        }));
+        if (openingClip is null || openingOffset is null)
+            return;
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var reveal = new RectAnimation(openingClip.Rect, fullOpeningRect, OpeningDuration) { EasingFunction = ease };
+        openingClock = reveal.CreateClock();
+        openingClock.Completed += OpeningCompleted;
+        openingClip.ApplyAnimationClock(RectangleGeometry.RectProperty, openingClock);
+        var horizontal = openingOffset.X != 0;
+        var translation = new DoubleAnimation(horizontal ? openingOffset.X : openingOffset.Y, 0, OpeningDuration)
+            { EasingFunction = ease };
+        openingOffset.BeginAnimation(horizontal ? TranslateTransform.XProperty : TranslateTransform.YProperty, translation);
     }
 
     private void OpeningCompleted(object? sender, EventArgs e) => StopOpeningAnimation();
 
     internal void DisableOpeningMotion() => StopOpeningAnimation();
 
+    internal void CancelOpening()
+    {
+        CompositionTarget.Rendering -= QueueOpeningPresentation;
+        pendingPresentation?.Abort();
+        pendingPresentation = null;
+        if (openingCloaked && Handle != 0)
+            PanelNative.SetWindowCloak(Handle, false);
+        openingCloaked = false;
+        StopOpeningAnimation();
+    }
+
     internal void StopOpeningAnimation()
     {
-        waitingToReveal = false;
-        animateReveal = false;
-        pendingReveal?.Abort();
-        pendingReveal = null;
-        openingVisual.Opacity = 1;
         if (openingClock is not null)
         {
             openingClock.Completed -= OpeningCompleted;
             openingClock = null;
-            openingVisual.ApplyAnimationClock(OpacityProperty, null);
-            openingVisual.CacheMode = null;
+            openingClip!.ApplyAnimationClock(RectangleGeometry.RectProperty, null);
         }
-    }
-
-    private static BitmapCache CreateOpeningCache()
-    {
-        var cache = new BitmapCache { SnapsToDevicePixels = true };
-        cache.Freeze();
-        return cache;
+        if (openingClip is null)
+            return;
+        openingClip = null;
+        openingOffset = null;
+        openingHost.Clip = null;
+        openingVisual.RenderTransform = Transform.Identity;
     }
 
     internal bool MoveTo(FolderPanelPlacement placement, bool attachToDesktop, bool raise = false)
@@ -184,7 +220,8 @@ internal sealed partial class FolderPanelWindow : Window
         // WPF follows the native size from WM_SIZE. Setting Width and Height separately would resize twice more.
         var hwnd = new WindowInteropHelper(this).EnsureHandle();
         if (attachToDesktop)
-            return DesktopWindowLayer.TryAttach(hwnd, preserveVisibility: IsVisible) && DesktopWindowLayer.TryPosition(hwnd, placement.Bounds, show: IsVisible);
+            return DesktopWindowLayer.TryAttach(hwnd, preserveVisibility: true) &&
+                DesktopWindowLayer.TryPosition(hwnd, placement.Bounds, show: false);
         return DesktopWindowLayer.TryPlaceForegroundPanel(hwnd, placement.Bounds, raise);
     }
 
@@ -194,7 +231,8 @@ internal sealed partial class FolderPanelWindow : Window
         var atBounds = PanelNative.IsAtBounds(hwnd, placement.Bounds);
         if (attachedToDesktop)
             return atBounds && DesktopWindowLayer.IsAtDesktopOrder(hwnd) ||
-                DesktopWindowLayer.TryAttach(hwnd, preserveVisibility: true) && DesktopWindowLayer.TryPosition(hwnd, placement.Bounds);
+                DesktopWindowLayer.TryAttach(hwnd, preserveVisibility: true) &&
+                DesktopWindowLayer.TryPosition(hwnd, placement.Bounds, show: false);
         return !raise && atBounds || DesktopWindowLayer.TryPlaceForegroundPanel(hwnd, placement.Bounds, raise);
     }
 
@@ -216,7 +254,14 @@ internal sealed partial class FolderPanelWindow : Window
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
+        PanelNative.DisableWindowTransitions(Handle);
         HwndSource.FromHwnd(Handle)?.AddHook(WindowMessage);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        CancelOpening();
+        base.OnClosed(e);
     }
 
     private nint WindowMessage(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
@@ -355,7 +400,8 @@ internal sealed partial class FolderPanelWindow : Window
         shadow.Children.Add(ShadowOutline(20, new Thickness(2, 3, 2, 2), 10));
         openingVisual.Children.Add(shadow);
         openingVisual.Children.Add(surface);
-        return openingVisual;
+        openingHost.Children.Add(openingVisual);
+        return openingHost;
     }
 
     private static Border ShadowOutline(byte alpha, Thickness margin, double radius)

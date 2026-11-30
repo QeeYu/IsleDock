@@ -7,7 +7,7 @@ namespace QingzhouDock.FolderPanel;
 
 internal readonly record struct FolderPanelPlacement(
     ScreenPixelRect Bounds, double Width, double Height, double Scale, int Columns, double RowHeight,
-    double TileWidth, double IconSize, double ItemSpacing)
+    double TileWidth, double IconSize, double ItemSpacing, DockEdge RevealFrom)
 {
     internal const double FrameMargin = 4;
     internal const double FrameBorder = 1;
@@ -71,19 +71,24 @@ internal readonly record struct FolderPanelPlacement(
         var pixelHeight = Math.Max(1, (int)Math.Round(height * scale));
         var left = (anchorBounds.Left + anchorBounds.Right - pixelWidth) / 2;
         var top = sidePane ? anchorBounds.Top : (anchorBounds.Top + anchorBounds.Bottom - pixelHeight) / 2;
+        DockEdge revealFrom;
         if (edge is DockEdge.Top or DockEdge.Bottom)
         {
-            top = PlaceAlongAxis(anchorBounds.Top, anchorBounds.Bottom, workArea.Top, workArea.Bottom,
+            var (position, after) = PlaceAlongAxis(anchorBounds.Top, anchorBounds.Bottom, workArea.Top, workArea.Bottom,
                 pixelHeight, gap, preferAfter: edge == DockEdge.Top);
+            top = position;
+            revealFrom = after ? DockEdge.Top : DockEdge.Bottom;
         }
         else
         {
-            left = PlaceAlongAxis(anchorBounds.Left, anchorBounds.Right, workArea.Left, workArea.Right,
+            var (position, after) = PlaceAlongAxis(anchorBounds.Left, anchorBounds.Right, workArea.Left, workArea.Right,
                 pixelWidth, gap, preferAfter: edge == DockEdge.Left);
+            left = position;
+            revealFrom = after ? DockEdge.Left : DockEdge.Right;
         }
         left = Math.Clamp(left, workArea.Left, Math.Max(workArea.Left, workArea.Right - pixelWidth));
         top = Math.Clamp(top, workArea.Top, Math.Max(workArea.Top, workArea.Bottom - pixelHeight));
-        return new(new(left, top, left + pixelWidth, top + pixelHeight), width, height, scale, columns, rowHeight, gridCell, iconSize, spacing);
+        return new(new(left, top, left + pixelWidth, top + pixelHeight), width, height, scale, columns, rowHeight, gridCell, iconSize, spacing, revealFrom);
     }
 
     internal static bool CanOpenBeside(ScreenPixelRect parent, ScreenPixelRect workArea, double scale)
@@ -94,7 +99,8 @@ internal readonly record struct FolderPanelPlacement(
 
     private static int PixelGap(double gap, double scale) => (int)Math.Round(gap * scale);
 
-    private static int PlaceAlongAxis(int anchorStart, int anchorEnd, int areaStart, int areaEnd, int size, int gap, bool preferAfter)
+    private static (int Position, bool After) PlaceAlongAxis(int anchorStart, int anchorEnd, int areaStart, int areaEnd,
+        int size, int gap, bool preferAfter)
     {
         var roomBefore = anchorStart - areaStart;
         var roomAfter = areaEnd - anchorEnd;
@@ -104,7 +110,7 @@ internal readonly record struct FolderPanelPlacement(
             ? fitsAfter || !fitsBefore && roomAfter >= roomBefore
             : !fitsBefore && (fitsAfter || roomAfter > roomBefore);
         var effectiveGap = Math.Clamp((after ? roomAfter : roomBefore) - size, 0, gap);
-        return after ? anchorEnd + effectiveGap : anchorStart - effectiveGap - size;
+        return (after ? anchorEnd + effectiveGap : anchorStart - effectiveGap - size, after);
     }
 }
 
@@ -115,6 +121,22 @@ internal static class PanelNative
 
     internal static bool IsAtBounds(nint window, ScreenPixelRect bounds) =>
         GetWindowRect(window, out var rect) && bounds == new ScreenPixelRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
+
+    internal static void DisableWindowTransitions(nint window)
+    {
+        const int transitionsForcedDisabled = 3;
+        var disabled = 1;
+        _ = DwmSetWindowAttribute(window, transitionsForcedDisabled, ref disabled, sizeof(int));
+    }
+
+    internal static bool SetWindowCloak(nint window, bool cloaked)
+    {
+        const int cloak = 13;
+        var value = cloaked ? 1 : 0;
+        return DwmSetWindowAttribute(window, cloak, ref value, sizeof(int)) >= 0;
+    }
+
+    internal static void FlushComposition() => _ = DwmFlush();
 
     internal static (ScreenPixelRect WorkArea, double Scale) GetMonitor(DockAnchor anchor, nint ownerHwnd)
     {
@@ -236,4 +258,10 @@ internal static class PanelNative
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetWindow(nint window, uint command);
+
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmSetWindowAttribute(nint window, int attribute, ref int value, int size);
+
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmFlush();
 }

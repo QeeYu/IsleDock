@@ -16,7 +16,8 @@ using QingzhouDock.Services;
 namespace QingzhouDock.Dock;
 
 internal sealed record DockMenuItem(string Title, Action? Click = null, bool Enabled = true,
-    IReadOnlyList<DockMenuItem>? Children = null, bool Checked = false);
+    IReadOnlyList<DockMenuItem>? Children = null, bool Checked = false,
+    Action? Prepare = null, bool CloseBeforeClick = true);
 
 // This independent window owns focus only while the menu is in use. A WPF
 // ContextMenu would put the Explorer-hosted Dock into mouse capture and menu mode.
@@ -91,29 +92,31 @@ internal sealed class DockMenuWindow : Window
         nint handle = new WindowInteropHelper(this).EnsureHandle();
         const uint keepSizeOrderAndActivation = 0x0015;
         _ = SetWindowPos(handle, 0, left, top, 0, 0, keepSizeOrderAndActivation);
-        InputManager.Current.PreProcessInput += ObserveAppInput;
+        if (animate)
+            content.Opacity = 0;
         Show();
         if (!IsOpen)
             return;
         _ = SetWindowPos(handle, 0, left, top, 0, 0, keepSizeOrderAndActivation);
         if (animate)
-            content.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(95)));
-
-        // A foreground lock can occasionally prevent activation after a desktop click.
-        // Observe outside presses only in that case, without holding mouse capture.
-        if (!IsActive && !Activate())
-            outsideClick = new WindowsMouseDownWatch(p => Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            content.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(95))
             {
-                if (IsOpen && !ContainsInput(WindowsMouseDownWatch.WindowAt(p)))
-                    Dismiss();
-            }));
-    }
+                FillBehavior = FillBehavior.Stop
+            });
+            content.Opacity = 1;
+        }
 
-    protected override void OnActivated(EventArgs e)
-    {
-        base.OnActivated(e);
-        outsideClick?.Dispose();
-        outsideClick = null;
+        // A click on the desktop, taskbar, or another Dock slot may leave the menu active.
+        // The hook queues work only. Window bounds are checked after it returns.
+        outsideClick = new WindowsMouseDownWatch(p => Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (IsOpen && !ContainsPoint(handle, p) &&
+                !(submenu.Child is { } child && PresentationSource.FromVisual(child) is HwndSource popup && ContainsPoint(popup.Handle, p)))
+                Dismiss();
+        }));
+        if (!IsActive)
+            _ = Activate();
     }
 
     protected override void OnClosing(CancelEventArgs e)
@@ -125,8 +128,8 @@ internal sealed class DockMenuWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         CloseSubmenu();
-        InputManager.Current.PreProcessInput -= ObserveAppInput;
         outsideClick?.Dispose();
+        outsideClick = null;
         base.OnClosed(e);
     }
 
@@ -172,6 +175,11 @@ internal sealed class DockMenuWindow : Window
             Padding = new(7, 0, 7, 0), FocusVisualStyle = null, FontFamily = FontFamily, FontSize = FontSize
         };
         AutomationProperties.SetName(button, item.Title);
+        if (item.Prepare is { } prepare)
+        {
+            button.MouseEnter += (_, _) => prepare();
+            button.GotKeyboardFocus += (_, _) => prepare();
+        }
         button.MouseEnter += (_, _) =>
         {
             if (!rows.Children.Contains(button))
@@ -195,7 +203,8 @@ internal sealed class DockMenuWindow : Window
                 OpenSubmenu(button, children, focus: true);
                 return;
             }
-            Dismiss();
+            if (item.CloseBeforeClick)
+                Dismiss();
             item.Click?.Invoke();
         };
         return button;
@@ -269,17 +278,8 @@ internal sealed class DockMenuWindow : Window
         }
     }
 
-    private void ObserveAppInput(object sender, PreProcessInputEventArgs e)
-    {
-        if (IsOpen && e.StagingItem.Input is MouseButtonEventArgs { RoutedEvent: var routedEvent } input &&
-            routedEvent == Mouse.PreviewMouseDownEvent && input.MouseDevice.DirectlyOver is Visual visual &&
-            PresentationSource.FromVisual(visual) is HwndSource source && !ContainsInput(source.Handle))
-            Dispatcher.BeginInvoke(DispatcherPriority.Input, Dismiss);
-    }
-
-    private bool ContainsInput(nint handle) =>
-        PresentationSource.FromVisual(this) is HwndSource source && source.Handle == handle ||
-        submenu.Child is { } child && PresentationSource.FromVisual(child) is HwndSource popup && popup.Handle == handle;
+    private static bool ContainsPoint(nint handle, ScreenPixelPoint point) => GetWindowRect(handle, out var rect) &&
+        point.X >= rect.Left && point.X < rect.Right && point.Y >= rect.Top && point.Y < rect.Bottom;
 
     private void Dismiss()
     {
@@ -296,4 +296,10 @@ internal sealed class DockMenuWindow : Window
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool SetWindowPos(nint window, nint insertAfter, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool GetWindowRect(nint window, out NativeRect bounds);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativeRect(int Left, int Top, int Right, int Bottom);
 }

@@ -317,6 +317,7 @@ internal static class Program
         Require(panel.Bounds == original, "rendered parent stays in place when the side opens");
         var parentWindow = WindowsPanel();
         var childWindow = WindowsPanel(child: true);
+        await UntilAsync(() => !parentWindow.IsOpeningAnimated && !childWindow.IsOpeningAnimated);
         Require(!parentWindow.IsSearchVisible && !childWindow.IsSearchVisible, "small directories collapse both empty search fields");
         Directory.CreateDirectory(destination);
         var edit = configuration.BeginEdit();
@@ -420,10 +421,27 @@ internal static class Program
             var preview = Request(folder, FolderOpenMode.Grid, anchor, 2);
             panel.Open(preview);
             await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
-            panel.Open(preview with { Activity = DockFolderActivity.Held, ExplicitClick = true });
-            await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
-            Require(WindowsPanel() == window && !DesktopWindowLayer.IsAttached(window.Handle) && !IsNativeTopmost(window.Handle),
-                "a Dock click promotes the same preview window without making it topmost");
+            var handle = window.Handle;
+            var beforePromotion = ((UIElement)window.Content).Clip;
+            var nativeVisibilityChanges = 0;
+            var nativePosition = HwndSource.FromHwnd(handle)!;
+            nint WatchVisibility(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
+            {
+                const int showWindow = 0x0018;
+                const int windowPosChanging = 0x0046;
+                const uint changeVisibility = 0x0040 | 0x0080;
+                if (message == showWindow || message == windowPosChanging &&
+                    (Marshal.PtrToStructure<NativeWindowPosition>(lParam).Flags & changeVisibility) != 0)
+                    nativeVisibilityChanges++;
+                return 0;
+            }
+
+            nativePosition.AddHook(WatchVisibility);
+            try { panel.Open(preview with { Activity = DockFolderActivity.Held, ExplicitClick = true }); }
+            finally { nativePosition.RemoveHook(WatchVisibility); }
+            Require(WindowsPanel() == window && window.Handle == handle && !DesktopWindowLayer.IsAttached(handle) &&
+                !IsNativeTopmost(handle) && nativeVisibilityChanges == 0 && ReferenceEquals(beforePromotion, ((UIElement)window.Content).Clip),
+                "a Dock click promotes the same preview HWND without a show/hide cycle, topmost state or restarted reveal");
             panel.Invoke(Entry(previewChild, DockItemKind.Folder), keepOpen: false);
             await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed && !windowChild.IsOpeningAnimated &&
                 windowChild.Viewport.MenuPointFor(0) is not null);
@@ -516,14 +534,40 @@ internal static class Program
         Require(!window.IsOpeningAnimated, "reduced motion bypasses opening animation");
         panel.Close(generation);
         Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "reduce-motion preview undone");
-        panel.Open(Request(folder, FolderOpenMode.Grid, anchor, ++generation));
-        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
-        Require(window.IsOpeningAnimated == SystemParameters.ClientAreaAnimation, "opening follows the Windows animation setting");
-        panel.Close(generation);
         var visual = (UIElement)window.Content;
-        Require(!window.IsOpeningAnimated && visual.Opacity == 1 && visual.CacheMode is null,
-            "hidden panels stop the fade and release the temporary bitmap cache");
-        Console.WriteLine("Opening animation preference and hidden cleanup: PASS.");
+        var frames = new List<Rect>();
+        var unchangedNativeBounds = true;
+        void RecordFrame(object? sender, EventArgs args)
+        {
+            if (!window.IsVisible || visual.Clip is not RectangleGeometry clip)
+                return;
+            frames.Add(clip.Rect);
+            unchangedNativeBounds &= panel.Bounds is { } bounds && PanelNative.IsAtBounds(window.Handle, bounds);
+        }
+
+        CompositionTarget.Rendering += RecordFrame;
+        try
+        {
+            var click = Request(folder, FolderOpenMode.Grid, anchor, ++generation, DockFolderActivity.Held);
+            panel.Open(click with { ExplicitClick = true });
+            await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
+            Require(window.IsOpeningAnimated == SystemParameters.ClientAreaAnimation, "opening follows the Windows animation setting");
+            await UntilAsync(() => !window.IsOpeningAnimated);
+        }
+        finally { CompositionTarget.Rendering -= RecordFrame; }
+        if (SystemParameters.ClientAreaAnimation)
+        {
+            var fullHeight = ((FrameworkElement)visual).ActualHeight;
+            Require(frames.Select(frame => frame.Height).Distinct().Count() >= 3 && unchangedNativeBounds &&
+                frames[0].Height > 0 && frames[0].Height < fullHeight * 0.5 &&
+                frames.All(frame => Math.Abs(frame.Bottom - fullHeight) < 1),
+                "multiple visible clip sizes share the same Dock-facing edge and native window bounds");
+            Console.WriteLine($"Directional opening sampled {frames.Count} frames at {frames[0].Height:F0}–{frames[^1].Height:F0} DIP.");
+        }
+        panel.Close(generation);
+        Require(!window.IsOpeningAnimated && visual.Opacity == 1 && visual.Clip is null,
+            "hidden panels release the temporary reveal geometry");
+        Console.WriteLine("Directional opening, motion preference and hidden cleanup: PASS.");
     }
 
     private static async Task VerifyStableSlotsAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
@@ -635,8 +679,8 @@ internal static class Program
             "the first visible click frame uses the same window, newest anchor, and ordinary window layer");
         await UntilAsync(() => !window.IsOpeningAnimated);
         var visual = (UIElement)window.Content;
-        Require(visual.Opacity == 1 && visual.CacheMode is null,
-            "the same frame settles fully opaque and releases its opening cache");
+        Require(visual.Opacity == 1 && visual.Clip is null,
+            "the same frame settles fully revealed and removes its opening clip");
         panel.Close(1);
 
         panel.Open(hover with { Generation = 2 });
@@ -946,11 +990,13 @@ internal static class Program
             var upperLeft = new DockAnchor(Guid.Empty, new(-330, 66, -280, 104), DockEdge.Top);
             var placement = FolderPanelPlacement.Calculate(upperLeft, work, scale, 10000, list: false);
             Require(placement.Bounds.Left >= work.Left && placement.Bounds.Right <= work.Right &&
-                placement.Bounds.Top >= upperLeft.Bounds.Bottom && placement.Bounds.Bottom <= work.Bottom && placement.Columns >= 1,
+                placement.Bounds.Top >= upperLeft.Bounds.Bottom && placement.Bounds.Bottom <= work.Bottom && placement.Columns >= 1 &&
+                placement.RevealFrom == DockEdge.Top,
                 "100%/150% narrow work area clamps the popup");
             var wrongSide = new DockAnchor(Guid.Empty, new(-330, 66, -280, 104), DockEdge.Bottom);
             var flipped = FolderPanelPlacement.Calculate(wrongSide, work, scale, 20, list: false);
-            Require(flipped.Bounds.Top >= wrongSide.Bounds.Bottom, "reverse direction when preferred side has insufficient room");
+            Require(flipped.Bounds.Top >= wrongSide.Bounds.Bottom && flipped.RevealFrom == DockEdge.Top,
+                "reverse placement and reveal direction when the preferred side has insufficient room");
             foreach (var (setting, expected) in new (double, double)[] { (-5, 0), (0, 0), (4, 4), (24, 24), (50, 24), (double.NaN, 4) })
             {
                 var gap = FolderPanelPlacement.Calculate(upperLeft, work, scale, 1, list: false, dockGap: setting);
@@ -962,9 +1008,11 @@ internal static class Program
         var wide = new ScreenPixelRect(0, 0, 1400, 900);
         var nearLeft = new DockAnchor(Guid.Empty, new(30, 300, 400, 600), DockEdge.Left);
         var nearRight = nearLeft with { Bounds = new(1020, 300, 1370, 600) };
-        Require(FolderPanelPlacement.Calculate(nearLeft, wide, 1, 12, list: false, sidePane: true).Bounds.Left > nearLeft.Bounds.Right,
+        var rightPane = FolderPanelPlacement.Calculate(nearLeft, wide, 1, 12, list: false, sidePane: true);
+        var leftPane = FolderPanelPlacement.Calculate(nearRight, wide, 1, 12, list: false, sidePane: true);
+        Require(rightPane.Bounds.Left > nearLeft.Bounds.Right && rightPane.RevealFrom == DockEdge.Left,
             "side pane opens to the right when wide enough");
-        Require(FolderPanelPlacement.Calculate(nearRight, wide, 1, 12, list: false, sidePane: true).Bounds.Right < nearRight.Bounds.Left,
+        Require(leftPane.Bounds.Right < nearRight.Bounds.Left && leftPane.RevealFrom == DockEdge.Right,
             "side pane flips left near the right edge");
         var leftHasMoreRoom = nearLeft with { Bounds = new(625, 300, 990, 600) };
         foreach (var count in new[] { 1, 2, 30 })
@@ -1051,6 +1099,14 @@ internal static class Program
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetAncestor(nint window, uint flags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeWindowPosition
+    {
+        public nint Window, InsertAfter;
+        public int X, Y, Width, Height;
+        public uint Flags;
+    }
 
     private static bool IsNativeTopmost(nint window) => (GetWindowLong(window, -20) & 0x00000008) != 0;
 

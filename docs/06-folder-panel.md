@@ -12,7 +12,7 @@
 
 面板尺寸按显示器物理工作区及 DPI 换算，使用 8 DIP 边距。子面板优先向右打开，右侧不足时向左翻转，横向空间过窄时在当前窗口内进入子目录。普通控件使用 4 DIP 圆角，面板和内联浮层使用 8 DIP。空的搜索框在小目录默认收起，可点击搜索图标、按 Ctrl+F 或直接键入唤出。
 
-面板图标单独使用 `FolderPanelIconSize`，默认 32 DIP，可调 12–96 DIP。`FolderPanelIconSpacing` 独立控制槽位的间距，默认 8 DIP，可调 0–24 DIP。预览和撤销保留选中项及滚动锚点。父子面板附着于 Explorer 桌面层，普通应用可覆盖。面板首次出现使用 120 毫秒淡入，应用的减少动画选项及 Windows 动画开关优先。 [Windows 动画设置](https://learn.microsoft.com/en-us/dotnet/api/system.windows.systemparameters.clientareaanimation?view=windowsdesktop-10.0)
+面板图标单独使用 `FolderPanelIconSize`，默认 32 DIP，可调 12–96 DIP。`FolderPanelIconSpacing` 独立控制槽位的间距，默认 8 DIP，可调 0–24 DIP。预览和撤销保留选中项及滚动锚点。悬停预览位于 Explorer 桌面层，普通应用可覆盖。点击同一目录会把原面板切换到前台。从关闭状态打开时，面板从靠近 Dock 的一侧展开，子面板从靠近父面板的一侧展开。展开约需 210 毫秒，遵循应用和 Windows 的减少动画设置。 [Windows 动画设置](https://learn.microsoft.com/en-us/dotnet/api/system.windows.systemparameters.clientareaanimation?view=windowsdesktop-10.0)
 
 ## 读取与集成
 

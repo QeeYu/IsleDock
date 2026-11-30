@@ -74,6 +74,12 @@ public interface IShellMenuService
     Task CloseAsync(long generation);
 }
 
+public interface IShellMenuPreparation : IDisposable
+{
+    // The caller transfers the preparation into this menu request and can cancel it with the request token.
+    Task<ShellMenuResult> ShowAsync(ShellMenuRequest request, CancellationToken cancellationToken = default);
+}
+
 public interface IDockShellCommands
 {
     bool CanLocate(ShellSourceIdentity source);
@@ -81,5 +87,6 @@ public interface IDockShellCommands
     bool CanShowMoreOptions(ShellSourceIdentity source);
     Task<LaunchResult> LocateAsync(LaunchRequest request, CancellationToken cancellationToken = default);
     Task<LaunchResult> RunAsAsync(LaunchRequest request, CancellationToken cancellationToken = default);
+    IShellMenuPreparation? PrepareMoreOptions(ShellSourceIdentity source) => null;
     Task<ShellMenuResult> ShowMoreOptionsAsync(ShellMenuRequest request, CancellationToken cancellationToken = default);
 }

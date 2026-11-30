@@ -71,6 +71,9 @@ internal static class Program
             }
 
             var (toolTile, tempTile, launchTile) = (Tile(window, "Tool"), Tile(window, "Temp"), Tile(window, "示例程序"));
+            Check(toolTile.FocusVisualStyle is not null &&
+                toolTile.Template.FindName("Tile", toolTile) is Border { BorderBrush: SolidColorBrush { Color.A: 0 } },
+                "Dock uses a keyboard focus cue and the pointer tile border stays transparent");
             CheckPointerRendering(window, dock, tool, toolTile, tempTile, calls);
             Click(toolTile);
             Check(panel.Request is { Item.DisplayName: "Tool", Activity: DockFolderActivity.Held, ExplicitClick: false },
@@ -110,7 +113,7 @@ internal static class Program
             Click(launchTile);
             Check(calls.Launches.Count == 2 && calls.Launches.All(call => call.Source.FileSystemPath == appItem.Source.Path),
                 "each click dispatches the original source once");
-            CheckDockMenu(window, toolTile, launchTile);
+            CheckDockMenu(window, toolTile, launchTile, calls);
 
             SettingsEdit edit = session.BeginEdit();
             session.Preview(edit, configuration with { Layout = configuration.Layout with { IconSize = 56, Edge = DockEdge.Left, Theme = DockTheme.Dark } });
@@ -688,7 +691,7 @@ internal static class Program
         clear.Invoke(window, [false]);
     }
 
-    private static void CheckDockMenu(Window window, Button folder, Button application)
+    private static void CheckDockMenu(Window window, Button folder, Button application, DemoLauncher commands)
     {
         var menuField = typeof(DockWindow).GetField("dockMenu", BindingFlags.Instance | BindingFlags.NonPublic)!;
         DockMenuWindow Open(Button tile)
@@ -701,24 +704,35 @@ internal static class Program
             return (DockMenuWindow)menuField.GetValue(window)!;
         }
         string[] Headers(DockMenuWindow menu) => Children(menu).OfType<Button>().Select(AutomationProperties.GetName).ToArray();
+        Button PrepareMore(DockMenuWindow menu)
+        {
+            var more = Tile(menu, "显示更多选项");
+            more.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = Mouse.MouseEnterEvent });
+            return more;
+        }
 
         DockMenuWindow menu = Open(folder);
         var titles = Headers(menu);
         Check(menu.IsOpen && titles.Take(4).SequenceEqual(["打开", "打开文件所在位置", "以管理员身份打开", "在资源管理器中打开文件夹"]) &&
             titles[^1] == "显示更多选项", "folder menu puts Windows and Explorer actions before Dock options");
         Check(Mouse.Captured is null, "an open Dock menu leaves mouse input free");
+        _ = PrepareMore(menu);
+        var abandoned = commands.Preparation;
         menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(menu), Environment.TickCount, Key.Escape)
         {
             RoutedEvent = Keyboard.PreviewKeyDownEvent
         });
-        Check(!menu.IsOpen, "Escape dismisses the open Dock menu");
+        Check(!menu.IsOpen && abandoned is { Disposed: true, Shown: false }, "Escape closes the Dock menu and discards its prepared native menu");
 
         menu = Open(application);
         titles = Headers(menu);
         Check(menu.IsOpen && titles.Take(4).SequenceEqual(["打开", "打开文件所在位置", "以管理员身份打开", "打开新窗口"]) &&
             titles[^1] == "显示更多选项", "application menu includes a direct new-window action");
-        menu.Close();
-        Pump();
+        var more = PrepareMore(menu);
+        var selected = commands.Preparation;
+        Click(more);
+        Check(WaitFor(() => !menu.IsOpen && selected is { Shown: true, Disposed: true }),
+            "the native command consumes the hovered row's preparation and releases it on completion");
     }
 
     private static void CheckDockEdits()
@@ -880,6 +894,7 @@ internal static class Program
     {
         public List<LaunchRequest> Launches { get; } = [];
         public List<int> IconSizes { get; } = [];
+        public DemoPreparation? Preparation { get; private set; }
 
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, CancellationToken cancellationToken = default)
         {
@@ -902,7 +917,22 @@ internal static class Program
             Task.FromResult(new LaunchResult(request.Generation, ShellLaunchStatus.Dispatched));
         public Task<LaunchResult> RunAsAsync(LaunchRequest request, CancellationToken cancellationToken = default) =>
             Task.FromResult(new LaunchResult(request.Generation, ShellLaunchStatus.Dispatched));
+        public IShellMenuPreparation PrepareMoreOptions(ShellSourceIdentity source) => Preparation = new();
         public Task<ShellMenuResult> ShowMoreOptionsAsync(ShellMenuRequest request, CancellationToken cancellationToken = default) =>
             Task.FromResult(new ShellMenuResult(request.Generation, ShellMenuStatus.Canceled));
+    }
+
+    private sealed class DemoPreparation : IShellMenuPreparation
+    {
+        public bool Disposed { get; private set; }
+        public bool Shown { get; private set; }
+
+        public Task<ShellMenuResult> ShowAsync(ShellMenuRequest request, CancellationToken cancellationToken = default)
+        {
+            Shown = !Disposed;
+            return Task.FromResult(new ShellMenuResult(request.Generation, ShellMenuStatus.Canceled));
+        }
+
+        public void Dispose() => Disposed = true;
     }
 }

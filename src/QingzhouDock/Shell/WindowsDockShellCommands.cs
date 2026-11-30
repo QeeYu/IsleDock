@@ -9,7 +9,28 @@ internal sealed class WindowsDockShellCommands : IDockShellCommands, IDisposable
 {
     private static readonly TimeSpan MenuHandlerTimeout = TimeSpan.FromSeconds(5);
     private readonly ShellApartment apartment = new("Dock Shell Commands");
-    private readonly ShellApartment menuApartment = new("Dock Shell Menu");
+    private readonly ShellApartment menuApartment;
+    private readonly object menuGate = new();
+    private readonly CancellationTokenSource menuLifetime = new();
+    private MenuPreparation? currentPreparation;
+    private bool menuInProgress;
+    private bool disposed;
+
+    // Only the menu apartment can touch the prepared native resources.
+    private (MenuPreparation Ticket, WindowsExtendedMenu Menu)? prepared;
+
+    public WindowsDockShellCommands() => menuApartment = new("Dock Shell Menu", () => TakePreparedMenu(null));
+
+    private sealed class MenuPreparation(WindowsDockShellCommands owner, ShellSourceIdentity source) : IShellMenuPreparation
+    {
+        internal ShellSourceIdentity Source { get; } = source;
+        internal Task Ready { get; set; } = Task.CompletedTask;
+
+        public Task<ShellMenuResult> ShowAsync(ShellMenuRequest request, CancellationToken cancellationToken = default) =>
+            owner.ShowMoreOptionsAsync(request, this, cancellationToken);
+
+        public void Dispose() => owner.DiscardPreparation(this);
+    }
 
     public bool CanLocate(ShellSourceIdentity source) =>
         ExpandedPath(source.FileSystemPath) is { } path && Path.GetDirectoryName(path) is not null;
@@ -27,16 +48,54 @@ internal sealed class WindowsDockShellCommands : IDockShellCommands, IDisposable
     public Task<LaunchResult> RunAsAsync(LaunchRequest request, CancellationToken cancellationToken = default) =>
         DispatchAsync(request, () => RunAs(request, cancellationToken), cancellationToken);
 
-    public async Task<ShellMenuResult> ShowMoreOptionsAsync(
-        ShellMenuRequest request, CancellationToken cancellationToken = default)
+    public IShellMenuPreparation? PrepareMoreOptions(ShellSourceIdentity source)
+    {
+        if (!CanShowMoreOptions(source))
+            return null;
+
+        lock (menuGate)
+        {
+            if (disposed || menuInProgress)
+                return null;
+
+            var ticket = new MenuPreparation(this, source);
+            currentPreparation = ticket;
+            ticket.Ready = PrepareExtendedMenuAsync(ticket);
+            return ticket;
+        }
+    }
+
+    public Task<ShellMenuResult> ShowMoreOptionsAsync(
+        ShellMenuRequest request, CancellationToken cancellationToken = default) =>
+        ShowMoreOptionsAsync(request, null, cancellationToken);
+
+    private async Task<ShellMenuResult> ShowMoreOptionsAsync(
+        ShellMenuRequest request, MenuPreparation? ticket, CancellationToken cancellationToken)
     {
         if (!CanShowMoreOptions(request.Source))
             return new(request.Generation, ShellMenuStatus.Unavailable);
 
-        using var menuCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        CancellationTokenSource cancellation;
+        bool abandoned;
+        lock (menuGate)
+        {
+            if (disposed || menuInProgress || cancellationToken.IsCancellationRequested)
+                return new(request.Generation, ShellMenuStatus.Canceled);
+
+            bool useTicket = ticket is not null && ReferenceEquals(currentPreparation, ticket) && ticket.Source == request.Source;
+            abandoned = !useTicket && currentPreparation is not null;
+            ticket = useTicket ? ticket : null;
+            currentPreparation = ticket;
+            menuInProgress = true;
+            cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, menuLifetime.Token);
+        }
+        if (abandoned)
+            _ = ReleasePreparationAsync();
+
+        using var menuCancellation = cancellation;
         var tracking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var invoking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var menu = OpenExtendedMenuAsync(request, menuCancellation.Token, tracking, invoking);
+        var menu = OpenExtendedMenuAsync(request, ticket, menuCancellation.Token, tracking, invoking);
         try
         {
             // Bound the wait for Shell extension code. An open menu can remain interactive indefinitely.
@@ -63,13 +122,22 @@ internal sealed class WindowsDockShellCommands : IDockShellCommands, IDisposable
         }
     }
 
-    private async Task<ShellMenuResult> OpenExtendedMenuAsync(ShellMenuRequest request, CancellationToken cancellationToken,
-        TaskCompletionSource tracking, TaskCompletionSource invoking)
+    private async Task<ShellMenuResult> OpenExtendedMenuAsync(ShellMenuRequest request, MenuPreparation? ticket,
+        CancellationToken cancellationToken, TaskCompletionSource tracking, TaskCompletionSource invoking)
     {
         try
         {
-            return await menuApartment.RunAsync(() => WindowsExtendedMenu.Show(request, cancellationToken,
-                () => tracking.TrySetResult(), () => invoking.TrySetResult()), cancellationToken).ConfigureAwait(false);
+            if (ticket is not null)
+                await ticket.Ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+            return await menuApartment.RunAsync(() =>
+            {
+                using var menu = TakePreparedMenu(ticket) ??
+                    WindowsExtendedMenu.Prepare(request.Source, () => !cancellationToken.IsCancellationRequested);
+                cancellationToken.ThrowIfCancellationRequested();
+                return menu is null ? new(request.Generation, ShellMenuStatus.Unavailable) :
+                    menu.Show(request, cancellationToken, () => tracking.TrySetResult(), () => invoking.TrySetResult());
+            }, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -79,6 +147,97 @@ internal sealed class WindowsDockShellCommands : IDockShellCommands, IDisposable
         {
             return new(request.Generation, ShellMenuStatus.Failed, ErrorCode(error));
         }
+        finally
+        {
+            lock (menuGate)
+            {
+                currentPreparation = null;
+                menuInProgress = false;
+            }
+            if (ticket is not null)
+                _ = ReleasePreparationAsync();
+        }
+    }
+
+    private async Task PrepareExtendedMenuAsync(MenuPreparation ticket)
+    {
+        try
+        {
+            await menuApartment.RunAsync(() =>
+            {
+                ReleaseUnusedPreparation();
+                if (!WantsPreparation(ticket))
+                    return false;
+
+                var menu = WindowsExtendedMenu.Prepare(ticket.Source, () => WantsPreparation(ticket));
+                if (menu is null)
+                    return false;
+                if (!WantsPreparation(ticket))
+                {
+                    menu.Dispose();
+                    return false;
+                }
+                prepared = (ticket, menu);
+                return true;
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is InvalidOperationException or OperationCanceledException || IsShellError(error))
+        {
+            // A failed preview can be retried by the actual click.
+            System.Diagnostics.Debug.WriteLine(error);
+        }
+    }
+
+    private bool WantsPreparation(MenuPreparation ticket)
+    {
+        lock (menuGate)
+            return !disposed && ReferenceEquals(currentPreparation, ticket);
+    }
+
+    private WindowsExtendedMenu? TakePreparedMenu(MenuPreparation? ticket)
+    {
+        var slot = prepared;
+        prepared = null;
+        if (slot is not { } ready)
+            return null;
+        if (ReferenceEquals(ready.Ticket, ticket))
+            return ready.Menu;
+        ready.Menu.Dispose();
+        return null;
+    }
+
+    private void DiscardPreparation(MenuPreparation ticket)
+    {
+        lock (menuGate)
+        {
+            if (menuInProgress || !ReferenceEquals(currentPreparation, ticket))
+                return;
+            currentPreparation = null;
+        }
+        _ = ReleasePreparationAsync();
+    }
+
+    private async Task ReleasePreparationAsync()
+    {
+        try
+        {
+            await menuApartment.RunAsync(() =>
+            {
+                ReleaseUnusedPreparation();
+                return true;
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is InvalidOperationException or OperationCanceledException || IsShellError(error))
+        {
+            // The apartment releases its prepared menu when it shuts down.
+            System.Diagnostics.Debug.WriteLine(error);
+        }
+    }
+
+    private void ReleaseUnusedPreparation()
+    {
+        if (prepared is { } slot && !WantsPreparation(slot.Ticket))
+            TakePreparedMenu(null);
     }
 
     private async Task<LaunchResult> DispatchAsync(LaunchRequest request, Func<ShellLaunchStatus> action,
@@ -214,6 +373,16 @@ internal sealed class WindowsDockShellCommands : IDockShellCommands, IDisposable
 
     public void Dispose()
     {
+        lock (menuGate)
+        {
+            if (disposed)
+                return;
+
+            disposed = true;
+            currentPreparation = null;
+        }
+        menuLifetime.Cancel();
+        menuLifetime.Dispose();
         menuApartment.Dispose();
         apartment.Dispose();
     }

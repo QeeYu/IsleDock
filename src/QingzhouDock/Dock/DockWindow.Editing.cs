@@ -141,6 +141,7 @@ internal sealed partial class DockWindow
         var items = new List<DockMenuItem?>();
         var commands = context.Commands;
         var identity = tile is null ? null : Identity(tile.Item);
+        IShellMenuPreparation? preparedMoreOptions = null;
         if (tile is not null && identity is not null)
         {
             DockItem item = tile.Item;
@@ -186,11 +187,14 @@ internal sealed partial class DockWindow
         if (identity is not null)
         {
             items.Add(null);
+            bool canShowMore = commands?.CanShowMoreOptions(identity) == true;
             items.Add(new("显示更多选项", async () =>
             {
-                if (commands is not null)
-                    await ShowMoreDockOptions(commands, identity, position);
-            }, commands?.CanShowMoreOptions(identity) == true));
+                var preparation = preparedMoreOptions;
+                preparedMoreOptions = null;
+                await ShowMoreDockOptions(commands!, identity, position, preparation);
+            }, canShowMore, Prepare: canShowMore ? () => preparedMoreOptions ??= commands!.PrepareMoreOptions(identity) : null,
+                CloseBeforeClick: false));
         }
         bool dark = effective.Layout.Theme == DockTheme.Dark ||
             effective.Layout.Theme == DockTheme.System && SystemPrefersDark();
@@ -198,6 +202,8 @@ internal sealed partial class DockWindow
         dockMenu = menu;
         menu.Closed += (_, _) =>
         {
+            preparedMoreOptions?.Dispose();
+            preparedMoreOptions = null;
             if (!ReferenceEquals(dockMenu, menu))
                 return;
             dockMenu = null;
@@ -213,8 +219,10 @@ internal sealed partial class DockWindow
         menu?.Close();
     }
 
-    private async Task ShowMoreDockOptions(IDockShellCommands commands, ShellSourceIdentity identity, ScreenPixelPoint position)
+    private async Task ShowMoreDockOptions(IDockShellCommands commands, ShellSourceIdentity identity, ScreenPixelPoint position,
+        IShellMenuPreparation? preparation)
     {
+        using var prepared = preparation;
         if (disposed || nativeWindow == 0)
             return;
 
@@ -228,8 +236,8 @@ internal sealed partial class DockWindow
             await Dispatcher.Yield(DispatcherPriority.Background);
             if (disposed || nativeWindow == 0)
                 return;
-            var result = await commands.ShowMoreOptionsAsync(new ShellMenuRequest(nativeWindow, identity, position, generation),
-                cancellationToken);
+            var request = new ShellMenuRequest(nativeWindow, identity, position, generation);
+            var result = await (prepared?.ShowAsync(request, cancellationToken) ?? commands.ShowMoreOptionsAsync(request, cancellationToken));
             if (!disposed && result.Generation == generation && result.Status is ShellMenuStatus.Unavailable or ShellMenuStatus.Failed)
                 context.Notify("无法显示 Windows 右键菜单。");
         }

@@ -93,8 +93,7 @@ internal sealed partial class DockWindow
         var button = new DockTileButton
         {
             Content = icon,
-            Style = (Style)FindResource("DockTile"),
-            FocusVisualStyle = null
+            Style = (Style)FindResource("DockTile")
         };
         button.Click += (_, _) => PlayClickMotion(button);
         AutomationProperties.SetName(button, label);

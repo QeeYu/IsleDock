@@ -84,14 +84,41 @@ public static class DesktopWindowLayer
         var flags = NoActivate | NoOwnerZOrder | (wasChild ? FrameChanged : 0);
         if (!raise && !wasChild && !wasSibling)
             flags |= NoZOrder;
-        var raiseVisiblePanel = raise && IsWindowVisible(window);
-        if (!SetWindowPos(window, raiseVisiblePanel ? TopmostWindow : 0,
+        if (!wasChild && GetWindowRect(window, out var previous))
+        {
+            if (previous.Left == bounds.Left && previous.Top == bounds.Top)
+                flags |= NoMove;
+            if (previous.Right - previous.Left == bounds.Right - bounds.Left &&
+                previous.Bottom - previous.Top == bounds.Bottom - bounds.Top)
+                flags |= NoSize;
+        }
+        if ((flags & (NoMove | NoSize | NoZOrder)) == (NoMove | NoSize | NoZOrder))
+            return true;
+        if (!SetWindowPos(window, 0,
             bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, flags))
             return false;
 
-        // HWND_TOP alone can leave a nonactivating panel behind the foreground app.
-        // Demoting immediately puts it at the head of the ordinary window band.
-        return !raiseVisiblePanel || SetWindowPos(window, NonTopmostWindow, 0, 0, 0, 0, NoMove | NoSize | NoActivate | NoOwnerZOrder);
+        if (!raise || !IsWindowVisible(window) || !IsBehindOrdinaryForeground(window))
+            return true;
+
+        // When foreground rules constrain HWND_TOP, changing window bands can still raise its Z-order.
+        const uint orderOnly = NoMove | NoSize | NoActivate | NoOwnerZOrder;
+        return SetWindowPos(window, TopmostWindow, 0, 0, 0, 0, orderOnly) &&
+            SetWindowPos(window, NonTopmostWindow, 0, 0, 0, 0, orderOnly);
+    }
+
+    private static bool IsBehindOrdinaryForeground(nint window)
+    {
+        var foreground = GetForegroundWindow();
+        if (foreground == 0 || foreground == window || IsDesktopSibling(foreground) ||
+            (GetWindowLongPtr(foreground, ExtendedStyle) & Topmost) != 0)
+            return false;
+        for (var previous = GetWindow(window, PreviousWindow); previous != 0; previous = GetWindow(previous, PreviousWindow))
+        {
+            if (previous == foreground)
+                return true;
+        }
+        return false;
     }
 
     public static bool IsAttached(nint window) =>
@@ -240,6 +267,9 @@ public static class DesktopWindowLayer
     [StructLayout(LayoutKind.Sequential)]
     private record struct NativePoint(int X, int Y);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left, Top, Right, Bottom; }
+
     private delegate bool EnumWindowsCallback(nint window, nint data);
 
     [DllImport("user32.dll", ExactSpelling = true)]
@@ -293,4 +323,7 @@ public static class DesktopWindowLayer
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool SetWindowPos(nint window, nint after, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool GetWindowRect(nint window, out NativeRect rect);
 }

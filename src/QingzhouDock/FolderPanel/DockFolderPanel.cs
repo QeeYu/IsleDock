@@ -154,7 +154,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             return false;
         }
         panel.SetHeld(false, UseDesktopLayer);
-        panel.PrepareOpening(context.Configuration.Effective.Behavior.ReduceMotion);
+        panel.PrepareOpening(frame, context.Configuration.Effective.Behavior.ReduceMotion);
         panel.Show();
         if (!panel.ConfirmShownPosition(frame, raise: request.ExplicitClick))
         {
@@ -206,7 +206,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             return;
         StopCurrent();
         window!.Hide();
-        window.StopOpeningAnimation();
+        window.CancelOpening();
         window.Viewport.Reset();
         ReportState();
     }
@@ -522,8 +522,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             sidePane.Close(child.Generation);
         StopRead();
         CancelMenu();
-        inlineMenu = null;
-        window?.ClearFileMenu();
+        ClearInlineMenu();
         window?.CloseBreadcrumbMenu();
         if (window is not null)
             window.IsHitTestVisible = true;
@@ -602,6 +601,10 @@ internal sealed class DockFolderPanel : IFolderPanel
             panel.Viewport.SetModel(level.Matches, level.Labels, calculated, level.IsList, readGeneration, level.Selection);
         if (placement != calculated)
         {
+            if (panel.IsOpeningAnimated && placement is { } opening &&
+                (opening.Width != calculated.Width || opening.Height != calculated.Height || opening.Scale != calculated.Scale ||
+                    opening.RevealFrom != calculated.RevealFrom))
+                panel.StopOpeningAnimation();
             if (panel.IsVisible && placement?.Bounds != calculated.Bounds && !panel.MoveTo(calculated, UseDesktopLayer))
             {
                 Close(request.Generation);
@@ -1071,11 +1074,9 @@ internal sealed class DockFolderPanel : IFolderPanel
     {
         var opened = new MenuSession(Interlocked.Increment(ref menuGeneration), active.Generation, level, extended);
         menu = opened;
+        using var prepared = extended ? inlineMenu?.TakePreparation() : null;
         if (extended)
-        {
-            inlineMenu = null;
-            window!.ClearFileMenu();
-        }
+            ClearInlineMenu();
         ReportState();
         ShellMenuStatus status;
         var token = opened.Token;
@@ -1089,7 +1090,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             }
             var request = new ShellMenuRequest(window!.Handle, entry.Source, point, opened.Generation);
             var result = await (extended
-                ? context.Commands!.ShowMoreOptionsAsync(request, token)
+                ? prepared?.ShowAsync(request, token) ?? context.Commands!.ShowMoreOptionsAsync(request, token)
                 : context.Menus.OpenAsync(request, token));
             status = result.Generation == opened.Generation ? result.Status : ShellMenuStatus.Canceled;
         }
@@ -1103,11 +1104,16 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (!extended && status == ShellMenuStatus.Unavailable)
         {
             var commands = context.Commands;
-            inlineMenu = new(entry, level, active.Generation, point);
+            var nextMenu = new InlineMenuRequest(entry, level, active.Generation, point);
+            inlineMenu = nextMenu;
             window!.ShowFileMenu(point, supportsFileActions: entry.Source.FileSystemPath is { } path && Path.IsPathFullyQualified(path),
                 canLocate: commands?.CanLocate(entry.Source) == true, canRunAs: commands?.CanRunAs(entry.Source, entry.Kind) == true,
                 canOpenNewWindow: entry.Kind is DockItemKind.Application or DockItemKind.Shortcut,
-                canShowMore: commands?.CanShowMoreOptions(entry.Source) == true);
+                canShowMore: commands?.CanShowMoreOptions(entry.Source) == true, prepareMore: () =>
+                {
+                    if (ReferenceEquals(inlineMenu, nextMenu))
+                        nextMenu.Preparation ??= commands?.PrepareMoreOptions(entry.Source);
+                });
             ReportState();
             return;
         }
@@ -1124,12 +1130,19 @@ internal sealed class DockFolderPanel : IFolderPanel
     {
         if (inlineMenu is null)
             return;
-        inlineMenu = null;
-        window!.ClearFileMenu();
+        ClearInlineMenu();
         ReportState();
         SettlePendingSort();
         if (restoreFocus)
             RestoreKeyboardFocus();
+    }
+
+    private void ClearInlineMenu()
+    {
+        var closed = inlineMenu;
+        inlineMenu = null;
+        closed?.TakePreparation()?.Dispose();
+        window?.ClearFileMenu();
     }
 
     private bool DismissMenusForPointer()
@@ -1501,7 +1514,17 @@ internal sealed class DockFolderPanel : IFolderPanel
         public void Dispose() => cancellation.Dispose();
     }
 
-    private sealed record InlineMenuRequest(DirectoryEntry Entry, Level Level, long PanelGeneration, ScreenPixelPoint Position);
+    private sealed record InlineMenuRequest(DirectoryEntry Entry, Level Level, long PanelGeneration, ScreenPixelPoint Position)
+    {
+        internal IShellMenuPreparation? Preparation { get; set; }
+
+        internal IShellMenuPreparation? TakePreparation()
+        {
+            var value = Preparation;
+            Preparation = null;
+            return value;
+        }
+    }
 }
 
 internal sealed record FolderPanelObservation(int Depth, string? DirectoryId, DirectoryBatchStatus? Status, int Count,
