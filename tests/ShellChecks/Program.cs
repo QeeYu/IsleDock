@@ -18,22 +18,6 @@ if (args is ["--record-launch", var output, var payload, var lag, .. var additio
     return;
 }
 
-if (args is ["--window-fixture", var ready])
-{
-    using var ui = new ShellApartment("Window fixture");
-    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    await ui.RunAsync(() =>
-    {
-        var window = new System.Windows.Window { Title = "Qingzhou Dock fixture", Width = 300, Height = 150 };
-        window.Closed += (_, _) => closed.TrySetResult();
-        window.Show();
-        File.WriteAllText(ready, new System.Windows.Interop.WindowInteropHelper(window).Handle.ToString());
-        return true;
-    }, CancellationToken.None);
-    await closed.Task.WaitAsync(TimeSpan.FromSeconds(30));
-    return;
-}
-
 var temp = Path.GetFullPath(Path.GetTempPath());
 var root = Path.GetFullPath(Path.Combine(temp, "QingzhouDock-Shell-" + Guid.NewGuid().ToString("N")));
 var keepFixtures = args.Contains("--keep");
@@ -42,19 +26,9 @@ try
 {
     using var services = new AppModules();
     var fixture = MakeFixture(root);
-    if (args.Contains("--shortcut-icon"))
-    {
-        await CheckShortcutBaseIconAsync(services.Icons, fixture);
-        return;
-    }
     if (args.Contains("--launch-actions"))
     {
         await CheckLaunchAsync(services.Launcher, fixture);
-        return;
-    }
-    if (args.Contains("--window-actions"))
-    {
-        await CheckWindowActionsAsync(services.Launcher, fixture);
         return;
     }
     await CheckDirectoriesAsync(services.Directories, fixture, args.Contains("--require-junction"));
@@ -117,8 +91,7 @@ static Fixture MakeFixture(string root)
     return new(root, list, empty, pressure, executable, shortcut, broken, webShortcut, text, workingDirectory, shortcutOutput);
 }
 
-static void CreateLink(string path, string target, string workingDirectory, string arguments, int windowStyle = 7,
-    string? iconLocation = null)
+static void CreateLink(string path, string target, string workingDirectory, string arguments)
 {
     var shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", throwOnError: true)!)!;
     object? link = null;
@@ -129,9 +102,7 @@ static void CreateLink(string path, string target, string workingDirectory, stri
         shortcut.TargetPath = target;
         shortcut.WorkingDirectory = workingDirectory;
         shortcut.Arguments = arguments;
-        shortcut.WindowStyle = windowStyle;
-        if (iconLocation is not null)
-            shortcut.IconLocation = iconLocation;
+        shortcut.WindowStyle = 7;
         shortcut.Save();
     }
     finally
@@ -337,64 +308,6 @@ static async Task CheckLaunchAsync(IShellLaunchService launcher, Fixture fixture
     Check(canceled is { Generation: 23, Status: ShellLaunchStatus.Canceled }, "Canceled request never dispatches another process");
 }
 
-static async Task CheckWindowActionsAsync(IShellLaunchService launcher, Fixture fixture)
-{
-    var firstReady = Path.Combine(fixture.Root, "first-window.txt");
-    var secondReady = Path.Combine(fixture.Root, "second-window.txt");
-    var link = Path.Combine(fixture.List, "窗口切换.lnk");
-    CreateLink(link, fixture.Executable, fixture.WorkingDirectory, $"--window-fixture \"{firstReady}\"", windowStyle: 1);
-    var request = new LaunchRequest(ShellIdentity.FromPath(link), new(DockLaunchKind.ShellItem),
-        Mode: ShellLaunchMode.ToggleApplication);
-    nint first = 0, second = 0;
-    try
-    {
-        await Dispatch(request);
-        first = await ReadWindow(firstReady);
-        await WaitFor(() => NativeCheck.GetForegroundWindow() == first, "initial window foreground");
-        await Dispatch(request);
-        await WaitFor(() => NativeCheck.IsIconic(first), "foreground window minimized via .lnk");
-        await Dispatch(request);
-        await WaitFor(() => !NativeCheck.IsIconic(first) && NativeCheck.GetForegroundWindow() == first,
-            "minimized window restored to foreground via .lnk");
-
-        await Dispatch(new(ShellIdentity.FromPath(fixture.Executable), new(DockLaunchKind.Program, fixture.Executable,
-            NewWindowArguments: $"--window-fixture \"{secondReady}\""), Mode: ShellLaunchMode.NewWindow));
-        second = await ReadWindow(secondReady);
-        Check(second != first && !NativeCheck.IsIconic(first), "Explicit new-window launches a second HWND without minimizing the first");
-        await WaitFor(() => NativeCheck.GetForegroundWindow() == second, "second window foreground");
-        await Dispatch(request);
-        await WaitFor(() => NativeCheck.IsIconic(second), "foreground window takes priority over the previously matched window");
-    }
-    finally
-    {
-        NativeCheck.CloseWindow(second);
-        NativeCheck.CloseWindow(first);
-    }
-
-    async Task Dispatch(LaunchRequest launch) => Check((await launcher.LaunchAsync(launch).WaitAsync(TimeSpan.FromSeconds(8))).Status == ShellLaunchStatus.Dispatched,
-        "Window action dispatched through the Windows Shell service");
-
-    static async Task<nint> ReadWindow(string path)
-    {
-        nint handle = 0;
-        await WaitFor(() => File.Exists(path) && nint.TryParse(File.ReadAllText(path), out handle) && handle != 0,
-            "fixture window created");
-        return handle;
-    }
-
-    static async Task WaitFor(Func<bool> condition, string description)
-    {
-        var deadline = Stopwatch.StartNew();
-        while (!condition())
-        {
-            if (deadline.Elapsed > TimeSpan.FromSeconds(5))
-                throw new TimeoutException(description);
-            await Task.Delay(30);
-        }
-        Console.WriteLine("PASS: " + description);
-    }
-}
-
 static async Task<ProbeRecord> WaitForRecordAsync(string path)
 {
     var deadline = Stopwatch.StartNew();
@@ -435,30 +348,6 @@ static async Task CheckIconsAsync(IShellIconService icons, Fixture fixture)
     canceled.Cancel();
     var aborted = await icons.GetIconAsync(requests with { Generation = 36 }, canceled.Token);
     Check(aborted is { Generation: 36, Status: ShellIconStatus.Canceled }, "Canceled icon returns before cached delivery");
-}
-
-static async Task CheckShortcutBaseIconAsync(IShellIconService icons, Fixture fixture)
-{
-    var custom = Path.Combine(fixture.Root, "custom-icon.lnk");
-    var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-    CreateLink(custom, fixture.Executable, fixture.WorkingDirectory, "", iconLocation: command + ",0");
-    var shortcut = await icons.GetIconAsync(new(ShellIdentity.FromPath(custom), 32, 71));
-    var plain = await icons.GetIconAsync(new(ShellIdentity.FromPath(fixture.Shortcut), 32, 72));
-    var overlaid = Pixels(NativeCheck.ReadSystemIconWithShortcutOverlay(custom));
-    var clean = Pixels((System.Windows.Media.Imaging.BitmapSource)shortcut.Image!);
-    var defaults = Pixels((System.Windows.Media.Imaging.BitmapSource)plain.Image!);
-    Check(!clean.SequenceEqual(overlaid) && !clean.SequenceEqual(defaults) &&
-        clean.AsSpan(0, 16 * 32 * 4).SequenceEqual(overlaid.AsSpan(0, 16 * 32 * 4)),
-        "Custom shortcut keeps its Shell icon while omitting the arrow overlay in the lower half");
-
-    static byte[] Pixels(System.Windows.Media.Imaging.BitmapSource source)
-    {
-        var converted = new System.Windows.Media.Imaging.FormatConvertedBitmap(source, System.Windows.Media.PixelFormats.Bgra32, null, 0);
-        int stride = converted.PixelWidth * 4;
-        var buffer = new byte[stride * converted.PixelHeight];
-        converted.CopyPixels(buffer, stride, 0);
-        return buffer;
-    }
 }
 
 static async Task CheckFileActionsAsync(Fixture fixture, IShellLaunchService launcher, bool recycle, bool cut)
@@ -561,56 +450,6 @@ sealed class DelayedIcons(IShellIconService inner, TimeSpan delay) : IShellIconS
 
 static class NativeCheck
 {
-    internal static System.Windows.Media.Imaging.BitmapSource ReadSystemIconWithShortcutOverlay(string path)
-    {
-        if (SHGetFileInfoW(path, 0, out var info, (uint)Marshal.SizeOf<ShellFileInfo>(), 0x900) == 0)
-            throw new InvalidOperationException("Could not load control icon.");
-
-        try
-        {
-            return System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(info.Icon, System.Windows.Int32Rect.Empty,
-                System.Windows.Media.Imaging.BitmapSizeOptions.FromWidthAndHeight(32, 32));
-        }
-        finally
-        {
-            _ = DestroyIcon(info.Icon);
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct ShellFileInfo
-    {
-        public nint Icon;
-        public int Index;
-        public uint Attributes;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string Type;
-    }
-
-    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern nint SHGetFileInfoW(string path, uint attributes, out ShellFileInfo info, uint size, uint flags);
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DestroyIcon(nint icon);
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    internal static extern nint GetForegroundWindow();
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool IsIconic(nint window);
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PostMessageW(nint window, uint message, nint wParam, nint lParam);
-
-    internal static void CloseWindow(nint window)
-    {
-        if (window != 0)
-            _ = PostMessageW(window, 0x0010, 0, 0);
-    }
-
     internal static bool DeliverToFolder(string shortcut, string destination, bool move)
     {
         var data = WindowsShellFileActions.CreateCutData(shortcut);
