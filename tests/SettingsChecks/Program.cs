@@ -1,0 +1,283 @@
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using QingzhouDock;
+using QingzhouDock.Configuration;
+using QingzhouDock.Services;
+using QingzhouDock.Settings;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            string baseDir = args.Length == 1 ? Path.GetFullPath(args[0]) : Path.GetTempPath();
+            string run = Path.Combine(baseDir, $"settings07-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(run);
+            var app = new Application
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown,
+                Resources = new ResourceDictionary
+                {
+                    Source = new Uri("/QingzhouDock;component/Resources/Strings.zh-CN.xaml", UriKind.Relative)
+                }
+            };
+#pragma warning disable WPF0001
+            app.ThemeMode = ThemeMode.Light;
+#pragma warning restore WPF0001
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+            using var modules = new AppModules();
+            CheckAppearanceDefaults(run);
+            CheckHotkeys(run);
+            CheckManual(run, modules);
+            Console.WriteLine($"Local test evidence: {run}");
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+    }
+
+    private static void CheckManual(string run, AppModules modules)
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(run, "合成工具箱")).FullName;
+        string document = Path.Combine(run, "示例说明.txt");
+        File.WriteAllText(document, "Settings fixture");
+        var store = new ConfigurationStore(Path.Combine(run, "manual-profile"));
+        var session = new ConfigurationSession(store, Wait(store.LoadAsync()));
+        var startup = new MemoryStartup();
+        using var runtime = new WindowsSettingsRuntime(session, isolated: true, _ => { }, _ => { }, startup);
+        using var surface = modules.CreateSettings!(new SettingsSurfaceContext(session, modules.Icons, _ => { }, runtime));
+        var window = (Window)surface;
+        surface.Show();
+        Pump(60);
+        Capture(window, Path.Combine(run, "01-first-run.png"));
+        window.GetType().GetMethod("AddPaths", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [new[] { folder, document }]);
+        Pump(50);
+        Check(session.Effective.Items.Select(item => item.Kind).SequenceEqual([DockItemKind.Folder, DockItemKind.Document]), "manual files and folder enter draft in order");
+        WaitUntil(() => Children(window).OfType<Image>().Any(image => image.Source is not null));
+        Capture(window, Path.Combine(run, "02-items-light.png"));
+        Go(window, 1);
+        ComboAt(window, "主题").SelectedIndex = 2;
+        Go(window, 0);
+        WaitUntil(() => Children(window).OfType<Image>().Any(image => image.Source is not null));
+        Capture(window, Path.Combine(run, "02-items-dark.png"));
+        Go(window, 1);
+        ComboAt(window, "主题").SelectedIndex = 0;
+        Go(window, 0);
+        Click(window, "上移");
+        Check(session.Effective.Items[0].Kind == DockItemKind.Document, "reorder preserves items");
+        Click(window, "解除固定");
+        Check(File.Exists(document) && session.Effective.Items.Length == 1, "unpin leaves the source untouched");
+        Click(window, "保存设置");
+        WaitUntil(() => session.Committed.Items.Length == 1 && !Busy(window));
+        Check(Wait(new ConfigurationStore(Path.GetDirectoryName(store.ConfigurationPath)!).LoadAsync()).Configuration.Items[0].Source.Path == folder,
+            "manual save reopens with the same source");
+
+        Go(window, 1);
+        SliderAt(window, "Dock 图标大小").Value = 61;
+        SliderAt(window, "Dock 背景不透明度").Value = 0;
+        SliderAt(window, "Dock 图标间距").Value = 16;
+        ComboAt(window, "主题").SelectedIndex = 2;
+        Go(window, 3);
+        SliderAt(window, "面板图标大小").Value = 58;
+        SliderAt(window, "面板图标间距").Value = 13;
+        Go(window, 1);
+        Check(session.Effective.Layout is { Theme: DockTheme.Dark, IconSize: 61, IconSpacing: 16, FolderPanelIconSize: 58, FolderPanelIconSpacing: 13, BackgroundOpacity: 0 },
+            "appearance stages dark theme, both sizes, spacing, and zero opacity");
+        Capture(window, Path.Combine(run, "03-appearance-dark.png"));
+        Click(window, "撤销更改");
+        Check(session.Effective.Layout == session.Committed.Layout && session.Effective.Layout == new DockLayout(), "undo restores all appearance settings");
+        SliderAt(window, "Dock 图标大小").Value = 64;
+        SliderAt(window, "Dock 背景不透明度").Value = 28;
+        Go(window, 3);
+        SliderAt(window, "面板图标大小").Value = 70;
+        Click(window, "保存设置");
+        WaitUntil(() => session.Committed.Layout.IconSize == 64 && !Busy(window));
+        Check(Wait(store.LoadAsync()).Configuration.Layout is { IconSize: 64, FolderPanelIconSize: 70, BackgroundOpacity: 0.28 },
+            "appearance persists after reloading from disk");
+
+        Go(window, 4);
+        Capture(window, Path.Combine(run, "04-behavior.png"));
+        Find<CheckBox>(window, check => Equals(check.Content, "登录 Windows 时启动轻舟 Dock")).IsChecked = true;
+        Check(!startup.Enabled && session.Effective.Behavior.StartWithWindows, "startup option stages without writing OS state");
+        using (var locked = new FileStream(store.ConfigurationPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Click(window, "保存设置");
+            WaitUntil(() => !Busy(window));
+            Check(!startup.Enabled && startup.Rollbacks == 1 && !session.Committed.Behavior.StartWithWindows &&
+                Status(window).Contains("保存失败"), "save failure rolls back startup and preserves unsaved draft");
+        }
+        Click(window, "保存设置");
+        WaitUntil(() => session.Committed.Behavior.StartWithWindows && !Busy(window));
+        Check(startup.Enabled && Status(window).Contains("已保存"), "saving updates startup and re-reads its state");
+
+        Check(runtime.ReadStartup().Enabled == true && new StartupRegistration(isolated: true).Read().Enabled is null,
+            "startup reports actual backend state and protects an isolated profile");
+    }
+
+    private static void CheckAppearanceDefaults(string run)
+    {
+        string profile = Directory.CreateDirectory(Path.Combine(run, "schema-profile")).FullName;
+        var store = new ConfigurationStore(profile);
+        Check(Wait(store.LoadAsync()).Configuration.Layout is { IconSize: 36, FolderPanelIconSize: 32, BackgroundOpacity: 1 },
+            "empty profile uses 36 DIP Dock, 32 DIP panel, and opaque background");
+        File.WriteAllText(store.ConfigurationPath, """
+            {"schemaVersion":2,"items":[],"layout":{"iconSize":40,"folderPanelIconSize":36},"behavior":{}}
+            """);
+        Check(Wait(store.LoadAsync()).Configuration.Layout is { IconSize: 40, FolderPanelIconSize: 36, BackgroundOpacity: 1 },
+            "explicit legacy icon sizes are preserved and opacity defaults safely");
+        File.WriteAllText(store.ConfigurationPath, """
+            {"schemaVersion":2,"items":[],"layout":{"iconSize":37},"behavior":{}}
+            """);
+        Check(Wait(store.LoadAsync()).Configuration.Layout is { IconSize: 37, FolderPanelIconSize: 32 },
+            "existing migration-sized Dock retains its value and gains the new panel default");
+    }
+
+    private static void CheckHotkeys(string run)
+    {
+        Check(HotkeyText.TryParse("Ctrl+Alt+F8", out var parsed) && HotkeyText.Format(parsed) == "Ctrl+Alt+F8" &&
+            !HotkeyText.TryParse("A", out _) && !HotkeyText.TryParse("Ctrl+F12", out _), "hotkey parsing and reserved keys");
+        using var blocker = new HwndSource(new HwndSourceParameters("Synthetic hotkey blocker") { ParentWindow = -3 });
+        const DockKeyModifiers modifiers = DockKeyModifiers.Control | DockKeyModifiers.Alt | DockKeyModifiers.Shift;
+        IHotkeyRegistration keys = new NativeHotkeyRegistration();
+        int nativeError = 0;
+        DockHotkey? available = Enumerable.Range(0x80, 8).Select(key => new DockHotkey(modifiers, key))
+            .FirstOrDefault(key => (nativeError = keys.Register(blocker.Handle, 1, key)) == 0);
+        if (available is null)
+        {
+            Console.WriteLine($"SKIP native hotkey registration: Windows error {nativeError}. Testing with isolated registration backend.");
+            available = new DockHotkey(modifiers, 0x87);
+            keys = new MemoryHotkeys();
+            Check(keys.Register(blocker.Handle, 1, available) == 0, "isolated hotkey registry holds the test combination");
+        }
+        else Check(true, "reserved an unused Windows test combination");
+        DockHotkey occupied = available;
+        var empty = DockConfiguration.Empty;
+        var store = new ConfigurationStore(Path.Combine(run, "hotkey-profile"));
+        var blockedSession = new ConfigurationSession(store, new ConfigurationLoadResult(empty, ConfigurationLoadStatus.Loaded));
+        using (var runtime = new WindowsSettingsRuntime(blockedSession, isolated: true, _ => { }, _ => { }, hotkeys: keys))
+        {
+            using var plan = runtime.Prepare(empty with { Behavior = empty.Behavior with { ShowDockHotkey = occupied } }, false, out string? issue);
+            Check(plan is null && issue!.Contains("唤出 Dock") && issue.Contains("使用"), "Windows hotkey conflict names the affected setting");
+        }
+        keys.Unregister(blocker.Handle, 1);
+        var loaded = empty with { Behavior = empty.Behavior with { ShowDockHotkey = occupied } };
+        var session = new ConfigurationSession(store, new ConfigurationLoadResult(loaded, ConfigurationLoadStatus.Loaded));
+        bool dispatched = false;
+        using (var runtime = new WindowsSettingsRuntime(session, isolated: true, id => dispatched = id is null, _ => { }, hotkeys: keys))
+        {
+            Check(keys.Register(blocker.Handle, 1, occupied) != 0, "stored hotkey registers before settings opens");
+            var host = (HwndSource)typeof(WindowsSettingsRuntime).GetField("host", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(runtime)!;
+            SendMessage(host.Handle, 0x0312, 1, (occupied.VirtualKey << 16) | (int)occupied.Modifiers);
+            Check(dispatched, "WM_HOTKEY dispatches to the configured Dock action");
+            var edit = session.BeginEdit();
+            Wait(session.CommitAsync(edit, empty));
+            Check(keys.Register(blocker.Handle, 1, occupied) == 0, "clearing the saved binding releases the combination");
+            keys.Unregister(blocker.Handle, 1);
+        }
+    }
+
+    private static Button? Button(Window window, string caption) => Children(window).OfType<Button>().FirstOrDefault(button => Equals(button.Content, caption));
+    private static void Click(Window window, string caption)
+    {
+        var button = Button(window, caption) ?? throw new InvalidOperationException($"Button not found: {caption}");
+        button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent, button));
+        Pump(40);
+    }
+    private static void Go(Window window, int index)
+    {
+        ((ListBox)window.FindName("Navigation")!).SelectedIndex = index;
+        Pump(60);
+    }
+    private static Slider SliderAt(Window window, string name) => Find<Slider>(window, slider => AutomationProperties.GetName(slider) == name);
+    private static ComboBox ComboAt(Window window, string name) => Find<ComboBox>(window, combo => AutomationProperties.GetName(combo) == name);
+    private static bool Busy(Window window) => !((ListBox)window.FindName("Navigation")!).IsEnabled;
+    private static string Status(Window window) => ((TextBlock)window.FindName("Status")!).Text;
+    private static T Find<T>(Window window, Func<T, bool> predicate) where T : DependencyObject => Children(window).OfType<T>().Single(predicate);
+    private static IEnumerable<DependencyObject> Children(DependencyObject parent)
+    {
+        for (int index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, index);
+            yield return child;
+            foreach (var descendant in Children(child)) yield return descendant;
+        }
+    }
+    private static void Capture(Window window, string path)
+    {
+        Pump(50);
+        var dpi = VisualTreeHelper.GetDpi(window);
+        var content = (FrameworkElement)window.Content;
+        var image = new RenderTargetBitmap((int)Math.Ceiling(content.ActualWidth * dpi.DpiScaleX),
+            (int)Math.Ceiling(content.ActualHeight * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+        var snapshot = new DrawingVisual();
+        using (var drawing = snapshot.RenderOpen())
+        {
+            var bounds = new Rect(0, 0, content.ActualWidth, content.ActualHeight);
+            drawing.DrawRectangle(window.Background, null, bounds);
+            drawing.DrawRectangle(new VisualBrush(content) { Viewbox = bounds, ViewboxUnits = BrushMappingMode.Absolute }, null, bounds);
+        }
+        image.Render(snapshot);
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(image));
+        using var stream = File.Create(path);
+        png.Save(stream);
+    }
+    private static T Wait<T>(Task<T> operation) { WaitUntil(() => operation.IsCompleted); return operation.GetAwaiter().GetResult(); }
+    private static void WaitUntil(Func<bool> check)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (!check() && watch.ElapsedMilliseconds < 3000) Pump(40);
+        if (!check()) throw new TimeoutException("A settings update did not complete.");
+    }
+    private static void Pump(int milliseconds)
+    {
+        var frame = new DispatcherFrame();
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(milliseconds) };
+        timer.Tick += (_, _) => { timer.Stop(); frame.Continue = false; };
+        timer.Start();
+        Dispatcher.PushFrame(frame);
+    }
+    private static void Check(bool passed, string test)
+    {
+        if (!passed) throw new InvalidOperationException(test);
+        Console.WriteLine($"PASS {test}");
+    }
+
+    private sealed class MemoryStartup() : StartupRegistration(isolated: true)
+    {
+        internal bool Enabled { get; private set; }
+        internal int Rollbacks { get; private set; }
+        internal override StartupStatus Read() => new(Enabled, Enabled ? "模拟启动项已启用。" : "模拟启动项已关闭。");
+        internal override bool TrySet(bool enabled, out StartupValue? previous, out string? issue)
+        { previous = new StartupValue(Enabled, RegistryValueKind.DWord); Enabled = enabled; issue = null; return true; }
+        internal override bool Restore(StartupValue value) { Rollbacks++; Enabled = (bool)value.Raw!; return true; }
+    }
+
+    private sealed class MemoryHotkeys : IHotkeyRegistration
+    {
+        private readonly Dictionary<(nint Window, int Id), DockHotkey> bindings = [];
+        public int Register(nint hwnd, int id, DockHotkey keys)
+        {
+            if (bindings.ContainsValue(keys)) return 1409;
+            bindings[(hwnd, id)] = keys;
+            return 0;
+        }
+        public void Unregister(nint hwnd, int id) => bindings.Remove((hwnd, id));
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")] private static extern nint SendMessage(nint window, int message, nint wParam, nint lParam);
+}

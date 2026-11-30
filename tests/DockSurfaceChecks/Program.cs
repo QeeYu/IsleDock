@@ -1,0 +1,626 @@
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using QingzhouDock;
+using QingzhouDock.Configuration;
+using QingzhouDock.Dock;
+using QingzhouDock.Services;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            CheckGeometry();
+            if (args is ["--geometry"])
+                return 0;
+            CheckDockEdits();
+            var app = new Application
+            {
+                ShutdownMode = ShutdownMode.OnExplicitShutdown,
+                Resources = new ResourceDictionary
+                {
+                    Source = new Uri("/QingzhouDock;component/Resources/Strings.zh-CN.xaml", UriKind.Relative)
+                }
+            };
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+            using var services = new AppModules();
+            if (args is ["--integration", var fixtureRoot, var evidence])
+                return VerifyIntegration(app, services, fixtureRoot, evidence);
+            if (args is ["--desktop-occlusion"] or ["--show-desktop"])
+                return CheckDesktopOcclusion(app, services, args[0] == "--show-desktop");
+
+            bool preview = !args.Contains("--check");
+            using var panel = new DemoPanel();
+            var calls = new DemoLauncher(preview ? () => Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Normal) : null);
+            DockItem tool = Item("Tool", DockItemKind.Folder);
+            DockItem temp = Item("Temp", DockItemKind.Folder);
+            DockItem appItem = Item(preview ? "结束独立演示" : "示例程序", DockItemKind.Shortcut);
+            var configuration = new DockConfiguration { Items = [tool, temp, appItem] };
+            var session = new ConfigurationSession(new ConfigurationStore(Path.GetTempPath()),
+                new ConfigurationLoadResult(configuration, ConfigurationLoadStatus.Loaded));
+            var context = new DockSurfaceContext(session, panel, calls, calls, () => { }, Console.WriteLine);
+            using IDockSurface dock = services.CreateDock!(context);
+            nint previousForeground = GetForegroundWindow();
+            dock.Show();
+            Pump();
+            Window window = AppDockWindow(app);
+            Check(window.IsVisible, "normal factory shows the Dock");
+            Check(GetForegroundWindow() == previousForeground, "Dock show preserves prior foreground");
+            Check(dock.TryGetAnchor(tool.Id, out DockAnchor? start) && start is not null, "physical window anchor exists");
+
+            if (preview)
+            {
+                Dispatcher.Run();
+                return 0;
+            }
+
+            var (toolTile, tempTile, launchTile) = (Tile(window, "Tool"), Tile(window, "Temp"), Tile(window, "示例程序"));
+            Click(toolTile);
+            Check(panel.Request is { Item.DisplayName: "Tool", Activity: DockFolderActivity.Held }, "click opens held");
+            long first = panel.Request!.Generation;
+            panel.Publish(menu: true);
+            Click(tempTile);
+            Check(panel.Request?.Generation == first && panel.Request?.Item == tool, "menu blocks switching");
+            panel.Publish(menu: false);
+            Click(tempTile);
+            Check(panel.Request?.Generation > first && panel.Request?.Item == temp, "menu close allows switching");
+            Click(tempTile);
+            Check(panel.Request is null, "second click closes held root");
+
+            // Enter through the same production path as the completed hover timer without injecting mouse input.
+            PreviewFolder(window, tool);
+            Check(panel.Request is { Activity: DockFolderActivity.Preview }, "preview starts without held activity");
+            long previewGeneration = panel.Request!.Generation;
+            panel.Publish(activity: DockFolderActivity.Held);
+            Pump(420);
+            Check(panel.Request?.Generation == previewGeneration, "panel interaction promotion survives pointer leave");
+            Click(toolTile);
+            Check(panel.Request is null, "promoted preview behaves like held root");
+
+            Click(launchTile);
+            Click(launchTile);
+            Check(calls.Launches.Count == 2 && calls.Launches.All(call => call.Source.FileSystemPath == appItem.Source.Path),
+                "each click dispatches the original source once");
+
+            SettingsEdit edit = session.BeginEdit();
+            session.Preview(edit, configuration with { Layout = configuration.Layout with { IconSize = 56, Edge = DockEdge.Left, Theme = DockTheme.Dark } });
+            Pump();
+            Check(dock.TryGetAnchor(tool.Id, out DockAnchor? placed) && placed is { Edge: DockEdge.Left } &&
+                Width(placed.Bounds) > Width(start!.Bounds), "settings preview updates scale and physical edge");
+            session.CancelPreview(edit);
+            Pump();
+            Check(dock.TryGetAnchor(tool.Id, out DockAnchor? restored) && restored?.Bounds == start!.Bounds,
+                "cancel preview restores anchor geometry");
+
+            var centered = RectOf(Handle(window));
+            edit = session.BeginEdit();
+            var unlocked = configuration.Layout with { AnchorFraction = 0.2, EdgeOffset = 80, PositionLocked = false };
+            session.Preview(edit, configuration with { Layout = unlocked });
+            Pump();
+            var moved = RectOf(Handle(window));
+            Check(window.FindName("DragGrip") is FrameworkElement { IsVisible: true } && moved.Left < centered.Left &&
+                moved.Bottom < centered.Bottom, "unlocked grip and custom position apply to the desktop HWND");
+            session.CancelPreview(edit);
+            Pump();
+            Check(window.FindName("DragGrip") is FrameworkElement { IsVisible: false } && RectOf(Handle(window)) == centered,
+                "locking and centered placement restore the original bounds");
+
+            window.Close();
+            Check(!window.IsVisible, "close retains hidden instance");
+            dock.Show();
+            Pump();
+            Check(window.IsVisible, "tray-equivalent Show restores same window");
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+    }
+
+    private static int VerifyIntegration(Application app, AppModules services, string fixtureRoot, string evidence)
+    {
+        DockItem Folder(string title, string directory) => new(Guid.NewGuid(), title, DockItemKind.Folder,
+            new DockItemSource(DockSourceKind.FileSystem, Path.GetFullPath(Path.Combine(fixtureRoot, directory))),
+            new DockLaunchTarget(DockLaunchKind.ShellItem));
+        DockItem tool = Folder("示例工具箱", "Tool");
+        DockItem temp = Folder("示例文档", "Temp");
+        var configuration = new DockConfiguration { Items = [tool, temp] };
+        var session = new ConfigurationSession(new ConfigurationStore(Path.GetTempPath()),
+            new ConfigurationLoadResult(configuration, ConfigurationLoadStatus.Loaded));
+        using IFolderPanel panel = services.CreateFolderPanel!(new FolderPanelContext(session, services.Directories,
+            services.Launcher, services.Icons, services.Menus, Console.WriteLine));
+        using IDockSurface dock = services.CreateDock!(new DockSurfaceContext(session, panel, services.Launcher,
+            services.Icons, () => { }, Console.WriteLine));
+        dock.Show();
+        Pump();
+        Window dockWindow = AppDockWindow(app);
+        Directory.CreateDirectory(evidence);
+        WaitFor(() => Children(dockWindow).OfType<Image>().Any(image => image.Source is not null));
+        Capture(dockWindow, Path.Combine(evidence, "dock.png"));
+
+        nint foreground = GetForegroundWindow();
+        PreviewFolder(dockWindow, tool);
+        Pump(150);
+        Check(panel.State is { IsOpen: true, Activity: DockFolderActivity.Preview }, "integrated preview opens");
+        Check(GetForegroundWindow() == foreground, "integrated preview preserves foreground");
+        Window panelWindow = app.Windows.Cast<Window>().Single(window => window.Title == "轻舟 Dock 文件夹");
+        Check(WaitFor(() => ContainsEntry(panelWindow, "示例工具说明")), "integrated preview displays Shell directory contents");
+        Capture(panelWindow, Path.Combine(evidence, "folder-preview.png"));
+
+        long first = panel.State.Generation;
+        Click(Tile(dockWindow, tool.DisplayName));
+        Pump();
+        Check(panel.State is { IsOpen: true, Activity: DockFolderActivity.Held } && panel.State.Generation == first,
+            "integrated click promotes the same preview generation");
+        Click(Tile(dockWindow, temp.DisplayName));
+        Pump();
+        Check(panel.State is { IsOpen: true, Activity: DockFolderActivity.Held } && panel.State.Generation > first,
+            "integrated click changes the current folder generation");
+        Check(WaitFor(() => ContainsEntry(panelWindow, "示例文档")) && !ContainsEntry(panelWindow, "示例工具说明"),
+            "integrated switch displays only the current Shell directory");
+        Click(Tile(dockWindow, temp.DisplayName));
+        Check(!panel.State.IsOpen, "integrated second click closes the folder");
+
+        PreviewFolder(dockWindow, tool);
+        Pump(150);
+        TextBox search = Children(panelWindow).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == "筛选当前文件夹");
+        var searchEntry = search.IsVisible && search.ActualHeight > 0
+            ? (Control)search
+            : Children(panelWindow).OfType<Button>().Single(button =>
+                button.IsVisible && AutomationProperties.GetName(button) == "筛选当前文件夹");
+        searchEntry.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+        {
+            RoutedEvent = UIElement.PreviewMouseDownEvent,
+            Source = searchEntry
+        });
+        if (searchEntry is Button searchButton)
+            Click(searchButton);
+        Pump(420);
+        Check(panel.State is { IsOpen: true, Activity: DockFolderActivity.Held }, "integrated panel input retains promoted preview");
+        Check(search.IsVisible && search.ActualHeight > 0, "integrated search control expands when requested");
+        Check(WaitFor(() => ContainsEntry(panelWindow, "示例工具说明")), "promoted panel retains completed directory contents");
+        Capture(panelWindow, Path.Combine(evidence, "folder-held.png"));
+
+        var child = Children(panelWindow).OfType<Button>()
+            .FirstOrDefault(button => AutomationProperties.GetName(button).StartsWith("示例子目录", StringComparison.Ordinal));
+        if (child is not null)
+        {
+            Click(child);
+            Check(WaitFor(() => app.Windows.Cast<Window>().Any(window => window.Title == "轻舟 Dock 子文件夹" && window.IsVisible)),
+                "integrated file button opens the side pane");
+            var side = app.Windows.Cast<Window>().Single(window => window.Title == "轻舟 Dock 子文件夹");
+            Check(panelWindow.IsVisible && DesktopWindowLayer.IsAttached(Handle(side)) &&
+                GetParent(Handle(panelWindow)) == GetParent(Handle(side)), "both folder panes stay on the Explorer desktop");
+            Capture(side, Path.Combine(evidence, "folder-side.png"));
+            side.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(side),
+                Environment.TickCount, Key.Escape) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+            Pump();
+            Check(panelWindow.IsVisible && !side.IsVisible, "Esc closes the side pane and leaves the parent");
+        }
+        return 0;
+    }
+
+    private static int CheckDesktopOcclusion(Application app, AppModules services, bool checkShowDesktop)
+    {
+        DockItem tool = Item("桌面测试工具", DockItemKind.Folder);
+        var configuration = new DockConfiguration
+        {
+            Items = [tool],
+            Layout = new(Edge: DockEdge.Top, AnchorFraction: 0.24, EdgeOffset: 55),
+            Behavior = new(SuppressInFullscreen: false)
+        };
+        var session = new ConfigurationSession(new ConfigurationStore(Path.GetTempPath()),
+            new ConfigurationLoadResult(configuration, ConfigurationLoadStatus.Loaded));
+        using IFolderPanel panel = services.CreateFolderPanel!(new FolderPanelContext(session, services.Directories,
+            services.Launcher, services.Icons, services.Menus, Console.WriteLine));
+        using IDockSurface dock = services.CreateDock!(new DockSurfaceContext(session, panel, services.Launcher,
+            services.Icons, () => { }, Console.WriteLine));
+        var foreground = GetForegroundWindow();
+        dock.Show();
+        Pump();
+
+        var window = AppDockWindow(app);
+        var dockHandle = Handle(window);
+        Check(window.IsVisible && DesktopWindowLayer.IsAttached(dockHandle) &&
+            GetForegroundWindow() == foreground, "Dock is an inactive Explorer desktop child");
+        Check(dock.TryGetAnchor(tool.Id, out var anchor) && anchor is not null, "Desktop Dock provides a screen anchor");
+        var dockPoint = Center(anchor!.Bounds);
+        Click(Tile(window, tool.DisplayName));
+        Pump();
+        var folder = app.Windows.Cast<Window>().Single(item => item.Title == "轻舟 Dock 文件夹");
+        var panelHandle = Handle(folder);
+        Check(panel.State.IsOpen && DesktopWindowLayer.IsAttached(panelHandle) &&
+            GetParent(panelHandle) == GetParent(dockHandle), "Folder and Dock share the Explorer desktop parent");
+        Check(!IsTopLevel(dockHandle) && !IsTopLevel(panelHandle), "Dock and panel are outside top-level app switching");
+        var panelPoint = Center(RectOf(panelHandle));
+
+        var firstCover = NewCover("轻舟测试覆盖窗口一", dockPoint);
+        var secondCover = NewCover("轻舟测试覆盖窗口二", panelPoint);
+        try
+        {
+            Pump(250);
+            var first = Handle(firstCover);
+            var second = Handle(secondCover);
+            ActivateTestCover(firstCover);
+            Check(SetWindowPos(second, first, 0, 0, 0, 0, 0x0013), "Place both ordinary covers above unrelated windows");
+            Pump();
+            var desktop = GetAncestor(dockHandle, 2);
+            var stack = TopLevelWindows();
+            int desktopOrder = stack.IndexOf(desktop);
+            Check(desktopOrder >= 0 && stack.IndexOf(first) is >= 0 and var firstOrder && firstOrder < desktopOrder &&
+                stack.IndexOf(second) is >= 0 and var secondOrder && secondOrder < desktopOrder,
+                "Two ordinary windows are above the desktop parent in the actual z-order");
+            Check(HitTopLevel(dockPoint) == first && HitTopLevel(panelPoint) == second,
+                $"Two ordinary windows independently cover the Dock and folder panel. Dock {dockPoint} cover 0x{first:x} " +
+                $"{RectOf(first)} hit {Describe(HitTopLevel(dockPoint))}, panel {panelPoint} cover 0x{second:x} " +
+                $"{RectOf(second)} hit {Describe(HitTopLevel(panelPoint))}, desktop {Describe(desktop)}.");
+
+            var beforeShow = GetForegroundWindow();
+            dock.Show();
+            Pump();
+            Check(HitTopLevel(dockPoint) == first && GetForegroundWindow() == beforeShow,
+                "Tray-equivalent show does not raise or activate the Dock");
+            Check(dock.TryActivate(tool.Id), "Item hotkey can invoke the folder's normal input route");
+            Pump();
+            Check(dock.TryActivate(tool.Id), "Folder hotkey can reopen the panel");
+            Pump();
+            Check(HitTopLevel(dockPoint) == first && HitTopLevel(panelPoint) == second &&
+                GetForegroundWindow() == beforeShow, "Repeated hotkeys keep both surfaces below ordinary applications");
+
+            if (checkShowDesktop)
+                VerifyShowDesktop(dock, tool, firstCover, dockHandle, dockPoint);
+        }
+        finally
+        {
+            firstCover.Close();
+            secondCover.Close();
+        }
+
+        window.Close();
+        Check(!window.IsVisible, "Dock close hides the desktop child");
+        dock.Show();
+        Pump();
+        Check(window.IsVisible && DesktopWindowLayer.IsAttached(dockHandle), "Dock show restores the desktop child");
+        Check(DestroyWindow(dockHandle), "Desktop lifecycle test destroys only the test Dock handle");
+        Check(WaitFor(() => app.Windows.Cast<Window>().Any(item => item.Title == "轻舟 Dock" && item.IsVisible &&
+            Handle(item) != dockHandle && DesktopWindowLayer.IsAttached(Handle(item)))),
+            "Loss of the native Dock window rebuilds it on the desktop");
+        return 0;
+    }
+
+    private static void VerifyShowDesktop(IDockSurface dock, DockItem item, Window cover, nint dockHandle, NativePoint point)
+    {
+        ActivateTestCover(cover);
+        Check(WaitFor(() => GetForegroundWindow() == Handle(cover)), "test cover has foreground before Win+D");
+        PressShowDesktopShortcut();
+        try
+        {
+            bool dockHit = WaitFor(() => WindowFromPoint(point) == dockHandle);
+            Check(dockHit, $"actual Win+D exposes the Dock as the mouse hit target. Hit {Describe(WindowFromPoint(point))}, " +
+                $"foreground {Describe(GetForegroundWindow())}, Dock {Describe(dockHandle)} parent {Describe(GetParent(dockHandle))} " +
+                $"visible {DockWindows.IsWindowVisible(dockHandle)}, cover visible {DockWindows.IsWindowVisible(Handle(cover))}.");
+            Check(dock.TryGetAnchor(item.Id, out _), "Dock remains usable on the shown desktop");
+        }
+        finally
+        {
+            PressShowDesktopShortcut();
+            Pump(250);
+        }
+
+        Check(WaitFor(() => HitTopLevel(point) == Handle(cover)), "second Win+D restores ordinary window occlusion");
+    }
+
+    private static void PressShowDesktopShortcut()
+    {
+        const byte windows = 0x5B;
+        const byte d = 0x44;
+        const uint extended = 1;
+        const uint keyUp = 2;
+        keybd_event(windows, 0, extended, 0);
+        keybd_event(d, 0, 0, 0);
+        keybd_event(d, 0, keyUp, 0);
+        keybd_event(windows, 0, extended | keyUp, 0);
+    }
+
+    private static void ActivateTestCover(Window cover)
+    {
+        if (cover.Activate())
+            return;
+
+        uint current = GetCurrentThreadId();
+        uint foreground = GetWindowThreadProcessId(GetForegroundWindow(), 0);
+        if (foreground == 0 || foreground == current || !AttachThreadInput(current, foreground, true))
+            return;
+
+        try { cover.Activate(); }
+        finally { _ = AttachThreadInput(current, foreground, false); }
+    }
+
+    private static Window AppDockWindow(Application app) =>
+        app.Windows.Cast<Window>().Single(window => window.Title == "轻舟 Dock");
+
+    private static Window NewCover(string title, NativePoint point)
+    {
+        var window = new Window
+        {
+            Title = title,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            Background = Brushes.SteelBlue,
+            Width = 12,
+            Height = 12,
+            Content = new Border()
+        };
+        window.Show();
+        Check(SetWindowPos(Handle(window), 0, point.X - 15, point.Y - 15, 30, 30, 0x0010),
+            "Place ordinary test window");
+        return window;
+    }
+
+    private static bool IsTopLevel(nint handle) => TopLevelWindows().Contains(handle);
+
+    private static List<nint> TopLevelWindows()
+    {
+        var windows = new List<nint>();
+        _ = EnumWindows((test, data) =>
+        {
+            windows.Add(test);
+            return true;
+        }, 0);
+        return windows;
+    }
+
+    private static nint Handle(Window window) => new WindowInteropHelper(window).Handle;
+
+    private static nint HitTopLevel(NativePoint point) => GetAncestor(WindowFromPoint(point), 2);
+
+    private static string Describe(nint window)
+    {
+        var name = new StringBuilder(100);
+        _ = GetClassNameW(window, name, name.Capacity);
+        return $"0x{window:x} {name}";
+    }
+
+    private static NativePoint Center(ScreenPixelRect rectangle) =>
+        new((rectangle.Left + rectangle.Right) / 2, (rectangle.Top + rectangle.Bottom) / 2);
+
+    private static ScreenPixelRect RectOf(nint window)
+    {
+        Check(GetWindowRect(window, out var rect), "Read exact physical HWND bounds");
+        return new(rect.Left, rect.Top, rect.Right, rect.Bottom);
+    }
+
+    private static bool ContainsEntry(Window window, string name) => Children(window).OfType<Button>()
+        .Any(button => AutomationProperties.GetName(button).StartsWith(name, StringComparison.Ordinal));
+
+    private static bool WaitFor(Func<bool> condition)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (!condition() && clock.ElapsedMilliseconds < 4000)
+            Pump(50);
+        return condition();
+    }
+
+    private static void Capture(Window window, string destination)
+    {
+        DpiScale dpi = VisualTreeHelper.GetDpi(window);
+        var rendered = new RenderTargetBitmap((int)Math.Ceiling(window.ActualWidth * dpi.DpiScaleX),
+            (int)Math.Ceiling(window.ActualHeight * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+        rendered.Render(window);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(rendered));
+        using var stream = File.Create(destination);
+        encoder.Save(stream);
+    }
+
+    private static void PreviewFolder(Window window, DockItem item) => window.GetType()
+        .GetMethod("ShowFolder", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .Invoke(window, [item, DockFolderActivity.Preview]);
+
+    private static void CheckGeometry()
+    {
+        var area = new ScreenPixelRect(-1200, 0, 0, 740);
+        Check(DockGeometry.Place(area, DockEdge.Bottom, 96, 300, 64, false) == new ScreenPixelRect(-750, 668, -450, 732),
+            "100% bottom respects negative work area");
+        Check(DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, false) == new ScreenPixelRect(-825, 632, -375, 728),
+            "150% converts DIP and keeps taskbar clearance");
+        Check(DockGeometry.Place(area, DockEdge.Left, 144, 2000, 64, true) == new ScreenPixelRect(-1200, 12, -1195, 728),
+            "150% reveal strip touches edge with corner clearance");
+        Check(DockGeometry.Place(area, DockEdge.Top, 96, 2000, 64, false) == new ScreenPixelRect(-1192, 8, -8, 72),
+            "wide Dock is clipped to the work area");
+        Check(DockGeometry.Place(area, DockEdge.Right, 96, 100, 64, false) == new ScreenPixelRect(-72, 320, -8, 420),
+            "right Dock uses the vertical work area");
+        var bottomStart = DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, false);
+        var bottomDrag = DockGeometry.DragPosition(area, DockEdge.Bottom, 144, bottomStart, new(240, -90), 0.5);
+        Check(bottomDrag.EdgeOffset == 60 &&
+            DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, false, bottomDrag.AnchorFraction, bottomDrag.EdgeOffset) ==
+            new ScreenPixelRect(-585, 542, -135, 638), "bottom drag uses exact physical displacement at 150 percent");
+        var rightStart = DockGeometry.Place(area, DockEdge.Right, 96, 100, 64, false);
+        var rightDrag = DockGeometry.DragPosition(area, DockEdge.Right, 96, rightStart, new(-60, -100), 0.5);
+        Check(DockGeometry.Place(area, DockEdge.Right, 96, 100, 64, false, rightDrag.AnchorFraction, rightDrag.EdgeOffset) ==
+            new ScreenPixelRect(-132, 220, -68, 320), "right drag moves along the vertical edge and away from it");
+        var overshoot = DockGeometry.DragPosition(area, DockEdge.Bottom, 144, bottomStart, new(-1500, -1000), 0.5);
+        Check(overshoot is (0, 200) &&
+            DockGeometry.Place(area, DockEdge.Bottom, 144, 300, 64, true, overshoot.AnchorFraction, overshoot.EdgeOffset) ==
+            new ScreenPixelRect(-1188, 735, -738, 740), "drag clamps placement and keeps the auto-hide sensor at the screen edge");
+        Check(DockGeometry.Covers(new(0, 0, 1600, 900), new(0, 0, 1600, 900)) &&
+            !DockGeometry.Covers(new(0, 0, 1600, 860), new(0, 0, 1600, 900)), "fullscreen screen versus work area");
+    }
+
+    private static void CheckDockEdits()
+    {
+        DockItem folder = Item("Folder", DockItemKind.Folder);
+        DockItem document = Item("Document", DockItemKind.Document);
+        var configuration = new DockConfiguration { Items = [folder, document] };
+        var moved = DockWindow.ReorderItem(configuration, document.Id, folder.Id);
+        Check(moved.Items.SequenceEqual([document, folder]), "Dock rearranges pinned items with their existing identities");
+        Check(DockWindow.ReorderItem(moved, document.Id, folder.Id) == moved, "dropping at the current position is a no-op");
+
+        string path = Path.Combine(Path.GetTempPath(), "DockSurfaceChecks.lnk");
+        var inserted = DockWindow.PinPaths(configuration, [path, path.ToUpperInvariant(), "relative.exe"], document.Id);
+        Check(inserted.Items is [var first, { Kind: DockItemKind.Shortcut } shortcut, var last] &&
+            first == folder && last == document && shortcut.Source.Path == path && shortcut.Launch.Kind == DockLaunchKind.ShellItem,
+            "external drop pins a shortcut at the insertion slot and deduplicates source paths");
+    }
+
+    private static int Width(ScreenPixelRect bounds) => bounds.Right - bounds.Left;
+    private static DockItem Item(string name, DockItemKind kind) => new(Guid.NewGuid(), name, kind,
+        new DockItemSource(DockSourceKind.FileSystem, Path.Combine(Path.GetTempPath(), name)), new DockLaunchTarget(DockLaunchKind.ShellItem));
+
+    private static Button Tile(DependencyObject root, string name)
+    {
+        foreach (DependencyObject child in Children(root))
+        {
+            if (child is Button button && AutomationProperties.GetName(button) == name)
+                return button;
+        }
+        throw new InvalidOperationException($"Missing test tile {name}.");
+    }
+
+    private static IEnumerable<DependencyObject> Children(DependencyObject node)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(node, i);
+            yield return child;
+            foreach (DependencyObject descendant in Children(child))
+                yield return descendant;
+        }
+    }
+
+    private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button));
+
+    private static void Pump(int wait = 0)
+    {
+        var frame = new DispatcherFrame();
+        if (wait == 0)
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () => frame.Continue = false);
+        else
+        {
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(wait) };
+            timer.Tick += (_, _) => { timer.Stop(); frame.Continue = false; };
+            timer.Start();
+        }
+        Dispatcher.PushFrame(frame);
+    }
+
+    private static void Check(bool condition, string name)
+    {
+        if (!condition)
+            throw new InvalidOperationException(name);
+        Console.WriteLine($"PASS {name}");
+    }
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte key, byte scan, uint flags, nuint extraInfo);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint window, nint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint from, uint to, bool attach);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativePoint(int X, int Y);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativeRect(int Left, int Top, int Right, int Bottom);
+
+    private delegate bool WindowEnumeration(nint window, nint data);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(WindowEnumeration callback, nint data);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetParent(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetAncestor(nint window, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(nint window, StringBuilder name, int count);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint window, out NativeRect bounds);
+
+    [DllImport("user32.dll")]
+    private static extern nint WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyWindow(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint window, nint insertAfter, int x, int y, int width, int height, uint flags);
+
+    private sealed class DemoPanel : IFolderPanel
+    {
+        public FolderPanelState State { get; private set; } = new(0, false, false, false);
+        public DockFolderRequest? Request { get; private set; }
+        public event EventHandler? StateChanged;
+
+        public void Open(DockFolderRequest request)
+        {
+            Request = request;
+            Publish(activity: request.Activity);
+        }
+
+        public void UpdateAnchor(long generation, DockAnchor anchor)
+        {
+            if (Request?.Generation == generation)
+                Request = Request with { Anchor = anchor };
+        }
+
+        public void Close(long generation)
+        {
+            if (Request?.Generation != generation)
+                return;
+            Request = null;
+            State = new FolderPanelState(generation, false, false, false);
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        public void Publish(bool menu = false, DockFolderActivity? activity = null)
+        {
+            State = new FolderPanelState(Request!.Generation, true, false, menu, activity ?? State.Activity);
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        public void Dispose() { }
+    }
+
+    private sealed class DemoLauncher(Action? onLaunch) : IShellLaunchService, IShellIconService
+    {
+        public List<LaunchRequest> Launches { get; } = [];
+
+        public Task<LaunchResult> LaunchAsync(LaunchRequest request, CancellationToken cancellationToken = default)
+        {
+            Launches.Add(request);
+            onLaunch?.Invoke();
+            return Task.FromResult(new LaunchResult(request.Generation, ShellLaunchStatus.Dispatched));
+        }
+
+        public Task<ShellIconResult> GetIconAsync(ShellIconRequest request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ShellIconResult(request.Generation, request.Source.StableId, ShellIconStatus.Unavailable));
+    }
+}

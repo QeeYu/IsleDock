@@ -1,0 +1,171 @@
+{
+  "schemaVersion": 2,
+  "items": [
+    {
+      "id": "13530000-2026-4029-8029-000000000001",
+      "displayName": "此电脑",
+      "kind": "systemLocation",
+      "source": {
+        "kind": "knownLocation",
+        "knownLocation": "thisPc"
+      },
+      "launch": {
+        "kind": "knownLocation",
+        "knownLocation": "thisPc"
+      }
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000002",
+      "displayName": "合成浏览器",
+      "kind": "application",
+      "source": {
+        "kind": "fileSystem",
+        "path": "D:\\QingzhouDock-Fixture\\Programs\\FixtureBrowser.exe"
+      },
+      "launch": {
+        "kind": "program",
+        "target": "D:\\QingzhouDock-Fixture\\Programs\\FixtureBrowser.exe",
+        "workingDirectory": "D:\\QingzhouDock-Fixture\\Programs"
+      }
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000003",
+      "displayName": "合成通讯",
+      "kind": "application",
+      "source": {
+        "kind": "fileSystem",
+        "path": "D:\\QingzhouDock-Fixture\\Programs\\FixtureChat.exe"
+      },
+      "launch": {
+        "kind": "program",
+        "target": "D:\\QingzhouDock-Fixture\\Programs\\FixtureChat.exe",
+        "workingDirectory": "D:\\QingzhouDock-Fixture\\Programs"
+      },
+      "icon": {
+        "path": "D:\\QingzhouDock-Fixture\\Icons\\Chat.ico",
+        "resourceIndex": 0
+      }
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000004",
+      "displayName": "合成工作台",
+      "kind": "shortcut",
+      "source": {
+        "kind": "fileSystem",
+        "path": "D:\\QingzhouDock-Fixture\\Links\\工作台.lnk"
+      },
+      "launch": {
+        "kind": "shellItem",
+        "target": "D:\\QingzhouDock-Fixture\\Programs\\FixtureDesktop.exe",
+        "arguments": "--demo",
+        "workingDirectory": "D:\\QingzhouDock-Fixture\\Programs"
+      }
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000005",
+      "displayName": "LaunchPad",
+      "kind": "folder",
+      "source": {
+        "kind": "fileSystem",
+        "path": "D:\\QingzhouDock-Fixture\\LaunchPad"
+      },
+      "launch": {
+        "kind": "shellItem",
+        "target": "D:\\QingzhouDock-Fixture\\LaunchPad"
+      },
+      "folderOpenMode": "grid"
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000006",
+      "displayName": "Tool",
+      "kind": "folder",
+      "source": {
+        "kind": "fileSystem",
+        "path": "D:\\QingzhouDock-Fixture\\Tool"
+      },
+      "launch": {
+        "kind": "shellItem",
+        "target": "D:\\QingzhouDock-Fixture\\Tool"
+      },
+      "folderOpenMode": "grid"
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000007",
+      "displayName": "Utilities",
+      "kind": "folder",
+      "source": {
+        "kind": "fileSystem",
+        "path": "D:\\QingzhouDock-Fixture\\Utilities"
+      },
+      "launch": {
+        "kind": "shellItem",
+        "target": "D:\\QingzhouDock-Fixture\\Utilities"
+      },
+      "folderOpenMode": "grid"
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000008",
+      "displayName": "Sync",
+      "kind": "folder",
+      "source": {
+        "kind": "fileSystem",
+        "path": "D:\\QingzhouDock-Fixture\\Sync"
+      },
+      "launch": {
+        "kind": "shellItem",
+        "target": "D:\\QingzhouDock-Fixture\\Sync"
+      },
+      "folderOpenMode": "grid"
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000009",
+      "displayName": "Temp",
+      "kind": "folder",
+      "source": {
+        "kind": "fileSystem",
+        "path": "D:\\QingzhouDock-Fixture\\Temp"
+      },
+      "launch": {
+        "kind": "shellItem",
+        "target": "D:\\QingzhouDock-Fixture\\Temp"
+      },
+      "folderOpenMode": "list"
+    },
+    {
+      "id": "13530000-2026-4029-8029-000000000010",
+      "displayName": "回收站",
+      "kind": "systemLocation",
+      "source": {
+        "kind": "knownLocation",
+        "knownLocation": "recycleBin"
+      },
+      "launch": {
+        "kind": "knownLocation",
+        "knownLocation": "recycleBin"
+      }
+    }
+  ],
+  "layout": {
+    "edge": "bottom",
+    "iconSize": 36,
+    "folderPanelIconSize": 32,
+    "backgroundOpacity": 1,
+    "iconSpacing": 8,
+    "magnification": 1.25,
+    "theme": "system",
+    "respectWorkArea": true
+  },
+  "behavior": {
+    "autoHide": "never",
+    "hoverFolderPreview": true,
+    "folderHoverDelayMs": 350,
+    "folderLeaveDelayMs": 300,
+    "suppressInFullscreen": true,
+    "reduceMotion": false,
+    "startWithWindows": false,
+    "showDockHotkey": {
+      "modifiers": "alt, control",
+      "virtualKey": 68
+    }
+  }
+}

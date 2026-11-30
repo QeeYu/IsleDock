@@ -1,0 +1,404 @@
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using QingzhouDock.Configuration;
+using QingzhouDock.Services;
+
+namespace QingzhouDock.FolderPanel;
+
+internal sealed record FolderScrollAnchor(string? StableId, double Offset, double InRowOffset);
+
+internal sealed class FolderViewport : ScrollViewer
+{
+    private readonly Canvas canvas = new() { ClipToBounds = true };
+    private readonly Dictionary<int, FolderTile> active = new();
+    private readonly Stack<FolderTile> pool = new();
+    private readonly IShellIconService icons;
+    private IReadOnlyList<DirectoryEntry> entries = [];
+    private FolderPanelPlacement placement;
+    private long generation;
+    private bool isList;
+    private bool renderingPaused;
+    private string? selection;
+    private (FolderTile Tile, DirectoryEntry Entry, long Generation)? pressed;
+
+    internal FolderViewport(IShellIconService icons)
+    {
+        this.icons = icons;
+        Content = canvas;
+        VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+        Focusable = false;
+        CanContentScroll = false;
+        PanningMode = PanningMode.VerticalOnly;
+        ScrollChanged += (_, _) => RenderRows();
+        SizeChanged += (_, _) => RenderRows();
+    }
+
+    internal event Action<DirectoryEntry, bool>? Invoked;
+    internal event Action<DirectoryEntry>? ItemFocused;
+    internal event Action<string?>? HoverHintChanged;
+    internal event Action? SlotsReady;
+    internal event Action<DirectoryEntry, ScreenPixelPoint>? MenuRequested;
+    internal event Action? GestureEnded;
+    internal bool HasPointerGesture => pressed is not null;
+    internal bool HasTileFocus => IsKeyboardFocusWithin;
+    internal int IconsRequested { get; private set; }
+    internal int PeakContainerCount { get; private set; }
+    internal int ContainerCount => active.Count;
+    internal int VisibleCount => Math.Max(1, (int)Math.Floor(ViewportHeight / Math.Max(1, placement.RowHeight))) * Math.Max(1, placement.Columns);
+
+    internal void PauseRendering() => renderingPaused = true;
+
+    internal void ResumeRendering()
+    {
+        renderingPaused = false;
+        RenderRows();
+    }
+
+    internal void SetModel(IReadOnlyList<DirectoryEntry> items, FolderPanelPlacement layout, bool list, long version, string? selectedId)
+    {
+        entries = items;
+        placement = layout;
+        generation = version;
+        isList = list;
+        selection = selectedId;
+        if (layout.Columns > 0)
+            canvas.Height = Math.Ceiling(items.Count / (double)layout.Columns) * layout.RowHeight;
+        RenderRows();
+    }
+
+    internal void Reset()
+    {
+        pressed = null;
+        entries = [];
+        foreach (var position in active.Keys.ToArray())
+            Recycle(position);
+        IconsRequested = 0;
+        PeakContainerCount = 0;
+        canvas.Height = 0;
+        ScrollToTop();
+    }
+
+    internal void Select(string? stableId)
+    {
+        selection = stableId;
+        foreach (var tile in active.Values)
+            tile.SetSelected(tile.Entry?.Source.StableId == stableId);
+    }
+
+    internal FolderScrollAnchor ReadAnchor()
+    {
+        if (placement.RowHeight <= 0)
+            return new(null, VerticalOffset, 0);
+        var row = Math.Max(0, (int)Math.Floor(VerticalOffset / placement.RowHeight));
+        var first = row * placement.Columns;
+        return new(first < entries.Count ? entries[first].Source.StableId : null, VerticalOffset, VerticalOffset - row * placement.RowHeight);
+    }
+
+    internal void RestoreAnchor(FolderScrollAnchor anchor, int itemIndex)
+    {
+        var offset = itemIndex >= 0 && placement.Columns > 0
+            ? (itemIndex / placement.Columns) * placement.RowHeight + anchor.InRowOffset
+            : anchor.Offset;
+        ScrollToVerticalOffset(offset);
+    }
+
+    internal bool FocusItem(int index, bool ensureVisible)
+    {
+        if (index < 0 || index >= entries.Count || placement.Columns < 1)
+            return false;
+        if (ensureVisible)
+        {
+            var top = (index / placement.Columns) * placement.RowHeight;
+            if (top < VerticalOffset)
+                ScrollToVerticalOffset(top);
+            else if (top + placement.RowHeight > VerticalOffset + ViewportHeight)
+                ScrollToVerticalOffset(top + placement.RowHeight - ViewportHeight);
+            UpdateLayout();
+            RenderRows();
+        }
+        return active.TryGetValue(index, out var tile) && tile.Focus();
+    }
+
+    internal ScreenPixelPoint? MenuPointFor(int index)
+    {
+        if (!active.TryGetValue(index, out var tile) || !tile.IsVisible)
+            return null;
+        return FromPoint(tile.PointToScreen(new Point(tile.ActualWidth / 2, tile.ActualHeight / 2)));
+    }
+
+    internal DirectoryEntry? EntryAt(int index) => active.TryGetValue(index, out var tile) ? tile.Entry : null;
+
+    private void RenderRows()
+    {
+        if (renderingPaused || pressed is not null || placement.Columns < 1 || placement.RowHeight <= 0 || ViewportHeight <= 0)
+            return;
+        var needsReadySignal = active.Count == 0;
+        var visibleTopRow = Math.Max(0, (int)Math.Floor(VerticalOffset / placement.RowHeight));
+        var visibleEndRow = (int)Math.Ceiling((VerticalOffset + ViewportHeight) / placement.RowHeight);
+        var first = Math.Max(0, visibleTopRow - 1) * placement.Columns;
+        var pastLast = Math.Min(entries.Count, (visibleEndRow + 1) * placement.Columns);
+        ReconcileRows(first, pastLast);
+
+        var width = isList ? Math.Max(1, ViewportWidth) : Math.Min(placement.TileWidth,
+            Math.Max(1, ViewportWidth / placement.Columns));
+        var padding = isList ? 0 : Math.Max(0, (ViewportWidth - width * placement.Columns) / 2);
+        var horizontalGap = isList ? 0 : Math.Min(placement.ItemSpacing, Math.Max(0, width - 1));
+        var verticalGap = Math.Min(placement.ItemSpacing, Math.Max(0, placement.RowHeight - 1));
+        for (var index = first; index < pastLast; index++)
+        {
+            if (!active.TryGetValue(index, out var tile))
+            {
+                tile = pool.Count > 0 ? pool.Pop() : CreateTile();
+                active.Add(index, tile);
+                canvas.Children.Add(tile);
+            }
+            var item = entries[index];
+            tile.Width = width - horizontalGap;
+            tile.Height = placement.RowHeight - verticalGap;
+            Canvas.SetLeft(tile, padding + (index % placement.Columns) * width + horizontalGap / 2);
+            Canvas.SetTop(tile, (index / placement.Columns) * placement.RowHeight + verticalGap / 2);
+            tile.Bind(item, isList, generation, placement.Scale, placement.IconSize, item.Source.StableId == selection);
+        }
+        PeakContainerCount = Math.Max(PeakContainerCount, active.Count);
+        if (needsReadySignal && active.Count > 0)
+            SlotsReady?.Invoke();
+    }
+
+    private void ReconcileRows(int start, int end)
+    {
+        // Preserve controls by source identity when the first completed sort moves their slots.
+        var visibleIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var index = start; index < end; index++)
+            visibleIndexes.Add(entries[index].Source.StableId, index);
+        foreach (var index in active.Keys.ToArray())
+        {
+            if (active[index].Entry is not { } entry || !visibleIndexes.ContainsKey(entry.Source.StableId))
+                Recycle(index);
+        }
+        var retained = active.Values.ToArray();
+        active.Clear();
+        foreach (var tile in retained)
+            active.Add(visibleIndexes[tile.Entry!.Source.StableId], tile);
+    }
+
+    private void Recycle(int index)
+    {
+        var tile = active[index];
+        active.Remove(index);
+        tile.Unbind();
+        canvas.Children.Remove(tile);
+        pool.Push(tile);
+    }
+
+    private FolderTile CreateTile()
+    {
+        var tile = new FolderTile(icons, () => IconsRequested++);
+        tile.MouseEnter += (_, _) => HoverHintChanged?.Invoke(tile.Entry?.DisplayName);
+        tile.MouseLeave += (_, _) => HoverHintChanged?.Invoke(null);
+        tile.GotKeyboardFocus += (_, _) =>
+        {
+            if (tile.Entry is { } item)
+                ItemFocused?.Invoke(item);
+        };
+        tile.PreviewMouseLeftButtonDown += (_, _) => StartGesture(tile);
+        tile.PreviewMouseRightButtonDown += (_, _) =>
+        {
+            StartGesture(tile);
+            tile.CaptureMouse();
+        };
+        tile.PreviewMouseLeftButtonUp += (_, _) => QueueEndGesture();
+        tile.LostMouseCapture += (_, _) => QueueEndGesture();
+        tile.Click += (_, _) =>
+        {
+            var item = GestureEntry(tile) ?? (pressed is null ? tile.Entry : null);
+            if (item is not null)
+                Invoked?.Invoke(item, (Keyboard.Modifiers & ModifierKeys.Control) != 0);
+        };
+        tile.PreviewMouseRightButtonUp += (_, e) =>
+        {
+            var item = GestureEntry(tile);
+            var position = e.GetPosition(tile);
+            if (item is not null && new Rect(tile.RenderSize).Contains(position))
+            {
+                e.Handled = true;
+                MenuRequested?.Invoke(item, FromPoint(tile.PointToScreen(position)));
+            }
+            if (tile.IsMouseCaptured)
+                tile.ReleaseMouseCapture();
+            QueueEndGesture();
+        };
+        return tile;
+    }
+
+    protected override void OnPreviewMouseUp(MouseButtonEventArgs e)
+    {
+        base.OnPreviewMouseUp(e);
+        QueueEndGesture();
+    }
+
+    private static ScreenPixelPoint FromPoint(Point point) => new((int)Math.Round(point.X), (int)Math.Round(point.Y));
+
+    private void StartGesture(FolderTile tile)
+    {
+        if (tile.Entry is { } item)
+            pressed = (tile, item, generation);
+    }
+
+    private DirectoryEntry? GestureEntry(FolderTile tile) => pressed is { } gesture &&
+        gesture.Tile == tile && generation == gesture.Generation ? gesture.Entry : null;
+
+    private void QueueEndGesture()
+    {
+        if (pressed is not { } gesture)
+            return;
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (pressed != gesture)
+                return;
+            pressed = null;
+            GestureEnded?.Invoke();
+            RenderRows();
+        }));
+    }
+}
+
+internal sealed class FolderTile : Button
+{
+    private readonly IShellIconService icons;
+    private readonly Action reportRequest;
+    private readonly Image icon = new() { Stretch = Stretch.Uniform };
+    private readonly TextBlock placeholder = new() { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock label = new() { TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 17, LineStackingStrategy = LineStackingStrategy.BlockLineHeight };
+    private readonly TextBlock enter = new() { Text = "›", FontSize = 17, Margin = new Thickness(5, 0, 0, 0),
+        VerticalAlignment = VerticalAlignment.Center };
+    private readonly Grid content = new();
+    private readonly Grid imageHost = new();
+    private CancellationTokenSource? iconCancellation;
+    private long generation;
+    private int pixelSize;
+    private double iconSize;
+    private bool? list;
+    private bool selected;
+
+    internal FolderTile(IShellIconService icons, Action reportRequest)
+    {
+        this.icons = icons;
+        this.reportRequest = reportRequest;
+        Content = content;
+        ClickMode = ClickMode.Release;
+        Background = Brushes.Transparent;
+        FontSize = 13;
+        HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        VerticalContentAlignment = VerticalAlignment.Stretch;
+        Padding = new Thickness(5);
+        imageHost.Children.Add(placeholder);
+        imageHost.Children.Add(icon);
+        content.Children.Add(imageHost);
+        content.Children.Add(label);
+        content.Children.Add(enter);
+        SetResourceReference(StyleProperty, FolderPanelWindow.TileStyle);
+        SetResourceReference(ForegroundProperty, FolderPanelWindow.ForegroundColor);
+    }
+
+    internal DirectoryEntry? Entry { get; private set; }
+
+    internal void Bind(DirectoryEntry entry, bool listMode, long version, double scale, double logicalSize, bool selected)
+    {
+        SetSelected(selected);
+        var size = Math.Max(16, (int)Math.Round(logicalSize * scale));
+        if (Entry == entry && generation == version && pixelSize == size && list == listMode && iconSize == logicalSize)
+            return;
+        Unbind();
+        Entry = entry;
+        generation = version;
+        pixelSize = size;
+        if (list != listMode || iconSize != logicalSize)
+            LayoutTile(listMode, logicalSize);
+        label.Text = entry.DisplayName;
+        AutomationProperties.SetName(this, entry.DisplayName);
+        placeholder.Text = entry.Kind == DockItemKind.Folder ? "\uE8B7" : "\uE8A5";
+        enter.Visibility = entry.Kind == DockItemKind.Folder ? Visibility.Visible : Visibility.Collapsed;
+        iconCancellation = new();
+        reportRequest();
+        _ = LoadIconAsync(entry, version, size, iconCancellation.Token);
+    }
+
+    internal void SetSelected(bool selected)
+    {
+        if (this.selected == selected)
+            return;
+        this.selected = selected;
+        if (selected)
+            SetResourceReference(BackgroundProperty, FolderPanelWindow.SelectionColor);
+        else
+            Background = Brushes.Transparent;
+    }
+
+    internal void Unbind()
+    {
+        iconCancellation?.Cancel();
+        iconCancellation?.Dispose();
+        iconCancellation = null;
+        Entry = null;
+        icon.Source = null;
+        placeholder.Visibility = Visibility.Visible;
+    }
+
+    private void LayoutTile(bool listMode, double logicalSize)
+    {
+        list = listMode;
+        iconSize = logicalSize;
+        Padding = new Thickness(5, listMode ? 5 : 2, 5, listMode ? 5 : 2);
+        content.ColumnDefinitions.Clear();
+        content.RowDefinitions.Clear();
+        imageHost.Width = logicalSize;
+        imageHost.Height = logicalSize;
+        placeholder.FontSize = Math.Max(10, logicalSize - 4);
+        label.TextWrapping = listMode ? TextWrapping.NoWrap : TextWrapping.Wrap;
+        label.TextAlignment = listMode ? TextAlignment.Left : TextAlignment.Center;
+        label.VerticalAlignment = listMode ? VerticalAlignment.Center : VerticalAlignment.Top;
+        label.MaxHeight = listMode ? 20 : 34;
+        Grid.SetRow(imageHost, 0);
+        Grid.SetRow(label, listMode ? 0 : 1);
+        Grid.SetRow(enter, 0);
+        Grid.SetColumn(imageHost, 0);
+        Grid.SetColumn(label, listMode ? 1 : 0);
+        Grid.SetColumn(enter, listMode ? 2 : 0);
+        if (listMode)
+        {
+            content.ColumnDefinitions.Add(new() { Width = new GridLength(logicalSize + 11) });
+            content.ColumnDefinitions.Add(new());
+            content.ColumnDefinitions.Add(new() { Width = new GridLength(20) });
+            enter.HorizontalAlignment = HorizontalAlignment.Center;
+        }
+        else
+        {
+            content.RowDefinitions.Add(new() { Height = new GridLength(logicalSize + 8) });
+            content.RowDefinitions.Add(new());
+            enter.HorizontalAlignment = HorizontalAlignment.Right;
+            enter.VerticalAlignment = VerticalAlignment.Bottom;
+        }
+    }
+
+    private async Task LoadIconAsync(DirectoryEntry entry, long version, int size, CancellationToken token)
+    {
+        try
+        {
+            var result = await icons.GetIconAsync(new(entry.Source, size, version), token);
+            if (!token.IsCancellationRequested && Entry == entry && generation == result.Generation &&
+                result.StableId == entry.Source.StableId && result is { Status: ShellIconStatus.Loaded, Image: { } image })
+            {
+                icon.Source = image;
+                placeholder.Visibility = Visibility.Collapsed;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception exception) { System.Diagnostics.Debug.WriteLine(exception); }
+    }
+}

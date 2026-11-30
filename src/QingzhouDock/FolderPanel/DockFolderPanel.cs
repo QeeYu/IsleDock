@@ -1,0 +1,1183 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Threading;
+using QingzhouDock.Configuration;
+using QingzhouDock.Services;
+using QingzhouDock.Shell;
+
+[assembly: InternalsVisibleTo("FolderPanelChecks")]
+
+namespace QingzhouDock.FolderPanel;
+
+internal sealed class DockFolderPanel : IFolderPanel
+{
+    private const int PersistentSearchThreshold = 8;
+    private readonly FolderPanelContext context;
+    private readonly bool attachToDesktop;
+    private readonly DockFolderPanel? parentPane;
+    private readonly List<Level> path = [];
+    private FolderPanelWindow? window;
+    private DockFolderRequest? current;
+    private FolderPanelPlacement? placement;
+    private CancellationTokenSource? reading;
+    private MenuSession? menu;
+    private InlineMenuRequest? inlineMenu;
+    private WindowsShellFileActions? fileActions;
+    private PanelOutsideClickObserver? outsideObserver;
+    private long readGeneration;
+    private static long menuGeneration;
+    private DockFolderPanel? sidePane;
+    private long sideGeneration;
+    private bool sideWasOpen;
+    private bool switchingSide;
+    private long highestGeneration;
+    private bool hasGeneration;
+    private bool settingSearch;
+    private bool breadcrumbMenu;
+    private bool keepAcrossActivation;
+    private bool pendingKeyboardFocus;
+    private bool restoringKeyboardFocus;
+    private bool disposed;
+    private double configuredIconSize;
+    private double configuredItemSpacing;
+    private DockTheme renderedTheme;
+
+    internal DockFolderPanel(FolderPanelContext context, bool attachToDesktop = true, DockFolderPanel? parentPane = null)
+    {
+        this.context = context;
+        this.attachToDesktop = attachToDesktop;
+        this.parentPane = parentPane;
+    }
+
+    public FolderPanelState State { get; private set; } = new(0, false, false, false);
+    public event EventHandler? StateChanged;
+
+    private Level? CurrentLevel => path.Count > 0 ? path[^1] : null;
+    private DockFolderPanel Group => parentPane ?? this;
+    private bool HasKeyboard => window is { IsActive: true } or { IsKeyboardFocusWithin: true };
+    private bool HasOwnMenu => menu is not null || breadcrumbMenu || inlineMenu is not null;
+    internal DockFolderPanel? VisibleSidePane => sidePane is { State.IsOpen: true } ? sidePane : null;
+    internal ScreenPixelRect? Bounds => placement?.Bounds;
+
+    public void Open(DockFolderRequest request) => OpenPane(request, null);
+
+    private void OpenPane(DockFolderRequest request, ShellSourceIdentity? rootIdentity)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (current is { } shown && request.Generation == shown.Generation && request.Item.Id == shown.Item.Id)
+        {
+            UpdateAnchor(request.Generation, request.Anchor);
+            if (request.Activity == DockFolderActivity.Held && shown.Activity == DockFolderActivity.Preview)
+                PromoteToHeld();
+            return;
+        }
+        if (hasGeneration && request.Generation <= highestGeneration)
+            return;
+        if (request.Item.Kind != DockItemKind.Folder || request.Item.Source.Path is not { Length: > 0 } directory)
+            return;
+
+        highestGeneration = request.Generation;
+        hasGeneration = true;
+        StopCurrent();
+        current = request;
+        var panel = EnsureWindow();
+        var layout = context.Configuration.Effective.Layout;
+        renderedTheme = layout.Theme;
+        configuredIconSize = layout.FolderPanelIconSize;
+        configuredItemSpacing = layout.FolderPanelIconSpacing;
+        panel.ApplyPalette(renderedTheme);
+        panel.Viewport.Reset();
+        var identity = rootIdentity ?? ShellIdentity.FromPath(directory);
+        path.Add(new(identity, request.Item.DisplayName, request.Item.FolderOpenMode));
+        PrepareLevel();
+        if (current is null)
+            return;
+        panel.SetHeld(false, attachToDesktop);
+        if (!panel.IsVisible)
+        {
+            panel.Show();
+            if (placement is { } frame && !panel.MoveTo(frame, attachToDesktop))
+            {
+                Close(request.Generation);
+                return;
+            }
+            panel.AnimateOpening(context.Configuration.Effective.Behavior.ReduceMotion);
+        }
+        if (request.Activity == DockFolderActivity.Held)
+        {
+            var focused = panel.SetHeld(true, attachToDesktop);
+            if (focused || !attachToDesktop)
+            {
+                panel.FocusSearchEntry();
+                pendingKeyboardFocus = true;
+            }
+        }
+        ReportState();
+        StartRead(path[0]);
+    }
+
+    public void UpdateAnchor(long generation, DockAnchor anchor)
+    {
+        if (current is { } open && open.Generation == generation && open.Item.Id == anchor.ItemId && open.Anchor != anchor)
+        {
+            var scroll = window!.Viewport.ReadAnchor();
+            current = open with { Anchor = anchor };
+            if (Reposition() && CurrentLevel is { } level)
+                RestoreScroll(level, scroll);
+        }
+    }
+
+    public void Close(long generation)
+    {
+        if (current is not { } open || open.Generation != generation)
+            return;
+        StopCurrent();
+        window!.Viewport.Reset();
+        window.StopOpeningAnimation();
+        window.Hide();
+        ReportState();
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+            return;
+        disposed = true;
+        if (current is { } open)
+            Close(open.Generation);
+        sidePane?.Dispose();
+        fileActions?.Dispose();
+        if (window is not null)
+        {
+            context.Configuration.EffectiveChanged -= ConfigurationChanged;
+            SystemParameters.StaticPropertyChanged -= SystemParametersChanged;
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged -= UserPreferenceChanged;
+            window.Close();
+        }
+    }
+
+    private FolderPanelWindow EnsureWindow()
+    {
+        if (window is not null)
+            return window;
+        var panel = new FolderPanelWindow(context.Icons);
+        if (parentPane is not null)
+            panel.Title = "轻舟 Dock 子文件夹";
+        window = panel;
+        context.Configuration.EffectiveChanged += ConfigurationChanged;
+        SystemParameters.StaticPropertyChanged += SystemParametersChanged;
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += UserPreferenceChanged;
+        panel.MouseEnter += (_, _) => ReportState();
+        panel.MouseLeave += (_, _) => ReportState();
+        panel.Closing += (_, e) =>
+        {
+            if (!disposed && current is { } open)
+            {
+                e.Cancel = true;
+                panel.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => Close(open.Generation)));
+            }
+        };
+        panel.Closed += (_, _) =>
+        {
+            if (window != panel)
+                return;
+            context.Configuration.EffectiveChanged -= ConfigurationChanged;
+            SystemParameters.StaticPropertyChanged -= SystemParametersChanged;
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged -= UserPreferenceChanged;
+            StopCurrent();
+            window = null;
+            ReportState();
+        };
+        panel.Activated += (_, _) => Group.StopOutsideClickObserver();
+        panel.Deactivated += (_, _) => panel.Dispatcher.BeginInvoke(DispatcherPriority.Background, HandleDeactivated);
+        panel.IsKeyboardFocusWithinChanged += (_, e) =>
+        {
+            if (attachToDesktop && e.NewValue is false)
+                panel.Dispatcher.BeginInvoke(DispatcherPriority.Background, HandleDeactivated);
+        };
+        panel.PreviewMouseDown += (_, e) =>
+        {
+            if (menu is not null)
+                return;
+            var otherPane = parentPane ?? sidePane;
+            if (otherPane?.inlineMenu is not null)
+            {
+                otherPane.DismissFileMenu(restoreFocus: false);
+                e.Handled = true;
+                return;
+            }
+            Group.keepAcrossActivation = false;
+            PromoteToHeld();
+            if (e.ChangedButton == MouseButton.XButton1)
+            {
+                e.Handled = true;
+                Back();
+            }
+        };
+        panel.PreviewKeyDown += KeyDown;
+        panel.PreviewTextInput += TypeToFilter;
+        panel.Search.TextChanged += (_, _) => FilterChanged();
+        panel.BackRequested += Back;
+        panel.BreadcrumbRequested += NavigateBack;
+        panel.ExplorerRequested += OpenExplorer;
+        panel.SearchRequested += () => ShowSearch(selectAll: false);
+        panel.RetryRequested += Retry;
+        panel.BreadcrumbMenuChanged += opened => { breadcrumbMenu = opened; ReportState(); };
+        panel.FileMenuDismissRequested += () => DismissFileMenu(restoreFocus: true);
+        panel.FileCommandRequested += command => _ = RunFileCommandAsync(command);
+        panel.Viewport.Invoked += Invoke;
+        panel.Viewport.ItemFocused += entry =>
+        {
+            if (!restoringKeyboardFocus && CurrentLevel is { } level && current is { Activity: DockFolderActivity.Held })
+                Select(level, entry);
+        };
+        panel.Viewport.MenuRequested += (entry, point) => _ = OpenMenuAsync(entry, point);
+        panel.Viewport.GestureEnded += SettlePendingSort;
+        panel.Viewport.SlotsReady += () => panel.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (CurrentLevel is { } ready)
+                MarkFirstItem(ready);
+        }));
+        return panel;
+    }
+
+    private void ConfigurationChanged(object? sender, EventArgs e)
+    {
+        if (window is not { } panel || CurrentLevel is not { } level)
+            return;
+        if (context.Configuration.Effective.Behavior.ReduceMotion)
+            panel.StopOpeningAnimation();
+        var layout = context.Configuration.Effective.Layout;
+        if (renderedTheme != layout.Theme)
+        {
+            renderedTheme = layout.Theme;
+            panel.ApplyPalette(renderedTheme);
+        }
+        if (configuredIconSize == layout.FolderPanelIconSize && configuredItemSpacing == layout.FolderPanelIconSpacing)
+            return;
+        configuredIconSize = layout.FolderPanelIconSize;
+        configuredItemSpacing = layout.FolderPanelIconSpacing;
+        var scroll = panel.Viewport.ReadAnchor();
+        var hadFocus = panel.Viewport.HasTileFocus;
+        panel.Viewport.PauseRendering();
+        try
+        {
+            if (Reposition())
+            {
+                RestoreScroll(level, scroll);
+                panel.UpdateLayout();
+            }
+        }
+        finally { panel.Viewport.ResumeRendering(); }
+        if (hadFocus)
+            FocusSelection(ensureVisible: false);
+    }
+
+    private void SystemParametersChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SystemParameters.ClientAreaAnimation) && !SystemParameters.ClientAreaAnimation)
+            window?.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => window?.StopOpeningAnimation()));
+        if (e.PropertyName is nameof(SystemParameters.HighContrast) or nameof(SystemParameters.WindowGlassColor))
+            ScheduleThemeUpdate();
+    }
+
+    private void UserPreferenceChanged(object? sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is Microsoft.Win32.UserPreferenceCategory.General or Microsoft.Win32.UserPreferenceCategory.Color or
+            Microsoft.Win32.UserPreferenceCategory.VisualStyle or Microsoft.Win32.UserPreferenceCategory.Accessibility)
+            ScheduleThemeUpdate();
+    }
+
+    private void ScheduleThemeUpdate() => window?.Dispatcher.BeginInvoke(DispatcherPriority.Background,
+        new Action(() => { if (!disposed && current is not null) window?.ApplyPalette(renderedTheme); }));
+
+    private void PromoteToHeld()
+    {
+        if (current is not { Activity: DockFolderActivity.Preview } preview)
+            return;
+        current = preview with { Activity = DockFolderActivity.Held };
+        window!.SetHeld(true, attachToDesktop);
+        FocusSelection(ensureVisible: false);
+        ReportState();
+    }
+
+    private void HandleDeactivated()
+    {
+        if (parentPane is not null)
+        {
+            parentPane.HandleDeactivated();
+            return;
+        }
+        if (current is not { Activity: DockFolderActivity.Held } shown || HasKeyboard || sidePane?.HasKeyboard == true || State.IsMenuOpen)
+            return;
+        if (keepAcrossActivation)
+        {
+            StartOutsideClickObserver();
+            return;
+        }
+        Close(shown.Generation);
+    }
+
+    private void StartOutsideClickObserver()
+    {
+        if (outsideObserver is not null || current is not { } shown || window is null)
+            return;
+        var dispatcher = window.Dispatcher;
+        outsideObserver = new(point => dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (current?.Generation == shown.Generation && placement is { } frame && !HasKeyboard && sidePane?.HasKeyboard != true &&
+                !State.IsMenuOpen && !PanelNative.Contains(frame.Bounds, point) && !PanelNative.Contains(current.Anchor.Bounds, point) &&
+                !(sidePane?.placement is { } side && PanelNative.Contains(side.Bounds, point)))
+                Close(shown.Generation);
+        })));
+    }
+
+    private void StopOutsideClickObserver()
+    {
+        outsideObserver?.Dispose();
+        outsideObserver = null;
+    }
+
+    private void StopCurrent()
+    {
+        current = null;
+        placement = null;
+        if (sidePane?.current is { } child)
+            sidePane.Close(child.Generation);
+        StopRead();
+        CancelMenu();
+        inlineMenu = null;
+        window?.ClearFileMenu();
+        window?.CloseBreadcrumbMenu();
+        path.Clear();
+        StopOutsideClickObserver();
+        breadcrumbMenu = false;
+        pendingKeyboardFocus = false;
+        keepAcrossActivation = false;
+    }
+
+    private void ReportState()
+    {
+        var next = current is { } active
+            ? State with { Generation = active.Generation, IsOpen = true,
+                IsPointerInside = window!.IsMouseOver || sidePane?.State.IsPointerInside == true,
+                IsMenuOpen = HasOwnMenu || sidePane?.State.IsMenuOpen == true, Activity = active.Activity }
+            : State with { Generation = highestGeneration, IsOpen = false, IsPointerInside = false, IsMenuOpen = false, Activity = null };
+        if (State != next)
+        {
+            State = next;
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private void PrepareLevel()
+    {
+        var level = CurrentLevel!;
+        window!.SetPath(path.Select(frame => frame.Title).ToArray(), showBackAtRoot: parentPane is not null);
+        settingSearch = true;
+        window.Search.Text = level.Filter;
+        settingSearch = false;
+        if (Reposition())
+        {
+            RestoreScroll(level, level.Scroll);
+            PresentLevel(level);
+        }
+    }
+
+    private bool Reposition()
+    {
+        if (current is not { } request || CurrentLevel is not { } level)
+            return false;
+        var (area, scale) = PanelNative.GetMonitor(request.Anchor, request.OwnerHwnd);
+        var searchVisible = level.SearchRequested || level.Filter.Length > 0 ||
+            (level.HasPublishedItems && level.Entries.Count > PersistentSearchThreshold);
+        window!.SetSearchVisible(searchVisible);
+        var calculated = FolderPanelPlacement.Calculate(request.Anchor, area, scale,
+            level.HasPublishedItems ? level.Entries.Count : 0, level.IsList, configuredIconSize,
+            sidePane: parentPane is not null, searchVisible: searchVisible, preferredSpacing: configuredItemSpacing);
+        window!.Viewport.SetModel(level.Matches, calculated, level.IsList, readGeneration, level.Selection);
+        if (placement != calculated)
+        {
+            if (!window.MoveTo(calculated, attachToDesktop))
+            {
+                Close(request.Generation);
+                return false;
+            }
+            placement = calculated;
+            if (sidePane?.current is { } child)
+                sidePane.UpdateAnchor(child.Generation, SideAnchor(child.Item.Id));
+        }
+        return true;
+    }
+
+    private void StartRead(Level level)
+    {
+        StopRead();
+        var cancellation = new CancellationTokenSource();
+        reading = cancellation;
+        var generation = ++readGeneration;
+        level.Status = DirectoryBatchStatus.Items;
+        level.Started = Stopwatch.GetTimestamp();
+        level.LastProgressUpdate = level.Started;
+        level.FirstItemMs = null;
+        level.CompleteMs = null;
+        PresentLevel(level);
+        _ = ReadAsync(level, generation, cancellation.Token);
+    }
+
+    private void StopRead()
+    {
+        reading?.Cancel();
+        reading?.Dispose();
+        reading = null;
+    }
+
+    private async Task ReadAsync(Level level, long generation, CancellationToken token)
+    {
+        try
+        {
+            await foreach (var batch in context.Directories.ReadAsync(new(level.Directory, generation), token))
+            {
+                if (token.IsCancellationRequested || current is null || CurrentLevel != level || generation != readGeneration)
+                    return;
+                if (batch.Generation != generation)
+                    continue;
+                if (batch.DirectoryIdentity is { } identity && level.CanonicalIdentity is null)
+                {
+                    var parentIdentity = parentPane?.CurrentLevel?.CanonicalIdentity;
+                    if (string.Equals(identity, parentIdentity, StringComparison.OrdinalIgnoreCase) ||
+                        path.Take(path.Count - 1).Any(ancestor => string.Equals(identity, ancestor.CanonicalIdentity, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (path.Count > 1)
+                        {
+                            NavigateBack(path.Count - 2);
+                            ShowNavigationNotice("此目录指向已打开的上级文件夹。");
+                        }
+                        else if (parentPane is not null && current is { } child)
+                        {
+                            Close(child.Generation);
+                            parentPane.ShowNavigationNotice("此目录指向已打开的上级文件夹。");
+                        }
+                        return;
+                    }
+                    level.CanonicalIdentity = identity;
+                }
+
+                if (batch.Status == DirectoryBatchStatus.Items)
+                {
+                    ApplyBatch(level, batch.Entries);
+                    if (Stopwatch.GetElapsedTime(level.LastProgressUpdate).TotalMilliseconds >= 50)
+                    {
+                        PresentLevel(level);
+                        level.LastProgressUpdate = Stopwatch.GetTimestamp();
+                        await Dispatcher.Yield(DispatcherPriority.Background);
+                    }
+                    continue;
+                }
+
+                level.Status = batch.Status;
+                level.CompleteMs = Stopwatch.GetElapsedTime(level.Started).TotalMilliseconds;
+                if (level.Entries.Count > 0)
+                {
+                    level.PendingSort = true;
+                    SettlePendingSort();
+                }
+                else
+                {
+                    PresentLevel(level);
+                }
+                return;
+            }
+
+            if (!token.IsCancellationRequested && CurrentLevel == level && level.Status == DirectoryBatchStatus.Items)
+            {
+                level.Status = DirectoryBatchStatus.Failed;
+                PresentLevel(level);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            Debug.WriteLine(exception);
+            if (!token.IsCancellationRequested && CurrentLevel == level)
+            {
+                level.Status = DirectoryBatchStatus.Failed;
+                PresentLevel(level);
+            }
+        }
+    }
+
+    private void ApplyBatch(Level level, IReadOnlyList<DirectoryEntry> entries)
+    {
+        foreach (var entry in entries)
+        {
+            if (level.Identities.Add(entry.Source.StableId))
+                level.Entries.Add(entry);
+        }
+    }
+
+    private void MarkFirstItem(Level level)
+    {
+        if (CurrentLevel == level && level.FirstItemMs is null && window!.Viewport.ContainerCount > 0)
+            level.FirstItemMs = Stopwatch.GetElapsedTime(level.Started).TotalMilliseconds;
+    }
+
+    private void SettlePendingSort()
+    {
+        if (CurrentLevel is not { PendingSort: true } level || window!.Viewport.HasPointerGesture || HasOwnMenu)
+            return;
+        level.PendingSort = false;
+        var anchor = level.AwaitingScrollRestore ? level.Scroll : window.Viewport.ReadAnchor();
+        level.AwaitingScrollRestore = false;
+        var focused = window.Viewport.HasTileFocus;
+        if (!level.ModeDetermined)
+        {
+            level.ModeDetermined = true;
+            level.IsList = level.Entries.Count(entry => entry.Kind == DockItemKind.Document) > level.Entries.Count / 2;
+        }
+        level.Entries.Sort(static (left, right) =>
+        {
+            var name = StringComparer.CurrentCultureIgnoreCase.Compare(left.DisplayName, right.DisplayName);
+            return name != 0 ? name : StringComparer.Ordinal.Compare(left.Source.StableId, right.Source.StableId);
+        });
+        // The service can deliver unsorted batches. Assign visible slots once the complete order is known.
+        level.HasPublishedItems = true;
+        RebuildFilter(level);
+        if (!Reposition())
+            return;
+        RestoreScroll(level, anchor);
+        PresentLevel(level);
+        if (level.RestoreFocusAfterRead)
+        {
+            level.RestoreFocusAfterRead = false;
+            if (Find(level, level.Selection) < 0 && level.Matches.Count > 0)
+                Select(level, level.Matches[Math.Clamp(level.PreviousSelectionIndex, 0, level.Matches.Count - 1)]);
+            window.UpdateLayout();
+            FocusSelection(ensureVisible: false);
+        }
+        else if (focused)
+            FocusSelection(ensureVisible: false);
+        else if (pendingKeyboardFocus && current is { Activity: DockFolderActivity.Held })
+        {
+            pendingKeyboardFocus = false;
+            FocusSelection(ensureVisible: true);
+        }
+    }
+
+    private void PresentLevel(Level level)
+    {
+        var loading = level.Status == DirectoryBatchStatus.Items;
+        var failure = level.Status is DirectoryBatchStatus.Missing or DirectoryBatchStatus.AccessDenied or
+            DirectoryBatchStatus.Unavailable or DirectoryBatchStatus.Failed;
+        var statusText = level.Notice ?? (loading ? $"已读取 {level.Entries.Count:N0} 项" :
+            level.Filter.Length > 0 ? $"{level.Matches.Count:N0} / {level.Entries.Count:N0} 项" : $"{level.Entries.Count:N0} 项");
+        if (failure && level.Matches.Count > 0)
+            statusText = $"读取中断 · 已读取 {level.Entries.Count:N0} 项";
+        var emptyText = level.Matches.Count > 0 ? null : level.Status switch
+        {
+            DirectoryBatchStatus.Items when level.Filter.Length > 0 => "仍在查找…",
+            DirectoryBatchStatus.Items => "正在读取文件夹…",
+            DirectoryBatchStatus.Completed when level.Filter.Length > 0 => "没有匹配的项目",
+            DirectoryBatchStatus.Completed => "此文件夹为空",
+            DirectoryBatchStatus.Missing => "找不到此文件夹",
+            DirectoryBatchStatus.AccessDenied => "没有读取此文件夹的权限",
+            DirectoryBatchStatus.Unavailable => "暂时无法读取此文件夹",
+            DirectoryBatchStatus.Canceled => "已取消读取",
+            _ => "无法读取此文件夹"
+        };
+        window!.Present(statusText, emptyText, failure && level.Matches.Count == 0);
+    }
+
+    private void ShowNavigationNotice(string notice)
+    {
+        if (CurrentLevel is not { } level)
+            return;
+        level.Notice = notice;
+        PresentLevel(level);
+    }
+
+    private void FilterChanged()
+    {
+        if (settingSearch || CurrentLevel is not { } level)
+            return;
+        pendingKeyboardFocus = false;
+        level.Filter = window!.Search.Text;
+        level.Notice = null;
+        level.AwaitingScrollRestore = false;
+        RebuildFilter(level);
+        if (Find(level, level.Selection) < 0)
+            level.Selection = null;
+        if (!Reposition())
+            return;
+        window.Viewport.ScrollToTop();
+        PresentLevel(level);
+    }
+
+    private void ShowSearch(bool selectAll)
+    {
+        if (CurrentLevel is not { } level || Group.State.IsMenuOpen)
+            return;
+        if (!window!.IsSearchVisible)
+        {
+            var scroll = window.Viewport.ReadAnchor();
+            level.SearchRequested = true;
+            if (Reposition())
+                RestoreScroll(level, scroll);
+        }
+        window.Search.Focus();
+        if (selectAll)
+            window.Search.SelectAll();
+    }
+
+    private static void RebuildFilter(Level level)
+    {
+        level.Matches.Clear();
+        if (level.HasPublishedItems)
+            level.Matches.AddRange(level.Entries.Where(entry => Matches(entry, level.Filter)));
+    }
+
+    private static bool Matches(DirectoryEntry entry, string filter) =>
+        filter.Length == 0 || entry.DisplayName.Contains(filter, StringComparison.CurrentCultureIgnoreCase);
+
+    private static int Find(Level level, string? stableId) => stableId is null ? -1 :
+        level.Matches.FindIndex(entry => entry.Source.StableId == stableId);
+
+    private void RestoreScroll(Level level, FolderScrollAnchor scroll) => window!.Viewport.RestoreAnchor(scroll, Find(level, scroll.StableId));
+
+    private void Select(Level level, DirectoryEntry entry)
+    {
+        level.Selection = entry.Source.StableId;
+        if (level.Notice is not null)
+        {
+            level.Notice = null;
+            PresentLevel(level);
+        }
+        window!.Viewport.Select(level.Selection);
+    }
+
+    private void FocusSelection(bool ensureVisible)
+    {
+        if (CurrentLevel is not { } level || current is not { Activity: DockFolderActivity.Held } ||
+            attachToDesktop && !DesktopWindowLayer.HasDesktopForeground())
+            return;
+        var index = Find(level, level.Selection);
+        if (index < 0 && level.Matches.Count > 0)
+        {
+            index = 0;
+            Select(level, level.Matches[index]);
+        }
+        if (!window!.Viewport.FocusItem(index, ensureVisible))
+            window.FocusSearchEntry();
+    }
+
+    private void RestoreKeyboardFocus()
+    {
+        restoringKeyboardFocus = true;
+        try
+        {
+            window!.SetHeld(true, attachToDesktop);
+            FocusSelection(ensureVisible: false);
+        }
+        finally { restoringKeyboardFocus = false; }
+    }
+
+    internal void Invoke(DirectoryEntry entry, bool keepOpen)
+    {
+        if (Group.State.IsMenuOpen || CurrentLevel is not { } level || current is null)
+            return;
+        PromoteToHeld();
+        Select(level, entry);
+        if (entry.Kind == DockItemKind.Folder)
+        {
+            if (string.Equals(parentPane?.CurrentLevel?.Directory.StableId, entry.Source.StableId, StringComparison.OrdinalIgnoreCase) ||
+                path.Any(frame => string.Equals(frame.Directory.StableId, entry.Source.StableId, StringComparison.OrdinalIgnoreCase)))
+            {
+                ShowNavigationNotice("此目录指向已打开的上级文件夹。");
+                return;
+            }
+            if (parentPane is null && path.Count == 1 && CanUseSidePane())
+            {
+                OpenSidePane(entry);
+                return;
+            }
+            if (sidePane?.current is { } side)
+                sidePane.Close(side.Generation);
+            level.Scroll = window!.Viewport.ReadAnchor();
+            path.Add(new(entry.Source, entry.DisplayName, FolderOpenMode.Automatic));
+            TrimHistory();
+            PrepareLevel();
+            if (current is null)
+                return;
+            window.FocusSearchEntry();
+            pendingKeyboardFocus = true;
+            StartRead(path[^1]);
+            return;
+        }
+        Launch(entry.Source, entry.Launch, entry.DisplayName, keepOpen);
+    }
+
+    private void OpenSidePane(DirectoryEntry entry)
+    {
+        if (current is not { } shown || placement is null || entry.Source.FileSystemPath is not { Length: > 0 } directory)
+            return;
+        var pane = sidePane ??= CreateSidePane();
+        if (pane.current is not null && pane.path[0].Directory.StableId == entry.Source.StableId)
+        {
+            pane.RestoreKeyboardFocus();
+            return;
+        }
+
+        var id = Guid.NewGuid();
+        var item = new DockItem(id, entry.DisplayName, DockItemKind.Folder, new(DockSourceKind.FileSystem, directory), entry.Launch);
+        switchingSide = true;
+        try
+        {
+            pane.OpenPane(new(item, SideAnchor(id), DockFolderActivity.Held, ++sideGeneration, shown.OwnerHwnd), entry.Source);
+        }
+        finally { switchingSide = false; }
+    }
+
+    private DockFolderPanel CreateSidePane()
+    {
+        var pane = new DockFolderPanel(context, attachToDesktop, this);
+        pane.StateChanged += (_, _) =>
+        {
+            var isOpen = pane.State.IsOpen;
+            if (!isOpen && sideWasOpen && !switchingSide && current is { Activity: DockFolderActivity.Held } && window is not null)
+                RestoreKeyboardFocus();
+            sideWasOpen = isOpen;
+            ReportState();
+        };
+        return pane;
+    }
+
+    private DockAnchor SideAnchor(Guid itemId) => new(itemId, placement!.Value.Bounds, DockEdge.Left);
+
+    private bool CanUseSidePane()
+    {
+        if (current is not { } open || placement is not { } frame)
+            return false;
+        var (area, scale) = PanelNative.GetMonitor(open.Anchor, open.OwnerHwnd);
+        return FolderPanelPlacement.CanOpenBeside(frame.Bounds, area, scale);
+    }
+
+    private void OpenExplorer()
+    {
+        if (CurrentLevel is { } level && current is not null && menu is null)
+            Launch(level.Directory, new(DockLaunchKind.ShellItem), level.Title, (Keyboard.Modifiers & ModifierKeys.Control) != 0);
+    }
+
+    private void Launch(ShellSourceIdentity source, DockLaunchTarget target, string name, bool keepOpen)
+    {
+        var group = Group;
+        var request = group.current!;
+        var owner = request.OwnerHwnd != 0 ? request.OwnerHwnd : window!.Handle;
+        if (keepOpen)
+            group.keepAcrossActivation = true;
+        else
+            group.Close(request.Generation);
+        _ = group.ObserveLaunchAsync(new(source, target, request.Generation, owner), name);
+    }
+
+    private async Task ObserveLaunchAsync(LaunchRequest request, string displayName)
+    {
+        try
+        {
+            var result = await context.Launcher.LaunchAsync(request);
+            if (disposed || result.Generation != request.Generation || highestGeneration != request.Generation)
+                return;
+            var reason = result.Status switch
+            {
+                ShellLaunchStatus.Missing => "找不到目标",
+                ShellLaunchStatus.AccessDenied => "没有打开权限",
+                ShellLaunchStatus.Failed or ShellLaunchStatus.Unavailable => "无法打开",
+                _ => null
+            };
+            if (reason is not null)
+                context.Notify($"{reason} · {displayName}");
+        }
+        catch (Exception exception)
+        {
+            Debug.WriteLine(exception);
+            if (!disposed && highestGeneration == request.Generation)
+                context.Notify($"无法打开 · {displayName}");
+        }
+    }
+
+    internal async Task OpenMenuAsync(DirectoryEntry entry, ScreenPixelPoint point)
+    {
+        if (Group.State.IsMenuOpen || CurrentLevel is not { } level || current is not { } active)
+            return;
+        PromoteToHeld();
+        Select(level, entry);
+        var opened = new MenuSession(Interlocked.Increment(ref menuGeneration), active.Generation, level);
+        menu = opened;
+        ReportState();
+        ShellMenuStatus status;
+        try
+        {
+            var result = await context.Menus.OpenAsync(new(window!.Handle, entry.Source, point, opened.Generation), opened.Token);
+            status = result.Generation == opened.Generation ? result.Status : ShellMenuStatus.Canceled;
+        }
+        catch (OperationCanceledException) when (opened.Token.IsCancellationRequested) { status = ShellMenuStatus.Canceled; }
+        catch (Exception exception) { Debug.WriteLine(exception); status = ShellMenuStatus.Failed; }
+        finally { opened.Dispose(); }
+
+        if (menu != opened || current?.Generation != opened.PanelGeneration || CurrentLevel != opened.Level)
+            return;
+        menu = null;
+        if (status == ShellMenuStatus.Unavailable)
+        {
+            inlineMenu = new(entry, level, active.Generation);
+            window!.ShowFileMenu(point, supportsFileActions: entry.Source.FileSystemPath is { } path && Path.IsPathFullyQualified(path));
+            ReportState();
+            return;
+        }
+        ReportState();
+        SettlePendingSort();
+        RestoreKeyboardFocus();
+        if (status == ShellMenuStatus.CommandDispatched)
+            ReloadAfterCommand(level);
+        if (status == ShellMenuStatus.Failed)
+            ShowNavigationNotice("未能打开系统菜单，请重试。");
+    }
+
+    private void DismissFileMenu(bool restoreFocus)
+    {
+        if (inlineMenu is null)
+            return;
+        inlineMenu = null;
+        window!.ClearFileMenu();
+        ReportState();
+        SettlePendingSort();
+        if (restoreFocus)
+            RestoreKeyboardFocus();
+    }
+
+    internal async Task RunFileCommandAsync(FolderFileCommand command)
+    {
+        if (inlineMenu is not { } selected || current is not { } shown || shown.Generation != selected.PanelGeneration ||
+            CurrentLevel != selected.Level)
+            return;
+        DismissFileMenu(restoreFocus: command is not (FolderFileCommand.Open or FolderFileCommand.Properties));
+        var entry = selected.Entry;
+        if (command == FolderFileCommand.Open)
+        {
+            Launch(entry.Source, entry.Launch, entry.DisplayName, keepOpen: false);
+            return;
+        }
+        if (entry.Source.FileSystemPath is not { } path || !Path.IsPathFullyQualified(path))
+            return;
+
+        var actions = Group.fileActions ??= new WindowsShellFileActions();
+        var call = Interlocked.Increment(ref menuGeneration);
+        var owner = window!.Handle;
+        ShellFileActionResult result;
+        try
+        {
+            result = command switch
+            {
+                FolderFileCommand.Cut => await actions.CutAsync(entry.Source, call),
+                FolderFileCommand.Copy => await actions.CopyAsync(entry.Source, call),
+                FolderFileCommand.Recycle => await actions.RecycleAsync(entry.Source, owner, call),
+                FolderFileCommand.Properties => await actions.ShowPropertiesAsync(entry.Source, owner, call),
+                _ => new(call, ShellFileActionStatus.Unavailable)
+            };
+        }
+        catch (Exception exception)
+        {
+            Debug.WriteLine(exception);
+            result = new(call, ShellFileActionStatus.Failed);
+        }
+        if (result.Generation != call || current?.Generation != selected.PanelGeneration || CurrentLevel != selected.Level)
+            return;
+
+        switch (result.Status)
+        {
+            case ShellFileActionStatus.CutPrepared:
+                ShowNavigationNotice($"已剪切 {entry.DisplayName}，可在资源管理器中粘贴。");
+                break;
+            case ShellFileActionStatus.CopyPrepared:
+                ShowNavigationNotice($"已复制 {entry.DisplayName}，可在资源管理器中粘贴。");
+                break;
+            case ShellFileActionStatus.Recycled:
+                ReloadAfterCommand(selected.Level);
+                ShowNavigationNotice($"已将 {entry.DisplayName} 移到回收站。");
+                break;
+            case ShellFileActionStatus.Missing:
+                ShowNavigationNotice("此项目已不存在。请刷新文件夹。");
+                break;
+            case ShellFileActionStatus.AccessDenied:
+                ShowNavigationNotice("Windows 拒绝了文件操作。");
+                break;
+            case ShellFileActionStatus.Unavailable:
+                ShowNavigationNotice(command == FolderFileCommand.Recycle ? "此项目无法移到回收站。" : "Windows 暂时无法执行该操作。");
+                break;
+            case ShellFileActionStatus.Failed:
+                ShowNavigationNotice("未能完成文件操作，请重试。");
+                break;
+        }
+    }
+
+    private void ReloadAfterCommand(Level level)
+    {
+        level.Scroll = window!.Viewport.ReadAnchor();
+        level.AwaitingScrollRestore = true;
+        level.RestoreFocusAfterRead = true;
+        level.PreviousSelectionIndex = Math.Max(0, Find(level, level.Selection));
+        Retry();
+    }
+
+    private void CancelMenu()
+    {
+        if (menu is not { } existing)
+            return;
+        menu = null;
+        existing.Cancel();
+        _ = CloseMenuAsync(existing.Generation);
+    }
+
+    private async Task CloseMenuAsync(long generation)
+    {
+        try { await context.Menus.CloseAsync(generation); }
+        catch (Exception exception) { Debug.WriteLine(exception); }
+    }
+
+    private void Back()
+    {
+        if (sidePane?.current is not null)
+            sidePane.Back();
+        else if (path.Count > 1)
+            NavigateBack(path.Count - 2);
+        else if (parentPane is not null && current is { } child)
+            Close(child.Generation);
+    }
+
+    internal void Escape()
+    {
+        if (CurrentLevel is not { } level || current is not { } active)
+            return;
+        if (menu is { } opened)
+            _ = CloseMenuAsync(opened.Generation);
+        else if (inlineMenu is not null)
+            DismissFileMenu(restoreFocus: true);
+        else if (breadcrumbMenu)
+            window!.CloseBreadcrumbMenu();
+        else if (parentPane?.HasOwnMenu == true)
+            parentPane.Escape();
+        else if (sidePane?.current is not null)
+            sidePane.Escape();
+        else if (level.Filter.Length > 0)
+        {
+            level.SearchRequested = false;
+            window!.Search.Clear();
+        }
+        else if (path.Count > 1)
+            Back();
+        else
+            Close(active.Generation);
+    }
+
+    private void NavigateBack(int index)
+    {
+        if (index < 0 || index >= path.Count - 1 || menu is not null)
+            return;
+        StopRead();
+        ++readGeneration;
+        path.RemoveRange(index + 1, path.Count - index - 1);
+        PrepareLevel();
+        if (current is null)
+            return;
+        var restored = path[^1];
+        if (restored.Status == DirectoryBatchStatus.Items)
+            StartRead(restored);
+        if (restored.Matches.Count > 0)
+        {
+            window!.UpdateLayout();
+            FocusSelection(ensureVisible: false);
+        }
+        else
+        {
+            window!.FocusSearchEntry();
+            pendingKeyboardFocus = true;
+        }
+    }
+
+    private void Retry()
+    {
+        if (CurrentLevel is not { } level || menu is not null)
+            return;
+        level.ResetEntries();
+        level.Notice = null;
+        StartRead(level);
+        Reposition();
+    }
+
+    private void TrimHistory()
+    {
+        const int historyEntriesLimit = 20000;
+        var historicalEntries = path.Take(path.Count - 1).Sum(level => level.Entries.Count);
+        foreach (var level in path.Take(path.Count - 1))
+        {
+            if (historicalEntries <= historyEntriesLimit)
+                return;
+            historicalEntries -= level.Entries.Count;
+            level.ResetEntries();
+            level.AwaitingScrollRestore = true;
+        }
+    }
+
+    private void KeyDown(object sender, KeyEventArgs e)
+    {
+        if (CurrentLevel is not { } level || current is null)
+            return;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var modifiers = Keyboard.Modifiers;
+        if (key == Key.Escape)
+        {
+            e.Handled = true;
+            Escape();
+            return;
+        }
+        if (Group.State.IsMenuOpen)
+            return;
+        if (modifiers.HasFlag(ModifierKeys.Alt) && key == Key.Left)
+        {
+            e.Handled = true;
+            Back();
+            return;
+        }
+        if (modifiers.HasFlag(ModifierKeys.Control) && key == Key.F)
+        {
+            e.Handled = true;
+            ShowSearch(selectAll: true);
+            return;
+        }
+
+        var searchFocused = window!.Search.IsKeyboardFocusWithin;
+        if (!searchFocused && !window.Viewport.HasTileFocus && key != Key.Down)
+            return;
+        var index = Find(level, level.Selection);
+        if (level.Matches.Count == 0)
+            return;
+        if (!searchFocused && (key == Key.Apps || key == Key.F10 && modifiers.HasFlag(ModifierKeys.Shift)))
+        {
+            e.Handled = true;
+            var target = Math.Max(0, index);
+            window.Viewport.FocusItem(target, ensureVisible: true);
+            if (window.Viewport.MenuPointFor(target) is { } point)
+                _ = OpenMenuAsync(level.Matches[target], point);
+            return;
+        }
+        if (key == Key.Enter)
+        {
+            e.Handled = true;
+            Invoke(level.Matches[Math.Max(0, index)], modifiers.HasFlag(ModifierKeys.Control));
+            return;
+        }
+
+        var columns = placement?.Columns ?? 1;
+        var page = window.Viewport.VisibleCount;
+        var movement = key switch
+        {
+            Key.Down when searchFocused || index < 0 => 0,
+            Key.Up when !searchFocused => index - columns,
+            Key.Down => index + columns,
+            Key.Left when !searchFocused => index - 1,
+            Key.Right when !searchFocused => index + 1,
+            Key.PageUp when !searchFocused => index - page,
+            Key.PageDown when !searchFocused => index + page,
+            Key.Home when !searchFocused => 0,
+            Key.End when !searchFocused => level.Matches.Count - 1,
+            _ => (int?)null
+        };
+        if (movement is not { } targetIndex)
+            return;
+        e.Handled = true;
+        targetIndex = Math.Clamp(targetIndex, 0, level.Matches.Count - 1);
+        Select(level, level.Matches[targetIndex]);
+        window.Viewport.FocusItem(targetIndex, ensureVisible: true);
+    }
+
+    private void TypeToFilter(object sender, TextCompositionEventArgs e)
+    {
+        if (window!.Search.IsKeyboardFocusWithin || Group.State.IsMenuOpen || string.IsNullOrEmpty(e.Text) ||
+            e.Text.Any(char.IsControl) || (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) != 0)
+            return;
+        ShowSearch(selectAll: false);
+        window.Search.CaretIndex = window.Search.Text.Length;
+        window.Search.SelectedText = e.Text;
+        window.Search.CaretIndex = window.Search.Text.Length;
+        e.Handled = true;
+    }
+
+    internal FolderPanelObservation Observe()
+    {
+        var level = CurrentLevel;
+        var viewport = window?.Viewport;
+        return new(path.Count, level?.Directory.StableId, level?.Status, level?.Entries.Count ?? 0,
+            level?.Matches.Count ?? 0, level?.IsList ?? false, level?.Filter ?? "", level?.Selection,
+            level?.FirstItemMs, level?.CompleteMs, viewport?.ContainerCount ?? 0, viewport?.PeakContainerCount ?? 0,
+            viewport?.IconsRequested ?? 0, viewport?.VisibleCount ?? 0, viewport?.VerticalOffset ?? 0,
+            viewport?.ReadAnchor().StableId, level?.Notice, placement?.IconSize ?? 0, placement?.RowHeight ?? 0,
+            placement?.ItemSpacing ?? 0);
+    }
+
+    private sealed class Level(ShellSourceIdentity directory, string title, FolderOpenMode mode)
+    {
+        public ShellSourceIdentity Directory { get; } = directory;
+        public string Title { get; } = title;
+        public List<DirectoryEntry> Entries { get; } = [];
+        public List<DirectoryEntry> Matches { get; } = [];
+        public HashSet<string> Identities { get; } = new(StringComparer.Ordinal);
+        public string Filter { get; set; } = "";
+        public bool SearchRequested { get; set; }
+        public string? Selection { get; set; }
+        public string? Notice { get; set; }
+        public string? CanonicalIdentity { get; set; }
+        public FolderScrollAnchor Scroll { get; set; } = new(null, 0, 0);
+        public DirectoryBatchStatus Status { get; set; } = DirectoryBatchStatus.Items;
+        public bool IsList { get; set; } = mode == FolderOpenMode.List;
+        public bool ModeDetermined { get; set; } = mode is FolderOpenMode.List or FolderOpenMode.Grid;
+        public bool PendingSort { get; set; }
+        public bool HasPublishedItems { get; set; }
+        public bool AwaitingScrollRestore { get; set; }
+        public bool RestoreFocusAfterRead { get; set; }
+        public int PreviousSelectionIndex { get; set; }
+        public long Started { get; set; }
+        public long LastProgressUpdate { get; set; }
+        public double? FirstItemMs { get; set; }
+        public double? CompleteMs { get; set; }
+
+        public void ResetEntries()
+        {
+            Entries.Clear();
+            Matches.Clear();
+            Identities.Clear();
+            Status = DirectoryBatchStatus.Items;
+            PendingSort = false;
+            HasPublishedItems = false;
+            CanonicalIdentity = null;
+        }
+    }
+
+    private sealed class MenuSession(long generation, long panelGeneration, Level level) : IDisposable
+    {
+        private readonly CancellationTokenSource cancellation = new();
+        public long Generation { get; } = generation;
+        public long PanelGeneration { get; } = panelGeneration;
+        public Level Level { get; } = level;
+        public CancellationToken Token => cancellation.Token;
+        public void Cancel() => cancellation.Cancel();
+        public void Dispose() => cancellation.Dispose();
+    }
+
+    private sealed record InlineMenuRequest(DirectoryEntry Entry, Level Level, long PanelGeneration);
+}
+
+internal sealed record FolderPanelObservation(int Depth, string? DirectoryId, DirectoryBatchStatus? Status, int Count,
+    int Matches, bool IsList, string Filter, string? Selection, double? FirstItemMs, double? CompleteMs,
+    int Containers, int PeakContainers, int IconRequests, int VisibleCapacity, double ScrollOffset, string? ScrollAnchor,
+    string? Notice, double IconSize, double RowHeight, double ItemSpacing);

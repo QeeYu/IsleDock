@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>轻舟 Dock · 交互原型</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="interaction.js" defer></script>
+</head>
+<body>
+  <header class="controls">
+    <div>
+      <h1>轻舟 Dock</h1>
+      <p>离线交互原型 · 合成文件</p>
+    </div>
+    <div class="scenarios" aria-label="测试场景">
+      <button data-open="full">恰好一屏</button>
+      <button data-open="large">10,000 项</button>
+      <button data-open="depth">10 层目录</button>
+      <button data-open="empty">空目录</button>
+      <button data-open="denied">无权限</button>
+    </div>
+  </header>
+  <main id="desktop" class="desktop" aria-label="桌面演示">
+    <div class="intro">
+      <h2>从桌面打开文件</h2>
+      <p>悬停或点击 Dock 中的目录。点击工具以模拟启动，按 Ctrl 点击可连续打开。</p>
+    </div>
+    <div id="dock-group" class="dock-group">
+      <section id="panel" class="panel" aria-label="文件夹面板" hidden>
+        <div class="panel-top">
+          <button id="back" class="compact" aria-label="返回上一级" title="返回（Alt+左）" hidden>←</button>
+          <nav id="crumbs" aria-label="文件夹路径"></nav>
+          <button id="close-panel" class="compact" aria-label="关闭面板">✕</button>
+        </div>
+        <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" aria-label="搜索当前文件夹" placeholder="搜索当前文件夹"></label>
+        <div id="viewport" class="viewport" aria-label="文件夹内容"><div id="items" class="items"></div></div>
+        <footer class="panel-footer"><span id="count" aria-live="polite"></span><button id="explore" class="quiet">在 Explorer 打开</button></footer>
+      </section>
+      <div id="dock" class="dock" aria-label="Dock">
+        <button data-root="tool" data-icon="folder" title="Tool" aria-label="Tool" aria-expanded="false"><span class="icon folder" aria-hidden="true"></span><span>Tool</span></button>
+        <button data-root="temp" data-icon="folder" title="Temp" aria-label="Temp" aria-expanded="false"><span class="icon folder" aria-hidden="true"></span><span>Temp</span></button>
+        <button data-root="syncTools" data-icon="folder" title="Sync" aria-label="Sync" aria-expanded="false"><span class="icon folder" aria-hidden="true"></span><span>Sync</span></button>
+        <button id="settings-button" title="设置" aria-label="设置"><span class="icon gear" aria-hidden="true">⚙</span><span>设置</span></button>
+      </div>
+    </div>
+    <dialog id="settings" aria-labelledby="settings-title">
+      <header class="settings-header"><h2 id="settings-title">设置</h2><button id="close-settings" class="compact" aria-label="关闭设置">✕</button></header>
+      <div class="settings-body">
+        <nav class="settings-nav" aria-label="设置页"><span>项目</span><strong>外观与位置</strong><span>行为</span><span>导入与备份</span></nav>
+        <section>
+          <h3>外观与位置</h3>
+          <div class="setting-card">
+            <label for="icon-size">Dock 图标大小</label>
+            <output id="size-text" for="icon-size">36 DIP</output>
+            <input type="range" min="24" max="48" value="36" id="icon-size">
+          </div>
+          <div id="preview" class="preview" aria-label="图标大小预览"><span class="icon folder"></span><span class="icon tool">⌘</span><span class="icon document">≡</span></div>
+          <label class="hover-toggle"><input type="checkbox" id="hover-setting" checked> 悬停预览目录</label>
+          <div class="setting-actions"><button id="reset-settings">还原预览</button><button id="apply-settings" class="primary">应用</button></div>
+        </section>
+      </div>
+    </dialog>
+    <div id="menu-placeholder" class="menu-placeholder" tabindex="-1" role="dialog" aria-label="系统右键菜单焦点示意" hidden>
+      <strong>系统菜单焦点示意</strong>
+      <span>Esc 关闭并返回原项</span>
+    </div>
+    <p id="status" class="status" role="status" hidden></p>
+  </main>
+</body>
+</html>

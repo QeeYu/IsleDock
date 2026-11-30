@@ -1,0 +1,737 @@
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using QingzhouDock;
+using QingzhouDock.Configuration;
+using QingzhouDock.FolderPanel;
+using QingzhouDock.Services;
+using QingzhouDock.Shell;
+
+internal static class Program
+{
+    [STAThread]
+    public static int Main(string[] arguments)
+    {
+        if (arguments is ["--mark", var marker])
+        {
+            File.WriteAllText(marker, "launched");
+            return 0;
+        }
+
+        var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        application.Startup += async (_, _) =>
+        {
+            var basePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+            var fixture = Path.Combine(basePath, $"folder-panel-fixture-{Guid.NewGuid():N}");
+            var exitCode = 0;
+            try
+            {
+                Directory.CreateDirectory(fixture);
+                var demo = arguments switch { ["--demo"] => "Tool", ["--demo", "Temp"] => "Temp", ["--demo", "Tool"] => "Tool", _ => null };
+                var render = arguments is ["--render", var destination] ? Path.GetFullPath(destination) : null;
+                await CheckAsync(fixture, demo, arguments is ["--desktop"], render, arguments is ["--file-actions"]);
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine(exception);
+                exitCode = 1;
+            }
+            finally
+            {
+                if (Path.GetDirectoryName(Path.GetFullPath(fixture)) == basePath && Directory.Exists(fixture))
+                    Directory.Delete(fixture, recursive: true);
+                application.Shutdown(exitCode);
+            }
+        };
+        return application.Run();
+    }
+
+    private static async Task CheckAsync(string fixture, string? demo, bool desktop, string? render, bool fileActions)
+    {
+        using var modules = new AppModules();
+        Require(modules.CreateFolderPanel is not null && !modules.Directories.GetType().Name.Contains("Unavailable"), "production services and panel registered");
+        var store = new ConfigurationStore(Path.Combine(fixture, "configuration"));
+        var configuration = new ConfigurationSession(store, await store.LoadAsync());
+        var notices = new List<string>();
+        var context = new FolderPanelContext(configuration, modules.Directories, modules.Launcher, modules.Icons, modules.Menus, notices.Add);
+        using var registered = modules.CreateFolderPanel!(context);
+        Require(registered is DockFolderPanel, "application factory creates the folder panel");
+        using var panel = new DockFolderPanel(context, attachToDesktop: false);
+        var (area, scale) = PanelNative.GetMonitor(new(Guid.Empty, new(0, 0, 1, 1), DockEdge.Bottom), 0);
+        var x = (area.Right + area.Left) / 2;
+        var anchor = new DockAnchor(Guid.Empty, new(x - 26, area.Bottom - 60, x + 26, area.Bottom - 8), DockEdge.Bottom);
+        long generation = 0;
+        Console.WriteLine($"Work area {area.Right - area.Left} x {area.Bottom - area.Top}; scale {scale:P0}");
+
+        if (render is not null)
+        {
+            await RenderExampleAsync(panel, configuration, anchor, fixture, render);
+            return;
+        }
+        if (desktop)
+        {
+            await CheckDesktopLayerAsync((DockFolderPanel)registered, anchor, scale, fixture);
+            return;
+        }
+        if (fileActions)
+        {
+            await VerifyMenuFileActionsAsync(panel, fixture, anchor);
+            return;
+        }
+
+        if (demo is { } demoDirectory)
+        {
+            var directory = CatalogueFixture(fixture, demoDirectory);
+            panel.Open(Request(directory, FolderOpenMode.Automatic, anchor, ++generation, DockFolderActivity.Held));
+            while (panel.State.IsOpen)
+                await Task.Delay(150);
+            return;
+        }
+
+        CheckPlacement();
+        await VerifyStableSlotsAsync(context, fixture, anchor);
+        VerifyOpeningAnimation(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, ref generation);
+        var maximum = FolderPanelPlacement.Calculate(anchor, area, scale, 10000, list: false);
+        var exact = maximum.Columns * Math.Max(1, (int)((maximum.Height - FolderPanelPlacement.ChromeHeight) / maximum.RowHeight));
+        var cases = new (string Label, int Count)[]
+        {
+            ("empty", 0), ("one", 1), ("two", 2), ("four", 4), ("exact", exact), ("plus_one", exact + 1),
+            ("tool_grid", 27), ("three_hundred", 300), ("three_thousand", 3000), ("ten_thousand", 10000)
+        };
+        Console.WriteLine("case,entries,first_ms,complete_ms,first_screen_icons,peak_containers,visible_capacity,peak_working_mib");
+        foreach (var scene in cases)
+        {
+            var directory = scene.Label == "tool_grid" ? CatalogueFixture(fixture, "Tool") : Fixture(fixture, scene.Label, scene.Count, ".txt");
+            var open = Request(directory, scene.Label == "tool_grid" ? FolderOpenMode.Automatic : FolderOpenMode.Grid, anchor, ++generation);
+            panel.Open(open);
+            await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed &&
+                (scene.Count == 0 || panel.Observe() is { Containers: > 0, FirstItemMs: not null }));
+            var observed = panel.Observe();
+            using var process = Process.GetCurrentProcess();
+            Console.WriteLine(FormattableString.Invariant($"{scene.Label},{observed.Count},{observed.FirstItemMs:F1},{observed.CompleteMs:F1},{observed.IconRequests},{observed.PeakContainers},{observed.VisibleCapacity},{process.PeakWorkingSet64 / (1024d * 1024):F1}"));
+            Require(observed.Count == scene.Count && observed.Matches == scene.Count && !observed.IsList, "matrix read count and grid");
+            Require(observed.PeakContainers <= observed.VisibleCapacity + maximum.Columns * 3, "controls limited to the visible and prefetch rows");
+            var window = WindowsPanel();
+            if (scene.Label == "exact")
+                Require(window.Viewport.ScrollableHeight <= 1, "one screen fits without a scrollbar");
+            if (scene.Label == "plus_one")
+                Require(window.Viewport.ScrollableHeight > 0, "one additional item enables scrolling");
+            if (scene.Count == 10000)
+            {
+                Require(observed.IconRequests < 150, "first screen only queries a bounded number of icons");
+                panel.Open(open with { Activity = DockFolderActivity.Held });
+                window.Viewport.FocusItem(scene.Count - 1, ensureVisible: true);
+                var last = ShellIdentity.FromPath(Path.Combine(directory, "Sample 09999.txt")).StableId;
+                await UntilAsync(() => panel.Observe().ScrollOffset > 0 && panel.Observe().Selection == last &&
+                    window.Viewport.MenuPointFor(scene.Count - 1) is not null);
+                Require(panel.Observe().PeakContainers <= observed.VisibleCapacity + maximum.Columns * 3, "end of the list remains virtualized");
+                await VerifyResizingAsync(configuration, panel, list: false);
+                await VerifySpacingAsync(configuration, panel);
+            }
+            panel.Close(open.Generation);
+        }
+
+        var documentFolder = CatalogueFixture(fixture, "Temp");
+        var documents = Request(documentFolder, FolderOpenMode.Automatic, anchor, ++generation);
+        panel.Open(documents);
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
+        Require(panel.Observe() is { IsList: true, Count: 15 }, "documents use the automatic list");
+        panel.Open(documents with { Activity = DockFolderActivity.Held });
+        Require(panel.State is { Activity: DockFolderActivity.Held, IsOpen: true } && panel.Observe().Count == 15, "same-generation promotion preserves contents");
+        await VerifyResizingAsync(configuration, panel, list: true);
+        await VerifySpacingAsync(configuration, panel);
+        panel.Close(documents.Generation - 1);
+        Require(panel.State.IsOpen, "old close is ignored");
+        panel.Close(documents.Generation);
+
+        var deepRoot = Fixture(fixture, "depth", 120, ".txt");
+        var sibling = Directory.CreateDirectory(Path.Combine(deepRoot, "Sample z sibling")).FullName;
+        var paths = new List<string>();
+        var directoryPath = deepRoot;
+        for (var i = 2; i <= 10; i++)
+        {
+            directoryPath = Path.Combine(directoryPath, $"Sample z directory {i}");
+            Directory.CreateDirectory(directoryPath);
+            paths.Add(directoryPath);
+        }
+        var childFile = Path.Combine(paths[^1], "Sample fixture.txt");
+        File.WriteAllText(childFile, "Test entry");
+
+        var pendingMenu = new PendingMenu();
+        using (var navigation = new DockFolderPanel(context with { Menus = pendingMenu }, attachToDesktop: false))
+        {
+            var deep = Request(deepRoot, FolderOpenMode.List, anchor, 1, DockFolderActivity.Held);
+            navigation.Open(deep);
+            await UntilAsync(() => navigation.Observe().Status == DirectoryBatchStatus.Completed);
+            var navigationWindow = WindowsPanel();
+            navigationWindow.Search.Text = "Sample";
+            await UntilAsync(() => navigation.Observe().Matches == 122);
+            navigationWindow.Viewport.FocusItem(121, ensureVisible: true);
+            await UntilAsync(() => navigation.Observe().ScrollOffset > 0);
+            var original = navigation.Observe();
+            var parentBounds = navigation.Bounds;
+            Require(original.Depth == 1, "root is level one");
+            navigation.Invoke(Entry(paths[0], DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => navigation.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed);
+            var childPane = navigation.VisibleSidePane!;
+            Require(navigation.Bounds == parentBounds && navigation.Observe().ScrollOffset == original.ScrollOffset &&
+                childPane.Bounds is { } childBounds && parentBounds is { } rootBounds && !Overlap(childBounds, rootBounds),
+                "first child opens beside a stationary parent");
+            navigation.Invoke(Entry(sibling, DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => childPane.Observe().Status == DirectoryBatchStatus.Completed);
+            Require(navigation.VisibleSidePane == childPane && childPane.Observe().DirectoryId == ShellIdentity.FromPath(sibling).StableId &&
+                navigation.Bounds == parentBounds, "switching siblings reuses the single child window and leaves the parent in place");
+            navigation.Invoke(Entry(paths[0], DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => childPane.Observe().Status == DirectoryBatchStatus.Completed);
+            for (var index = 1; index < paths.Count; index++)
+            {
+                childPane.Invoke(Entry(paths[index], DockItemKind.Folder), keepOpen: false);
+                await UntilAsync(() => childPane.Observe().Status == DirectoryBatchStatus.Completed);
+                Require(childPane.Observe().Depth == index + 1 && navigation.VisibleSidePane == childPane &&
+                    navigation.Bounds == parentBounds, "deeper navigation stays in the one side pane");
+            }
+
+            var childWindow = WindowsPanel(child: true);
+            childWindow.Search.Text = "fixture";
+            var pending = childPane.OpenMenuAsync(Entry(childFile, DockItemKind.Document), new(anchor.Bounds.Left, anchor.Bounds.Top));
+            Require(navigation.State.IsMenuOpen && pendingMenu.Source?.FileSystemPath == childFile, "menu retains the original source identity");
+            navigation.Escape();
+            await pending;
+            Require(!navigation.State.IsMenuOpen && childPane.Observe() is { Filter: "fixture", Depth: 9 }, "first Esc dismisses only the side menu session");
+            navigation.Escape();
+            Require(childPane.Observe() is { Filter.Length: 0, Depth: 9 } && navigation.Observe().Filter == "Sample", "next Esc clears only the child filter");
+            await VerifyLoopAsync(childPane, deepRoot, paths[^1]);
+            for (var depth = 8; depth >= 1; depth--)
+            {
+                navigation.Escape();
+                Require(childPane.Observe().Depth == depth, "Esc returns one child directory");
+            }
+            navigation.Escape();
+            Require(navigation.VisibleSidePane is null && navigation.State.IsOpen && navigation.Bounds == parentBounds,
+                "Esc closes the first child and leaves the stationary parent visible");
+            await UntilAsync(() => navigation.Observe().ScrollOffset > 0);
+            Require(navigation.Observe().Filter == "Sample" && navigation.Observe().ScrollAnchor == original.ScrollAnchor &&
+                navigation.Observe().Selection == ShellIdentity.FromPath(paths[0]).StableId, "back restores filter, scroll anchor and selected child");
+            navigation.Escape();
+            navigation.Escape();
+            Require(!navigation.State.IsOpen, "Esc closes the root after clearing its filter");
+        }
+
+        var slowLaunch = new PendingLaunch();
+        using (var delayed = new DockFolderPanel(context with
+        {
+            Launcher = slowLaunch,
+            Directories = new DelayedDirectoryService(modules.Directories, TimeSpan.FromMilliseconds(35))
+        }, attachToDesktop: false))
+        {
+            var first = Request(documentFolder, FolderOpenMode.List, anchor, 1);
+            delayed.Open(first);
+            await UntilAsync(() => delayed.Observe().Status == DirectoryBatchStatus.Completed);
+            var document = Entry(Path.Combine(documentFolder, "文件索引.txt"), DockItemKind.Document);
+            delayed.Invoke(document, keepOpen: false);
+            Require(!delayed.State.IsOpen && slowLaunch.Request?.Generation == 1, "normal launch closes immediately and dispatches once");
+            delayed.Open(Request(deepRoot, FolderOpenMode.List, anchor, 2));
+            delayed.Open(Request(documentFolder, FolderOpenMode.List, anchor, 3));
+            slowLaunch.Complete(ShellLaunchStatus.Failed);
+            await UntilAsync(() => delayed.Observe().Status == DirectoryBatchStatus.Completed);
+            Require(delayed.State is { Generation: 3, IsOpen: true } && delayed.Observe().Count == 15 && notices.Count == 0,
+                "old launch and canceled directory do not replace the reopened panel");
+            delayed.Invoke(document, keepOpen: true);
+            Require(delayed.State.IsOpen && slowLaunch.Request?.Generation == 3, "Ctrl launch keeps the panel open");
+            slowLaunch.Complete(ShellLaunchStatus.Dispatched);
+        }
+
+        var absent = Request(Path.Combine(fixture, "missing"), FolderOpenMode.Automatic, anchor, ++generation);
+        panel.Open(absent);
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Missing);
+        panel.Close(absent.Generation);
+
+        await VerifyProductionLaunchAndMenuAsync(panel, fixture, anchor, ++generation);
+        Console.WriteLine("Navigation depths 1/3/10, restoration, menu-session Escape, missing directory and both launch paths: PASS.");
+    }
+
+    private static async Task RenderExampleAsync(DockFolderPanel panel, ConfigurationSession configuration, DockAnchor anchor,
+        string fixture, string destination)
+    {
+        var root = Directory.CreateDirectory(Path.Combine(fixture, "示例工具箱")).FullName;
+        var documents = Directory.CreateDirectory(Path.Combine(root, "项目资料")).FullName;
+        Directory.CreateDirectory(Path.Combine(root, "图像工具"));
+        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        WriteShortcut(Path.Combine(root, "画图.lnk"), Path.Combine(system, "mspaint.exe"));
+        WriteShortcut(Path.Combine(root, "记事本.lnk"), Path.Combine(system, "notepad.exe"));
+        File.WriteAllText(Path.Combine(documents, "交接记录.txt"), "Example");
+        File.WriteAllText(Path.Combine(documents, "快捷键备忘.txt"), "Example");
+        File.WriteAllText(Path.Combine(documents, "示例计划.txt"), "Example");
+
+        panel.Open(Request(root, FolderOpenMode.Grid, anchor, 1, DockFolderActivity.Held));
+        await UntilAsync(() => panel.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 4 });
+        var original = panel.Bounds;
+        panel.Invoke(Entry(documents, DockItemKind.Folder), keepOpen: false);
+        await UntilAsync(() => panel.VisibleSidePane?.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 3 });
+        Require(panel.Bounds == original, "rendered parent stays in place when the side opens");
+        var parentWindow = WindowsPanel();
+        var childWindow = WindowsPanel(child: true);
+        Require(!parentWindow.IsSearchVisible && !childWindow.IsSearchVisible, "small directories collapse both empty search fields");
+        Directory.CreateDirectory(destination);
+        var edit = configuration.BeginEdit();
+        foreach (var theme in new[] { DockTheme.Light, DockTheme.Dark })
+        {
+            configuration.Preview(edit, edit.Configuration with { Layout = edit.Configuration.Layout with { Theme = theme } });
+            await Task.Delay(180);
+            var output = Path.Combine(destination, theme == DockTheme.Light ? "folder-side-light.png" : "folder-side-dark.png");
+            RenderPanelPair(output, (parentWindow, panel.Bounds!.Value), (childWindow, panel.VisibleSidePane!.Bounds!.Value), theme);
+            Console.WriteLine(Path.GetFileName(output));
+            var side = panel.VisibleSidePane!;
+            if (childWindow.Viewport.EntryAt(0) is { } entry && childWindow.Viewport.MenuPointFor(0) is { } point)
+            {
+                await side.OpenMenuAsync(entry, point);
+                var menuOutput = Path.Combine(destination, theme == DockTheme.Light ? "folder-menu-light.png" : "folder-menu-dark.png");
+                RenderPanelPair(menuOutput, (parentWindow, panel.Bounds!.Value), (childWindow, side.Bounds!.Value), theme);
+                Console.WriteLine(Path.GetFileName(menuOutput));
+                panel.Escape();
+            }
+        }
+        configuration.CancelPreview(edit);
+        panel.Close(1);
+    }
+
+    private static void RenderPanelPair(string path, (Window Window, ScreenPixelRect Bounds) parent,
+        (Window Window, ScreenPixelRect Bounds) child, DockTheme theme)
+    {
+        const int padding = 24;
+        var left = Math.Min(parent.Bounds.Left, child.Bounds.Left) - padding;
+        var top = Math.Min(parent.Bounds.Top, child.Bounds.Top) - padding;
+        var width = Math.Max(parent.Bounds.Right, child.Bounds.Right) - left + padding;
+        var height = Math.Max(parent.Bounds.Bottom, child.Bounds.Bottom) - top + padding;
+        var compositor = new DrawingVisual();
+        using (var layer = compositor.RenderOpen())
+        {
+            var backing = new SolidColorBrush(theme == DockTheme.Light ? Color.FromRgb(228, 238, 248) : Color.FromRgb(30, 37, 48));
+            layer.DrawRectangle(backing, null, new Rect(0, 0, width, height));
+            foreach (var (window, bounds) in new[] { parent, child })
+            {
+                window.UpdateLayout();
+                var dpi = VisualTreeHelper.GetDpi(window);
+                var rendered = new RenderTargetBitmap(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top,
+                    dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+                rendered.Render(window);
+                layer.DrawImage(rendered, new Rect(bounds.Left - left, bounds.Top - top, rendered.PixelWidth, rendered.PixelHeight));
+            }
+        }
+        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(compositor);
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(bitmap));
+        using var stream = File.Create(path);
+        png.Save(stream);
+    }
+
+    private static async Task CheckDesktopLayerAsync(DockFolderPanel panel, DockAnchor anchor, double scale, string fixture)
+    {
+        var folder = Fixture(fixture, "desktop-panel", 2, ".txt");
+        var previewChild = Fixture(folder, "child", 2, ".txt");
+        panel.Open(Request(folder, FolderOpenMode.Grid, anchor, 1));
+        Require(panel.State.IsOpen, "Explorer desktop host accepts the real folder window");
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
+        var window = WindowsPanel();
+        Require(DesktopWindowLayer.IsAttached(window.Handle) && !window.Topmost, "real popup is attached to the desktop and is not topmost");
+        panel.Invoke(Entry(previewChild, DockItemKind.Folder), keepOpen: false);
+        await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed);
+        var windowChild = WindowsPanel(child: true);
+        Require(DesktopWindowLayer.IsAttached(windowChild.Handle) && !windowChild.Topmost &&
+            GetAncestor(windowChild.Handle, 1) == GetAncestor(window.Handle, 1), "side pane and parent use the same desktop host");
+        var tile = windowChild.Viewport.MenuPointFor(0)!.Value;
+        var cover = new Window
+        {
+            Left = tile.X / scale - 80, Top = tile.Y / scale - 65, Width = 160, Height = 130,
+            Background = Brushes.White, ShowInTaskbar = false, ShowActivated = false,
+            WindowStartupLocation = WindowStartupLocation.Manual, WindowStyle = WindowStyle.None
+        };
+        try
+        {
+            cover.Show();
+            var coverHandle = new WindowInteropHelper(cover).Handle;
+            Require(GetAncestor(WindowFromPoint(new NativePoint(tile.X, tile.Y)), 2) == coverHandle,
+                "an ordinary window occludes the desktop popup");
+        }
+        finally { cover.Close(); }
+        panel.Close(1);
+        Require(!window.IsVisible && !windowChild.IsVisible && !panel.State.IsOpen, "close cleans up both desktop surfaces");
+        Console.WriteLine("Shared parent/side desktop attachment, normal-window occlusion and cleanup: PASS.");
+    }
+
+    private static async Task VerifyResizingAsync(ConfigurationSession configuration, DockFolderPanel panel, bool list)
+    {
+        var original = panel.Observe();
+        var topEntry = original.ScrollAnchor;
+        var selected = original.Selection;
+        var edit = configuration.BeginEdit();
+        var preview = edit.Configuration with { Layout = edit.Configuration.Layout with { FolderPanelIconSize = 88 } };
+        Require(configuration.Preview(edit, preview) == SettingsChangeStatus.Applied, "folder icon size preview applies");
+        await UntilAsync(() => panel.Observe().IconSize == 88);
+        var enlarged = panel.Observe();
+        Require(enlarged.RowHeight >= enlarged.IconSize + (list ? 12 : 56) && enlarged.IsList == list,
+            "grid and list rows grow with their icons");
+        Require(enlarged.IsList || enlarged.Containers <= enlarged.VisibleCapacity + 18, "larger icons still virtualize");
+        Require(enlarged.Selection == selected && (topEntry is null || enlarged.ScrollAnchor == topEntry || enlarged.ScrollOffset > 0),
+            "enlarging retains selection and a scroll position near the end");
+        Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "folder icon size preview can be undone");
+        await UntilAsync(() => panel.Observe().IconSize == original.IconSize);
+        Require(panel.Observe().Selection == selected && panel.Observe().IsList == list, "undo preserves selection and panel mode");
+        Console.WriteLine($"{(list ? "List" : "Grid")} icon size preview/undo: {original.IconSize:g} → {enlarged.IconSize:g} → {panel.Observe().IconSize:g} DIP.");
+    }
+
+    private static async Task VerifySpacingAsync(ConfigurationSession configuration, DockFolderPanel panel)
+    {
+        var original = panel.Observe();
+        var edit = configuration.BeginEdit();
+        var wide = edit.Configuration with { Layout = edit.Configuration.Layout with { FolderPanelIconSpacing = 20 } };
+        Require(configuration.Preview(edit, wide) == SettingsChangeStatus.Applied, "standalone panel spacing previews");
+        await UntilAsync(() => panel.Observe().ItemSpacing == 20);
+        var spacious = panel.Observe();
+        Require(spacious.IconSize == original.IconSize && spacious.RowHeight - original.RowHeight == 12 && spacious.Selection == original.Selection,
+            "spacing adds 12 DIP to the layout without resizing icons or replacing selection");
+        Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "standalone panel spacing is reversible");
+        await UntilAsync(() => panel.Observe().ItemSpacing == original.ItemSpacing);
+        Require(panel.Observe().IconSize == original.IconSize && panel.Observe().Selection == original.Selection, "spacing undo restores the previous layout");
+        Console.WriteLine($"{(original.IsList ? "List" : "Grid")} spacing preview/undo: {original.ItemSpacing:g} → {spacious.ItemSpacing:g} → {panel.Observe().ItemSpacing:g} DIP.");
+    }
+
+    private static void VerifyOpeningAnimation(ConfigurationSession configuration, DockFolderPanel panel, string folder,
+        DockAnchor anchor, ref long generation)
+    {
+        var edit = configuration.BeginEdit();
+        var reduced = edit.Configuration with { Behavior = edit.Configuration.Behavior with { ReduceMotion = true } };
+        Require(configuration.Preview(edit, reduced) == SettingsChangeStatus.Applied, "reduce-motion preview applied");
+        panel.Open(Request(folder, FolderOpenMode.Grid, anchor, ++generation));
+        var window = WindowsPanel();
+        Require(!window.IsOpeningAnimated, "reduced motion bypasses opening animation");
+        panel.Close(generation);
+        Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "reduce-motion preview undone");
+        panel.Open(Request(folder, FolderOpenMode.Grid, anchor, ++generation));
+        Require(window.IsOpeningAnimated == SystemParameters.ClientAreaAnimation, "opening follows the Windows animation setting");
+        panel.Close(generation);
+        Require(!window.IsOpeningAnimated, "hidden panels stop their opening animation");
+        Console.WriteLine("Opening animation preference and hidden cleanup: PASS.");
+    }
+
+    private static async Task VerifyStableSlotsAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
+    {
+        var location = Directory.CreateDirectory(Path.Combine(fixture, "stable-slots")).FullName;
+        var firstPath = Path.Combine(location, "A.txt");
+        var lastPath = Path.Combine(location, "Z.txt");
+        File.WriteAllText(firstPath, "A");
+        File.WriteAllText(lastPath, "Z");
+        var batches = new ReversedBatches(Entry(lastPath, DockItemKind.Document), Entry(firstPath, DockItemKind.Document));
+        var icons = new PendingIcons(context.Icons);
+        using var panel = new DockFolderPanel(context with { Directories = batches, Icons = icons }, attachToDesktop: false);
+        panel.Open(Request(location, FolderOpenMode.Grid, anchor, 1));
+        await UntilAsync(() => panel.Observe().Count == 1);
+        Require(panel.Observe().Containers == 0, "a provisional slot is absent while the first unsorted batch is visible in progress");
+        batches.NextBatch();
+        await UntilAsync(() => panel.Observe().Count == 2);
+        Require(panel.Observe().Containers == 0, "the late A entry does not displace a displayed Z item");
+        batches.Complete();
+        var window = WindowsPanel();
+        await UntilAsync(() => window.Viewport.EntryAt(1) is not null);
+        Require(window.Viewport.EntryAt(0)?.DisplayName == "A.txt" && window.Viewport.EntryAt(1)?.DisplayName == "Z.txt",
+            "all actionable slots first appear in normal sort order");
+        var firstPoint = window.Viewport.MenuPointFor(0);
+        var lastPoint = window.Viewport.MenuPointFor(1);
+        Require(firstPoint is not null && lastPoint is not null, "both fixed screen slots have a hit point");
+        icons.Release();
+        await UntilAsync(() => icons.CompletedRequests >= 2);
+        Require(window.Viewport.EntryAt(0)?.DisplayName == "A.txt" && window.Viewport.MenuPointFor(0) == firstPoint &&
+            window.Viewport.EntryAt(1)?.DisplayName == "Z.txt" && window.Viewport.MenuPointFor(1) == lastPoint,
+            "late Shell icons do not move names or screen hit regions");
+        panel.Close(1);
+        Console.WriteLine("Stable slots with reversed slow batches and delayed Shell icons: PASS.");
+    }
+
+    private static async Task VerifyLoopAsync(DockFolderPanel navigation, string ancestor, string current)
+    {
+        var loop = Path.Combine(current, "Sample directory alias");
+        try { Directory.CreateSymbolicLink(loop, ancestor); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            if (!await CreateJunctionAsync(loop, ancestor))
+            {
+                Console.WriteLine("Directory alias check skipped because this volume cannot create the fixture.");
+                return;
+            }
+        }
+        try
+        {
+            navigation.Invoke(Entry(loop, DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => navigation.Observe() is { Depth: 9, Notice: not null });
+            Console.WriteLine("An on-disk directory alias to an ancestor returns safely: PASS.");
+        }
+        finally { Directory.Delete(loop); }
+    }
+
+    private static async Task<bool> CreateJunctionAsync(string alias, string ancestor)
+    {
+        var command = new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"),
+            Arguments = "/d /c mklink /J \"%QINGZHOU_PANEL_ALIAS%\" \"%QINGZHOU_PANEL_ANCESTOR%\"",
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        command.Environment["QINGZHOU_PANEL_ALIAS"] = alias;
+        command.Environment["QINGZHOU_PANEL_ANCESTOR"] = ancestor;
+        using var process = Process.Start(command)!;
+        await process.WaitForExitAsync();
+        return process.ExitCode == 0;
+    }
+
+    private static async Task VerifyProductionLaunchAndMenuAsync(DockFolderPanel panel, string fixture, DockAnchor anchor, long generation)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(fixture, "shell-source")).FullName;
+        var shortcut = Path.Combine(directory, "示例 应用.lnk");
+        var marker = Path.Combine(fixture, "launch-result.txt");
+        WriteShortcut(shortcut, Environment.ProcessPath!, $"--mark \"{marker}\"");
+        panel.Open(Request(directory, FolderOpenMode.Grid, anchor, generation));
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
+        var entry = Entry(shortcut, DockItemKind.Shortcut);
+        var window = WindowsPanel();
+        await UntilAsync(() => window.Viewport.MenuPointFor(0) is not null);
+        var point = window.Viewport.MenuPointFor(0)!.Value;
+        await panel.OpenMenuAsync(entry, point);
+        Require(panel.State.IsOpen && panel.State.IsMenuOpen, "production lightweight menu opens when the host has no modern file menu");
+        panel.Escape();
+        Require(panel.State.IsOpen && !panel.State.IsMenuOpen && panel.Observe().Selection == entry.Source.StableId,
+            "Esc closes the lightweight menu and restores the same source item");
+        await panel.OpenMenuAsync(entry, point);
+        await panel.RunFileCommandAsync(FolderFileCommand.Open);
+        await UntilAsync(() => File.Exists(marker));
+        Require(File.ReadAllText(marker) == "launched", "real Shell launch resolves the source shortcut");
+        Console.WriteLine("Lightweight file menu, source-preserving Escape and real Shell Open: PASS.");
+    }
+
+    private static async Task VerifyMenuFileActionsAsync(DockFolderPanel panel, string fixture, DockAnchor anchor)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(fixture, "actions-source")).FullName;
+        var target = Path.Combine(fixture, "target.txt");
+        var shortcut = Path.Combine(directory, "菜单项目.lnk");
+        File.WriteAllText(target, "Keep target");
+        WriteShortcut(shortcut, target);
+        var entry = Entry(shortcut, DockItemKind.Shortcut);
+        panel.Open(Request(directory, FolderOpenMode.Grid, anchor, 1));
+        var window = WindowsPanel();
+        await UntilAsync(() => window.Viewport.MenuPointFor(0) is not null);
+        var menuPoint = window.Viewport.MenuPointFor(0)!.Value;
+
+        if (Clipboard.GetDataObject()?.GetFormats().Length is null or 0)
+        {
+            try
+            {
+                await panel.OpenMenuAsync(entry, menuPoint);
+                await panel.RunFileCommandAsync(FolderFileCommand.Copy);
+                Require(Clipboard.GetFileDropList().Cast<string>().SequenceEqual([shortcut]), "Copy exposes the shortcut source as a pasteable file");
+                await panel.OpenMenuAsync(entry, menuPoint);
+                await panel.RunFileCommandAsync(FolderFileCommand.Cut);
+                Require(Clipboard.GetFileDropList().Cast<string>().SequenceEqual([shortcut]) && File.Exists(shortcut),
+                    "Cut exposes the shortcut source and leaves it on disk until paste");
+                Console.WriteLine("Real Shell Copy and Cut, file drop contains the source shortcut: PASS.");
+            }
+            finally
+            {
+                if (Clipboard.GetFileDropList().Cast<string>().SequenceEqual([shortcut]))
+                    Clipboard.Clear();
+            }
+        }
+        else Console.WriteLine("Clipboard checks skipped because Windows already has clipboard contents.");
+
+        await panel.OpenMenuAsync(entry, menuPoint);
+        await panel.RunFileCommandAsync(FolderFileCommand.Recycle);
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed && panel.Observe().Count == 0);
+        Require(!File.Exists(shortcut) && File.Exists(target), "Recycle removes only the source shortcut and refreshes the panel");
+        Console.WriteLine("Real Shell Recycle and source refresh: PASS.");
+    }
+
+    private static void WriteShortcut(string shortcut, string target, string arguments = "")
+    {
+        var shellType = Type.GetTypeFromProgID("WScript.Shell", throwOnError: true)!;
+        dynamic shell = Activator.CreateInstance(shellType)!;
+        dynamic link = shell.CreateShortcut(shortcut);
+        try
+        {
+            link.TargetPath = target;
+            link.Arguments = arguments;
+            link.Save();
+        }
+        finally
+        {
+            Marshal.FinalReleaseComObject(link);
+            Marshal.FinalReleaseComObject(shell);
+        }
+    }
+
+    private static void CheckPlacement()
+    {
+        foreach (var scale in new[] { 1.0, 1.5 })
+        {
+            var work = new ScreenPixelRect(-340, 58, 140, 638);
+            var upperLeft = new DockAnchor(Guid.Empty, new(-330, 66, -280, 104), DockEdge.Top);
+            var placement = FolderPanelPlacement.Calculate(upperLeft, work, scale, 10000, list: false);
+            Require(placement.Bounds.Left >= work.Left && placement.Bounds.Right <= work.Right &&
+                placement.Bounds.Top >= upperLeft.Bounds.Bottom && placement.Bounds.Bottom <= work.Bottom && placement.Columns >= 1,
+                "100%/150% narrow work area clamps the popup");
+            var wrongSide = new DockAnchor(Guid.Empty, new(-330, 66, -280, 104), DockEdge.Bottom);
+            var flipped = FolderPanelPlacement.Calculate(wrongSide, work, scale, 20, list: false);
+            Require(flipped.Bounds.Top >= wrongSide.Bounds.Bottom, "reverse direction when preferred side has insufficient room");
+        }
+
+        var wide = new ScreenPixelRect(0, 0, 1400, 900);
+        var nearLeft = new DockAnchor(Guid.Empty, new(30, 300, 400, 600), DockEdge.Left);
+        var nearRight = nearLeft with { Bounds = new(1020, 300, 1370, 600) };
+        Require(FolderPanelPlacement.Calculate(nearLeft, wide, 1, 12, list: false, sidePane: true).Bounds.Left > nearLeft.Bounds.Right,
+            "side pane opens to the right when wide enough");
+        Require(FolderPanelPlacement.Calculate(nearRight, wide, 1, 12, list: false, sidePane: true).Bounds.Right < nearRight.Bounds.Left,
+            "side pane flips left near the right edge");
+        var narrow = new ScreenPixelRect(0, 0, 440, 820);
+        var centered = nearLeft with { Bounds = new(48, 440, 392, 710) };
+        Require(!FolderPanelPlacement.CanOpenBeside(centered.Bounds, narrow, 1), "narrow view requests in-place navigation");
+        var vertical = FolderPanelPlacement.Calculate(centered, narrow, 1, 12, list: false, sidePane: true).Bounds;
+        Require(!Overlap(centered.Bounds, vertical) && vertical.Left >= narrow.Left && vertical.Right <= narrow.Right &&
+            vertical.Top >= narrow.Top && vertical.Bottom <= narrow.Bottom, "narrow view uses a bounded adjacent fallback");
+    }
+
+    private static bool Overlap(ScreenPixelRect a, ScreenPixelRect b) => a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom;
+
+    private static string Fixture(string root, string label, int count, string extension)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(root, label)).FullName;
+        for (var index = 0; index < count; index++)
+            File.WriteAllText(Path.Combine(directory, $"Sample {index:D5}{extension}"), "Sample");
+        return directory;
+    }
+
+    private static string CatalogueFixture(string root, string label)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(root, label)).FullName;
+        using var catalogue = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "directory-samples.json")));
+        var notepad = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "notepad.exe");
+        foreach (var element in catalogue.RootElement.GetProperty("directories").GetProperty(label).EnumerateArray())
+        {
+            var path = Path.Combine(directory, element.GetString()!);
+            switch (Path.GetExtension(path))
+            {
+                case ".lnk": WriteShortcut(path, notepad); break;
+                case ".url": File.WriteAllText(path, "[InternetShortcut]\r\nURL=https://example.invalid/\r\n"); break;
+                default: File.WriteAllText(path, "Sample"); break;
+            }
+        }
+        return directory;
+    }
+
+    private static DockFolderRequest Request(string directory, FolderOpenMode mode, DockAnchor anchor, long generation,
+        DockFolderActivity activity = DockFolderActivity.Preview)
+    {
+        var id = Guid.NewGuid();
+        var item = new DockItem(id, Path.GetFileName(directory), DockItemKind.Folder, new(DockSourceKind.FileSystem, directory),
+            new(DockLaunchKind.ShellItem), FolderOpenMode: mode);
+        return new(item, anchor with { ItemId = id }, activity, generation, 0);
+    }
+
+    private static DirectoryEntry Entry(string source, DockItemKind kind) => new(ShellIdentity.FromPath(source), Path.GetFileName(source), kind, new(DockLaunchKind.ShellItem));
+
+    private static FolderPanelWindow WindowsPanel(bool child = false) => Application.Current.Windows.OfType<FolderPanelWindow>()
+        .Single(window => window.IsVisible && window.Title == (child ? "轻舟 Dock 子文件夹" : "轻舟 Dock 文件夹"));
+
+    private static async Task UntilAsync(Func<bool> predicate)
+    {
+        var timeout = Stopwatch.StartNew();
+        while (!predicate())
+        {
+            Require(timeout.Elapsed < TimeSpan.FromSeconds(10), "timed out waiting for panel state");
+            await Task.Delay(10);
+        }
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private record struct NativePoint(int X, int Y);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetAncestor(nint window, uint flags);
+
+    private sealed class PendingMenu : IShellMenuService
+    {
+        private readonly TaskCompletionSource<ShellMenuResult> result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ShellSourceIdentity? Source { get; private set; }
+        public Task<ShellMenuResult> OpenAsync(ShellMenuRequest request, CancellationToken cancellationToken = default)
+        {
+            Source = request.Source;
+            return result.Task;
+        }
+        public Task CloseAsync(long generation)
+        {
+            result.TrySetResult(new(generation, ShellMenuStatus.Canceled));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class ReversedBatches(DirectoryEntry first, DirectoryEntry second) : IDirectoryService
+    {
+        private readonly TaskCompletionSource next = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void NextBatch() => next.SetResult();
+        public void Complete() => completed.SetResult();
+
+        public async IAsyncEnumerable<DirectoryBatch> ReadAsync(DirectoryRequest request,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            yield return new(request.Generation, DirectoryBatchStatus.Items, [first]);
+            await next.Task.WaitAsync(cancellationToken);
+            yield return new(request.Generation, DirectoryBatchStatus.Items, [second]);
+            await completed.Task.WaitAsync(cancellationToken);
+            yield return new(request.Generation, DirectoryBatchStatus.Completed, []);
+        }
+    }
+
+    private sealed class PendingIcons(IShellIconService inner) : IShellIconService
+    {
+        private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int CompletedRequests { get; private set; }
+        public void Release() => gate.SetResult();
+
+        public async Task<ShellIconResult> GetIconAsync(ShellIconRequest request, CancellationToken cancellationToken = default)
+        {
+            await gate.Task.WaitAsync(cancellationToken);
+            var result = await inner.GetIconAsync(request, cancellationToken);
+            CompletedRequests++;
+            return result;
+        }
+    }
+
+    private sealed class PendingLaunch : IShellLaunchService
+    {
+        private TaskCompletionSource<LaunchResult>? completion;
+        public LaunchRequest? Request { get; private set; }
+        public Task<LaunchResult> LaunchAsync(LaunchRequest request, CancellationToken cancellationToken = default)
+        {
+            Request = request;
+            completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return completion.Task;
+        }
+        public void Complete(ShellLaunchStatus status) => completion!.SetResult(new(Request!.Generation, status));
+    }
+}

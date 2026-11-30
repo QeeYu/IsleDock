@@ -1,0 +1,83 @@
+using System.Collections.Immutable;
+
+namespace QingzhouDock.Configuration;
+
+public sealed record DockConfiguration
+{
+    public const int CurrentSchemaVersion = 2;
+
+    public int SchemaVersion { get; init; } = CurrentSchemaVersion;
+    public ImmutableArray<DockItem> Items { get; init; } = [];
+    public DockLayout Layout { get; init; } = new();
+    public DockBehavior Behavior { get; init; } = new();
+
+    public static DockConfiguration Empty { get; } = new();
+}
+
+// Array order is display order. Reordering keeps each item's ID.
+public sealed record DockItem(
+    Guid Id,
+    string DisplayName,
+    DockItemKind Kind,
+    DockItemSource Source,
+    DockLaunchTarget Launch,
+    DockIcon? Icon = null,
+    FolderOpenMode FolderOpenMode = FolderOpenMode.Automatic,
+    DockHotkey? Hotkey = null);
+
+public enum DockItemKind { Application, Shortcut, InternetShortcut, Document, Folder, SystemLocation }
+public enum DockSourceKind { FileSystem, KnownLocation, Url }
+public enum DockLaunchKind { ShellItem, Program, Url, KnownLocation }
+public enum DockKnownLocation { ThisPc, RecycleBin }
+public enum FolderOpenMode { Automatic, Grid, List, Explorer }
+public enum DockEdge { Top, Right, Bottom, Left }
+public enum DockTheme { System, Light, Dark }
+public enum DockAutoHide { Never, WhenPointerLeaves }
+
+// A shortcut's source is the .lnk/.url file, independent of its resolved launch target.
+public sealed record DockItemSource(DockSourceKind Kind, string? Path = null, DockKnownLocation? KnownLocation = null);
+
+// For a shortcut, Target is its resolved destination when known. Source remains available to the launcher.
+public sealed record DockLaunchTarget(
+    DockLaunchKind Kind,
+    string? Target = null,
+    string? Arguments = null,
+    string? WorkingDirectory = null,
+    DockKnownLocation? KnownLocation = null,
+    string? NewWindowArguments = null);
+
+public sealed record DockIcon(string Path, int? ResourceIndex = null);
+
+[Flags]
+public enum DockKeyModifiers { None = 0, Alt = 1, Control = 2, Shift = 4, Windows = 8 }
+
+// Only explicitly confirmed bindings are stored. Null signifies an unassigned hotkey.
+public sealed record DockHotkey(DockKeyModifiers Modifiers, int VirtualKey);
+
+public sealed record DockLayout(
+    DockEdge Edge = DockEdge.Bottom,
+    string? MonitorId = null,
+    double IconSize = 36,
+    double IconSpacing = 8,
+    double Magnification = 1.25,
+    DockTheme Theme = DockTheme.System,
+    bool RespectWorkArea = true,
+    double BackgroundOpacity = 1,
+    double FolderPanelIconSize = 32,
+    double FolderPanelIconSpacing = 8,
+    double AnchorFraction = 0.5,
+    double EdgeOffset = 0,
+    bool PositionLocked = true);
+
+public enum DockNewWindowGesture { ControlClick, MiddleClick }
+
+public sealed record DockBehavior(
+    DockAutoHide AutoHide = DockAutoHide.Never,
+    bool HoverFolderPreview = true,
+    int FolderHoverDelayMs = 350,
+    int FolderLeaveDelayMs = 300,
+    bool SuppressInFullscreen = true,
+    bool ReduceMotion = false,
+    bool StartWithWindows = false,
+    DockHotkey? ShowDockHotkey = null,
+    DockNewWindowGesture NewWindowGesture = DockNewWindowGesture.ControlClick);

@@ -1,0 +1,9 @@
+<Solution>
+  <Project Path="src/QingzhouDock/QingzhouDock.csproj" />
+  <Project Path="tests/ConfigurationChecks/ConfigurationChecks.csproj" />
+  <Project Path="tests/DockSurfaceChecks/DockSurfaceChecks.csproj" />
+  <Project Path="tests/FolderPanelChecks/FolderPanelChecks.csproj" />
+  <Project Path="tests/ReleaseChecks/ReleaseChecks.csproj" />
+  <Project Path="tests/SettingsChecks/SettingsChecks.csproj" />
+  <Project Path="tests/ShellChecks/ShellChecks.csproj" />
+</Solution>
