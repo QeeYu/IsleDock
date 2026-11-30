@@ -277,12 +277,9 @@ internal sealed partial class DockSettingsSurface
 
     private StackPanel BuildAppearance()
     {
-        var page = PageHeader("外观与位置", "设置即时预览。保存后，重新启动也会沿用这些外观。");
-        var preview = Column();
-        preview.Children.Add(Text("外观预览", 17, heading: true));
-        var dockBand = new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(8), BorderThickness = new Thickness(1) };
-        var dockIcons = new StackPanel { Orientation = Orientation.Horizontal };
-        dockBand.Child = dockIcons;
+        var page = PageHeader("外观与位置", "调整 Dock 的图标、背景和停靠方式。");
+        var appearance = Column();
+        appearance.Children.Add(Text("Dock 外观", 17, heading: true));
         var deck = new Grid();
         deck.ColumnDefinitions.Add(new ColumnDefinition());
         deck.ColumnDefinitions.Add(new ColumnDefinition());
@@ -293,29 +290,22 @@ internal sealed partial class DockSettingsSurface
         Grid.SetColumn(secondHalf, 1);
         deck.Children.Add(firstHalf);
         deck.Children.Add(secondHalf);
+        var dockBand = new Grid();
+        var material = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1) };
+        material.SetResourceReference(Border.BackgroundProperty, "SettingsSurface");
+        material.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
+        var dockIcons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 6, 8, 6) };
+        dockBand.Children.Add(material);
+        dockBand.Children.Add(dockIcons);
         var fitted = new Viewbox { Child = dockBand, StretchDirection = StretchDirection.DownOnly,
             Margin = new Thickness(12, 6, 12, 6), HorizontalAlignment = HorizontalAlignment.Center };
         Grid.SetColumnSpan(fitted, 2);
         deck.Children.Add(fitted);
-        var background = new Border { Child = deck, CornerRadius = new CornerRadius(4), BorderThickness = new Thickness(1), ClipToBounds = true };
+        var background = new Border { Child = deck, CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1),
+            ClipToBounds = true, Margin = new Thickness(0, 10, 0, 10) };
         background.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
-        var dockLabel = Text("Dock", 13, heading: true);
-        var panelLabel = Text("文件夹面板", 13, heading: true);
-        var opacityLabel = Text("", 12, muted: true);
-        var caption = new DockPanel { Margin = new Thickness(0, 8, 0, 4) };
-        DockPanel.SetDock(opacityLabel, System.Windows.Controls.Dock.Right);
-        caption.Children.Add(opacityLabel);
-        caption.Children.Add(dockLabel);
-        preview.Children.Add(caption);
-        preview.Children.Add(background);
-        panelLabel.Margin = new Thickness(0, 8, 0, 4);
-        preview.Children.Add(panelLabel);
-        var panelBand = new StackPanel { Orientation = Orientation.Horizontal };
-        var panelShell = new Border { Child = panelBand, CornerRadius = new CornerRadius(4), Padding = new Thickness(8, 5, 8, 5),
-            BorderThickness = new Thickness(1), HorizontalAlignment = HorizontalAlignment.Left };
-        panelShell.SetResourceReference(Border.BackgroundProperty, "SettingsHover");
-        panelShell.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
-        preview.Children.Add(panelShell);
+        AutomationProperties.SetName(background, "Dock 外观预览");
+        appearance.Children.Add(background);
 
         pageIcons = new CancellationTokenSource();
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
@@ -327,60 +317,44 @@ internal sealed partial class DockSettingsSurface
             new(DockSourceKind.KnownLocation, KnownLocation: DockKnownLocation.ThisPc), new(DockLaunchKind.KnownLocation, KnownLocation: DockKnownLocation.ThisPc));
         Grid[] dockGraphics = [ItemGraphic(application, pageIcons.Token, 96), ItemGraphic(folder, pageIcons.Token, 96),
             ItemGraphic(computer, pageIcons.Token, 96)];
-        Grid[] panelGraphics = [ItemGraphic(folder, pageIcons.Token, 96), ItemGraphic(application, pageIcons.Token, 96)];
         foreach (Grid graphic in dockGraphics) dockIcons.Children.Add(graphic);
-        foreach (Grid graphic in panelGraphics) panelBand.Children.Add(graphic);
         void UpdatePreview()
         {
-            Brush Paint(string key)
+            material.Opacity = SystemParameters.HighContrast ? 1 : draft.Layout.BackgroundOpacity;
+            foreach (Grid graphic in dockGraphics)
             {
-                var paint = ((Brush)Resources[key]).Clone();
-                paint.Opacity = SystemParameters.HighContrast ? 1 : draft.Layout.BackgroundOpacity;
-                return paint;
+                ResizePreviewIcon(graphic, draft.Layout.IconSize);
+                graphic.Margin = new Thickness(draft.Layout.IconSpacing / 2, 0, draft.Layout.IconSpacing / 2, 0);
             }
-            dockBand.Background = Paint("SettingsSurface");
-            dockBand.BorderBrush = Paint("SettingsBorder");
-            opacityLabel.Text = $"背景 {draft.Layout.BackgroundOpacity:P0}";
-            void Resize(Grid graphic, double size, double gap)
-            {
-                graphic.Width = graphic.Height = size;
-                graphic.Margin = new Thickness(gap, 0, gap, 0);
-                ((TextBlock)graphic.Children[0]).FontSize = size * .78;
-            }
-            foreach (Grid graphic in dockGraphics) Resize(graphic, draft.Layout.IconSize, draft.Layout.IconSpacing / 2);
-            foreach (Grid graphic in panelGraphics) Resize(graphic, draft.Layout.FolderPanelIconSize, 4);
         }
         void Change(Func<DockLayout, DockLayout> apply)
         {
             if (Stage(draft with { Layout = apply(draft.Layout) })) UpdatePreview();
         }
         UpdatePreview();
-        page.Children.Add(Card(preview));
-        var shapes = Column();
-        shapes.Children.Add(Range("Dock 图标大小", 12, Math.Max(96, Math.Ceiling(draft.Layout.IconSize)), draft.Layout.IconSize, "DIP",
+        appearance.Children.Add(Range("Dock 图标大小", 12, Math.Max(96, Math.Ceiling(draft.Layout.IconSize)), draft.Layout.IconSize, "DIP",
             value => Change(layout => layout with { IconSize = value })));
-        shapes.Children.Add(Range("Dock 图标间距", 0, Math.Max(48, Math.Ceiling(draft.Layout.IconSpacing)), draft.Layout.IconSpacing, "DIP",
+        appearance.Children.Add(Range("Dock 图标间距", 0, Math.Max(48, Math.Ceiling(draft.Layout.IconSpacing)), draft.Layout.IconSpacing, "DIP",
             value => Change(layout => layout with { IconSpacing = value })));
-        shapes.Children.Add(Range("Dock 背景不透明度", 0, 100, draft.Layout.BackgroundOpacity * 100, "%",
+        appearance.Children.Add(Range("Dock 背景不透明度", 0, 100, draft.Layout.BackgroundOpacity * 100, "%",
             value => Change(layout => layout with { BackgroundOpacity = value / 100 })));
-        shapes.Children.Add(Range("悬停放大", 100, 200, draft.Layout.Magnification * 100, "%",
+        appearance.Children.Add(Range("悬停放大", 100, 200, draft.Layout.Magnification * 100, "%",
             value => Change(layout => layout with { Magnification = value / 100 })));
-        page.Children.Add(Card(shapes));
+        appearance.Children.Add(ControlRow("主题", Options("主题", new[] { new Option<DockTheme>(DockTheme.System, "跟随系统"), new(DockTheme.Light, "浅色"), new(DockTheme.Dark, "深色") },
+            draft.Layout.Theme, value => Change(layout => layout with { Theme = value }))));
+        page.Children.Add(Card(appearance));
 
         var placement = Column();
-        placement.Children.Add(Text("主题"));
-        placement.Children.Add(Options("主题", new[] { new Option<DockTheme>(DockTheme.System, "跟随系统"), new(DockTheme.Light, "浅色"), new(DockTheme.Dark, "深色") },
-            draft.Layout.Theme, value => Change(layout => layout with { Theme = value })));
-        placement.Children.Add(Text("停靠边缘"));
-        placement.Children.Add(Options("停靠边缘", new[] { new Option<DockEdge>(DockEdge.Bottom, "底部"), new(DockEdge.Top, "顶部"), new(DockEdge.Left, "左侧"), new(DockEdge.Right, "右侧") },
-            draft.Layout.Edge, value => Change(layout => layout with { Edge = value })));
-        placement.Children.Add(Text("显示器"));
+        placement.Children.Add(Text("停靠与显示器", 17, heading: true));
+        placement.Children.Add(ControlRow("停靠边缘", Options("停靠边缘", new[] { new Option<DockEdge>(DockEdge.Bottom, "底部"), new(DockEdge.Top, "顶部"), new(DockEdge.Left, "左侧"), new(DockEdge.Right, "右侧") },
+            draft.Layout.Edge, value => Change(layout => layout with { Edge = value }))));
         var displays = new List<Option<string?>> { new(null, "主显示器") };
         displays.AddRange(Forms.Screen.AllScreens.Select((screen, index) => new Option<string?>(screen.DeviceName,
             $"显示器 {index + 1} · {screen.Bounds.Width} × {screen.Bounds.Height}")));
         if (draft.Layout.MonitorId is { } monitor && displays.All(display => display.Value != monitor))
             displays.Add(new Option<string?>(monitor, "先前选择的显示器（未连接）"));
-        placement.Children.Add(Options("显示器", displays, draft.Layout.MonitorId, value => Change(layout => layout with { MonitorId = value })));
+        placement.Children.Add(ControlRow("显示器", Options("显示器", displays, draft.Layout.MonitorId,
+            value => Change(layout => layout with { MonitorId = value }))));
         placement.Children.Add(Check("锁定在当前位置", draft.Layout.PositionLocked,
             value => Change(layout => layout with { PositionLocked = value })));
         placement.Children.Add(Range("沿边位置", 0, 100, draft.Layout.AnchorFraction * 100, "%",
@@ -416,12 +390,63 @@ internal sealed partial class DockSettingsSurface
     {
         var page = PageHeader("文件夹面板", "调整目录内容的呈现和打开方式。");
         var icons = Column();
+        icons.Children.Add(Text("图标与间距", 17, heading: true));
+        var panelIcons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+        var preview = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6),
+            Margin = new Thickness(0, 10, 0, 10), Padding = new Thickness(6),
+            Child = new Viewbox { Child = panelIcons, StretchDirection = StretchDirection.DownOnly } };
+        preview.SetResourceReference(Border.BackgroundProperty, "SettingsHover");
+        preview.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
+        AutomationProperties.SetName(preview, "文件夹面板外观预览");
+        icons.Children.Add(preview);
+
+        pageIcons = new CancellationTokenSource();
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var samples = new[]
+        {
+            (Name: "工具", Kind: DockItemKind.Folder, Path: Path.Combine(windows, "System32")),
+            (Name: "资源管理器", Kind: DockItemKind.Application, Path: Path.Combine(windows, "explorer.exe")),
+            (Name: "配置文件", Kind: DockItemKind.Document, Path: Path.Combine(windows, "win.ini"))
+        };
+        var tiles = new List<(StackPanel Tile, Grid Icon)>();
+        foreach (var sample in samples)
+        {
+            var item = new DockItem(Guid.NewGuid(), sample.Name, sample.Kind, new(DockSourceKind.FileSystem, sample.Path),
+                new(DockLaunchKind.ShellItem));
+            var graphic = ItemGraphic(item, pageIcons.Token, 96);
+            graphic.Margin = new Thickness(0, 0, 0, 4);
+            graphic.HorizontalAlignment = HorizontalAlignment.Center;
+            var tile = Column();
+            var label = Text(sample.Name, 12);
+            label.TextAlignment = TextAlignment.Center;
+            tile.Children.Add(graphic);
+            tile.Children.Add(label);
+            panelIcons.Children.Add(tile);
+            tiles.Add((tile, graphic));
+        }
+        void UpdatePreview()
+        {
+            var size = draft.Layout.FolderPanelIconSize;
+            var gap = draft.Layout.FolderPanelIconSpacing / 2;
+            foreach (var (tile, graphic) in tiles)
+            {
+                ResizePreviewIcon(graphic, size);
+                tile.Width = Math.Max(56, size + 40);
+                tile.Margin = new Thickness(gap, 0, gap, 0);
+            }
+        }
+        void ChangeLayout(Func<DockLayout, DockLayout> apply)
+        {
+            if (Stage(draft with { Layout = apply(draft.Layout) })) UpdatePreview();
+        }
+        UpdatePreview();
         icons.Children.Add(Range("面板图标大小", 12, 96, draft.Layout.FolderPanelIconSize, "DIP",
-            value => Stage(draft with { Layout = draft.Layout with { FolderPanelIconSize = value } })));
+            value => ChangeLayout(layout => layout with { FolderPanelIconSize = value })));
         icons.Children.Add(Range("面板图标间距", 0, 24, draft.Layout.FolderPanelIconSpacing, "DIP",
-            value => Stage(draft with { Layout = draft.Layout with { FolderPanelIconSpacing = value } })));
+            value => ChangeLayout(layout => layout with { FolderPanelIconSpacing = value })));
         page.Children.Add(Card(icons));
         var timing = Column();
+        timing.Children.Add(Text("悬停与收起", 17, heading: true));
         void Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
         timing.Children.Add(Check("悬停预览顶层文件夹", draft.Behavior.HoverFolderPreview,
             value => Change(use => use with { HoverFolderPreview = value })));
@@ -431,6 +456,12 @@ internal sealed partial class DockSettingsSurface
             value => Change(use => use with { FolderLeaveDelayMs = (int)value })));
         page.Children.Add(Card(timing));
         return page;
+    }
+
+    private static void ResizePreviewIcon(Grid graphic, double size)
+    {
+        graphic.Width = graphic.Height = size;
+        ((TextBlock)graphic.Children[0]).FontSize = size * .78;
     }
 
     private StackPanel BuildGeneral()
@@ -506,19 +537,35 @@ internal sealed partial class DockSettingsSurface
 
     private static FrameworkElement Range(string label, double min, double max, double value, string unit, Action<double> changed)
     {
-        var row = new DockPanel { Margin = new Thickness(0, 2, 0, 6) };
-        var info = new DockPanel { Width = 208, Margin = new Thickness(0, 0, 10, 0) };
-        string Format(double current) => $"{current:0} {unit}";
+        string Format(double current) => unit == "%" ? $"{current:0}%" : $"{current:0} {unit}";
         var count = Text(Format(value), 13, muted: true);
-        DockPanel.SetDock(count, System.Windows.Controls.Dock.Right);
-        info.Children.Add(count);
-        info.Children.Add(Text(label));
-        row.Children.Add(info);
         var input = new Slider { Minimum = min, Maximum = max, TickFrequency = 1, IsSnapToTickEnabled = true, Value = value,
             VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(input, label);
         input.ValueChanged += (_, e) => { count.Text = Format(e.NewValue); changed(e.NewValue); };
+        return ControlRow(label, input, count);
+    }
+
+    private static Grid ControlRow(string label, FrameworkElement input, TextBlock? value = null)
+    {
+        var row = new Grid { MinHeight = 32, Margin = new Thickness(0, 3, 0, 0) };
+        row.ColumnDefinitions.Add(new() { Width = new GridLength(166) });
+        row.ColumnDefinitions.Add(new());
+        var caption = Text(label);
+        caption.VerticalAlignment = VerticalAlignment.Center;
+        caption.Margin = new Thickness(0, 0, 12, 0);
+        row.Children.Add(caption);
+        input.Margin = new Thickness(0);
+        Grid.SetColumn(input, 1);
         row.Children.Add(input);
+        if (value is not null)
+        {
+            row.ColumnDefinitions.Add(new() { Width = new GridLength(72) });
+            value.HorizontalAlignment = HorizontalAlignment.Right;
+            value.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(value, 2);
+            row.Children.Add(value);
+        }
         return row;
     }
 

@@ -217,7 +217,8 @@ internal sealed partial class DockWindow : Window, IDockSurface
             lastPlacement = null;
         }
 
-        if (!alreadyHosted || lastPlacement != placement || !DockWindows.IsWindowVisible(nativeWindow))
+        if (!alreadyHosted || lastPlacement != placement || !DockWindows.IsWindowVisible(nativeWindow) ||
+            !DesktopWindowLayer.IsAtDesktopOrder(nativeWindow))
         {
             if (!DesktopWindowLayer.TryPosition(nativeWindow, placement))
             {
@@ -243,13 +244,14 @@ internal sealed partial class DockWindow : Window, IDockSurface
     }
 
     internal bool WantsDesktopDisplay => wantsVisible;
+    internal ScreenPixelRect? CurrentBounds => IsVisible ? lastPlacement : null;
 
     internal bool NativeWindowWasDestroyed => closed || nativeWindow != 0 && !DesktopWindowLayer.IsAlive(nativeWindow);
 
     internal void RefreshDesktopPlacement(bool force = false)
     {
-        if (wantsVisible && (force || !DesktopWindowLayer.IsAttached(nativeWindow) ||
-            IsVisible && !DockWindows.IsWindowVisible(nativeWindow)))
+        if (wantsVisible && (force || !IsVisible || !DesktopWindowLayer.IsAttached(nativeWindow) ||
+            !DockWindows.IsWindowVisible(nativeWindow) || !DesktopWindowLayer.IsAtDesktopOrder(nativeWindow)))
             RefreshDisplay();
     }
 

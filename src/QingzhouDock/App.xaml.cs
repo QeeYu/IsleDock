@@ -103,7 +103,7 @@ public partial class App : Application
             FontFamily = new System.Windows.Media.FontFamily("Segoe UI Variable, Microsoft YaHei UI, Segoe UI"),
             MinWidth = 172
         };
-        AddTrayItem("TrayShow", "\uE80F", ShowDock);
+        AddTrayItem("TrayShow", "\uE80F", LocateDock);
         AddTrayItem("TraySettings", "\uE713", ShowSettings);
         trayMenu.Items.Add(new Separator());
         AddTrayItem("TrayExit", "\uE8BB", () => Dispatcher.BeginInvoke(() => Shutdown()));
@@ -121,7 +121,7 @@ public partial class App : Application
             if (args.Button == Forms.MouseButtons.Right)
                 Dispatcher.BeginInvoke(() => { if (trayMenu is not null) trayMenu.IsOpen = true; });
         };
-        tray.DoubleClick += (_, _) => ShowDock();
+        tray.DoubleClick += (_, _) => LocateDock();
     }
 
     private void AddTrayItem(string label, string icon, Action invoke)
@@ -141,6 +141,30 @@ public partial class App : Application
     }
 
     private void ShowDock() => dock?.Show();
+
+    private void LocateDock()
+    {
+        ShowDock();
+        if (dock?.CurrentBounds is not { } placement || configuration is null)
+        {
+            Notify("桌面栏当前无法显示。请退出全屏，再试一次。");
+            return;
+        }
+
+        var center = new System.Drawing.Point((placement.Left + placement.Right) / 2,
+            (placement.Top + placement.Bottom) / 2);
+        var screen = Forms.Screen.FromPoint(center);
+        var index = Array.FindIndex(Forms.Screen.AllScreens, item => item.DeviceName == screen.DeviceName);
+        string display = screen.Primary ? "主显示器" : index >= 0 ? $"显示器 {index + 1}" : "当前显示器";
+        string edge = configuration.Effective.Layout.Edge switch
+        {
+            DockEdge.Top => "顶部",
+            DockEdge.Left => "左侧",
+            DockEdge.Right => "右侧",
+            _ => "底部"
+        };
+        Notify($"桌面栏位于{display}{edge}。按 Win+D 回到桌面即可查看。");
+    }
 
     private void ApplyTheme()
     {

@@ -24,6 +24,7 @@ public interface IFolderPanel : IDisposable
 public interface IDockSurface : IDisposable
 {
     void Show();
+    ScreenPixelRect? CurrentBounds => null;
     bool TryActivate(Guid itemId) => false;
     bool TryGetAnchor(Guid itemId, out DockAnchor? anchor);
 }

@@ -380,10 +380,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         window.Search.Text = level.Filter;
         settingSearch = false;
         if (Reposition())
-        {
             RestoreScroll(level, level.Scroll);
-            PresentLevel(level);
-        }
     }
 
     private bool Reposition()
@@ -394,9 +391,11 @@ internal sealed class DockFolderPanel : IFolderPanel
         var searchVisible = level.SearchRequested || level.Filter.Length > 0 ||
             (level.HasPublishedItems && level.Entries.Count > PersistentSearchThreshold);
         window!.SetSearchVisible(searchVisible);
+        PresentLevel(level, refreshPlacement: false);
         var calculated = FolderPanelPlacement.Calculate(request.Anchor, area, scale,
             level.HasPublishedItems ? level.Entries.Count : 0, level.IsList, configuredIconSize,
-            sidePane: parentPane is not null, searchVisible: searchVisible, preferredSpacing: configuredItemSpacing);
+            sidePane: parentPane is not null, searchVisible: searchVisible, preferredSpacing: configuredItemSpacing,
+            statusVisible: window.IsStatusVisible);
         window!.Viewport.SetModel(level.Matches, calculated, level.IsList, readGeneration, level.Selection);
         if (placement != calculated)
         {
@@ -548,7 +547,6 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (!Reposition())
             return;
         RestoreScroll(level, anchor);
-        PresentLevel(level);
         if (level.RestoreFocusAfterRead)
         {
             level.RestoreFocusAfterRead = false;
@@ -566,18 +564,17 @@ internal sealed class DockFolderPanel : IFolderPanel
         }
     }
 
-    private void PresentLevel(Level level)
+    private void PresentLevel(Level level, bool refreshPlacement = true)
     {
-        var loading = level.Status == DirectoryBatchStatus.Items;
         var failure = level.Status is DirectoryBatchStatus.Missing or DirectoryBatchStatus.AccessDenied or
             DirectoryBatchStatus.Unavailable or DirectoryBatchStatus.Failed;
-        var statusText = level.Notice ?? (loading ? $"已读取 {level.Entries.Count:N0} 项" :
-            level.Filter.Length > 0 ? $"{level.Matches.Count:N0} / {level.Entries.Count:N0} 项" : $"{level.Entries.Count:N0} 项");
-        if (failure && level.Matches.Count > 0)
-            statusText = $"读取中断 · 已读取 {level.Entries.Count:N0} 项";
+        var statusText = level.Notice ?? (level.Matches.Count == 0 ? null :
+            failure ? $"读取中断 · 已读取 {level.Entries.Count:N0} 项" :
+            level.Filter.Length > 0 ? $"{level.Matches.Count:N0} / {level.Entries.Count:N0} 项" : null);
         var emptyText = level.Matches.Count > 0 ? null : level.Status switch
         {
             DirectoryBatchStatus.Items when level.Filter.Length > 0 => "仍在查找…",
+            DirectoryBatchStatus.Items when level.Entries.Count > 0 => $"正在读取文件夹…\n已读取 {level.Entries.Count:N0} 项",
             DirectoryBatchStatus.Items => "正在读取文件夹…",
             DirectoryBatchStatus.Completed when level.Filter.Length > 0 => "没有匹配的项目",
             DirectoryBatchStatus.Completed => "此文件夹为空",
@@ -587,7 +584,14 @@ internal sealed class DockFolderPanel : IFolderPanel
             DirectoryBatchStatus.Canceled => "已取消读取",
             _ => "无法读取此文件夹"
         };
-        window!.Present(statusText, emptyText, failure && level.Matches.Count == 0);
+        var statusWasVisible = window!.IsStatusVisible;
+        window.Present(statusText, emptyText, failure && level.Matches.Count == 0);
+        if (refreshPlacement && statusWasVisible != window.IsStatusVisible)
+        {
+            var scroll = window.Viewport.ReadAnchor();
+            if (Reposition())
+                RestoreScroll(level, scroll);
+        }
     }
 
     private void ShowNavigationNotice(string notice)
@@ -612,7 +616,6 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (!Reposition())
             return;
         window.Viewport.ScrollToTop();
-        PresentLevel(level);
     }
 
     private void ShowSearch(bool selectAll)

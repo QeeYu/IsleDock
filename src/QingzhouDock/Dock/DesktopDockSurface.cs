@@ -47,6 +47,7 @@ internal sealed class DesktopDockSurface : IDockSurface
     }
 
     public bool TryGetAnchor(Guid itemId, out DockAnchor? anchor) => Window.TryGetAnchor(itemId, out anchor);
+    public ScreenPixelRect? CurrentBounds => Window.CurrentBounds;
 
     private void CheckDesktop(object? sender, EventArgs e)
     {

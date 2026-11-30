@@ -87,13 +87,23 @@ internal static class Program
             "manual save reopens with the same source");
 
         Go(window, 1);
+        _ = Find<Border>(window, border => AutomationProperties.GetName(border) == "Dock 外观预览");
+        Check(Children(window).OfType<Border>().All(border => AutomationProperties.GetName(border) != "文件夹面板外观预览"),
+            "the appearance page shows only the Dock preview");
         SliderAt(window, "Dock 图标大小").Value = 61;
         SliderAt(window, "Dock 背景不透明度").Value = 0;
         SliderAt(window, "Dock 图标间距").Value = 16;
         ComboAt(window, "主题").SelectedIndex = 2;
         Go(window, 3);
+        var folderPreview = Find<Border>(window, border => AutomationProperties.GetName(border) == "文件夹面板外观预览");
+        var sampleTiles = Children(folderPreview).OfType<StackPanel>().Where(panel => panel.Orientation == Orientation.Vertical).ToArray();
+        var initialTileWidth = sampleTiles[0].Width;
+        var initialTileGap = sampleTiles[0].Margin.Left;
         SliderAt(window, "面板图标大小").Value = 58;
         SliderAt(window, "面板图标间距").Value = 13;
+        Check(sampleTiles.Length == 3 && sampleTiles.All(tile => tile.Width > initialTileWidth && tile.Margin.Left > initialTileGap),
+            "the folder samples update size and spacing in place");
+        Capture(window, Path.Combine(run, "03-folder-dark.png"));
         Go(window, 1);
         Check(session.Effective.Layout is { Theme: DockTheme.Dark, IconSize: 61, IconSpacing: 16, FolderPanelIconSize: 58, FolderPanelIconSpacing: 13, BackgroundOpacity: 0 },
             "appearance stages dark theme, both sizes, spacing, and zero opacity");

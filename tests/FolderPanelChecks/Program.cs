@@ -118,6 +118,15 @@ internal static class Program
             Require(observed.Count == scene.Count && observed.Matches == scene.Count && !observed.IsList, "matrix read count and grid");
             Require(observed.PeakContainers <= observed.VisibleCapacity + maximum.Columns * 3, "controls limited to the visible and prefetch rows");
             var window = WindowsPanel();
+            if (scene.Count is 1 or 2)
+            {
+                Require(!window.IsStatusVisible && !window.IsSearchVisible && window.Viewport.ScrollableHeight <= 1 &&
+                    window.Height - window.Viewport.ViewportHeight < 51, "one or two items fit without a reserved status or search row");
+                window.Search.Text = "Sample";
+                Require(window.IsStatusVisible && window.IsSearchVisible, "filtering still shows its count");
+                window.Search.Clear();
+                Require(!window.IsStatusVisible && !window.IsSearchVisible, "clearing the filter restores compact layout");
+            }
             if (scene.Label == "exact")
                 Require(window.Viewport.ScrollableHeight <= 1, "one screen fits without a scrollbar");
             if (scene.Label == "plus_one")
@@ -216,8 +225,11 @@ internal static class Program
             Require(navigation.VisibleSidePane is null && navigation.State.IsOpen && navigation.Bounds == parentBounds,
                 "Esc closes the first child and leaves the stationary parent visible");
             await UntilAsync(() => navigation.Observe().ScrollOffset > 0);
-            Require(navigation.Observe().Filter == "Sample" && navigation.Observe().ScrollAnchor == original.ScrollAnchor &&
-                navigation.Observe().Selection == ShellIdentity.FromPath(paths[0]).StableId, "back restores filter, scroll anchor and selected child");
+            var returned = navigation.Observe();
+            var childSelected = returned.Selection == ShellIdentity.FromPath(paths[0]).StableId;
+            Require(returned.Filter == "Sample" && returned.ScrollAnchor == original.ScrollAnchor && childSelected,
+                $"back restores filter, scroll anchor and selected child (filter: {returned.Filter}, " +
+                $"offset: {original.ScrollOffset:G} → {returned.ScrollOffset:G}, child selected: {childSelected})");
             navigation.Escape();
             navigation.Escape();
             Require(!navigation.State.IsOpen, "Esc closes the root after clearing its filter");
@@ -340,12 +352,13 @@ internal static class Program
         Require(panel.State.IsOpen, "Explorer desktop host accepts the real folder window");
         await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
         var window = WindowsPanel();
-        Require(DesktopWindowLayer.IsAttached(window.Handle) && !window.Topmost, "real popup is attached to the desktop and is not topmost");
+        Require(DesktopWindowLayer.IsAttached(window.Handle) && DesktopWindowLayer.IsAtDesktopOrder(window.Handle) && !window.Topmost,
+            "real popup is attached to the desktop in desktop Z-order");
         panel.Invoke(Entry(previewChild, DockItemKind.Folder), keepOpen: false);
         await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed);
         var windowChild = WindowsPanel(child: true);
-        Require(DesktopWindowLayer.IsAttached(windowChild.Handle) && !windowChild.Topmost &&
-            GetAncestor(windowChild.Handle, 1) == GetAncestor(window.Handle, 1), "side pane and parent use the same desktop host");
+        Require(DesktopWindowLayer.IsAttached(windowChild.Handle) && DesktopWindowLayer.IsAtDesktopOrder(windowChild.Handle) && !windowChild.Topmost &&
+            DesktopWindowLayer.IsAtDesktopOrder(window.Handle), "side pane and parent stay together in desktop Z-order");
         var tile = windowChild.Viewport.MenuPointFor(0)!.Value;
         var cover = new Window
         {
@@ -363,7 +376,7 @@ internal static class Program
         finally { cover.Close(); }
         panel.Close(1);
         Require(!window.IsVisible && !windowChild.IsVisible && !panel.State.IsOpen, "close cleans up both desktop surfaces");
-        Console.WriteLine("Shared parent/side desktop attachment, normal-window occlusion and cleanup: PASS.");
+        Console.WriteLine("Parent/side desktop Z-order, normal-window occlusion and cleanup: PASS.");
     }
 
     private static async Task VerifyResizingAsync(ConfigurationSession configuration, DockFolderPanel panel, bool list)
@@ -598,6 +611,12 @@ internal static class Program
             "side pane opens to the right when wide enough");
         Require(FolderPanelPlacement.Calculate(nearRight, wide, 1, 12, list: false, sidePane: true).Bounds.Right < nearRight.Bounds.Left,
             "side pane flips left near the right edge");
+        var leftHasMoreRoom = nearLeft with { Bounds = new(625, 300, 990, 600) };
+        foreach (var count in new[] { 1, 2, 30 })
+        {
+            var side = FolderPanelPlacement.Calculate(leftHasMoreRoom, wide, 1, count, list: false, sidePane: true);
+            Require(side.Bounds.Right < leftHasMoreRoom.Bounds.Left, "side pane keeps the roomier side as content changes");
+        }
         var narrow = new ScreenPixelRect(0, 0, 440, 820);
         var centered = nearLeft with { Bounds = new(48, 440, 392, 710) };
         Require(!FolderPanelPlacement.CanOpenBeside(centered.Bounds, narrow, 1), "narrow view requests in-place navigation");

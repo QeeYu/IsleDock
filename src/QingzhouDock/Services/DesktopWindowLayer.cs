@@ -3,7 +3,8 @@ using System.Text;
 
 namespace QingzhouDock.Services;
 
-// Dock surfaces are children next to Explorer's desktop icon view. Their z-order stays inside the desktop.
+// Explorer can use a compositor-only desktop host. Place WPF layered surfaces just above
+// that host as nonactivating tool windows so Win32 hit-testing and DWM rendering agree.
 public static class DesktopWindowLayer
 {
     private const int Style = -16;
@@ -13,6 +14,7 @@ public static class DesktopWindowLayer
     private const int Topmost = 0x00000008;
     private const int ToolWindow = 0x00000080;
     private const int AppWindow = 0x00040000;
+    private const int NoRedirectionBitmap = 0x00200000;
     private const uint NoSize = 0x0001;
     private const uint NoMove = 0x0002;
     private const uint NoZOrder = 0x0004;
@@ -20,8 +22,11 @@ public static class DesktopWindowLayer
     private const uint FrameChanged = 0x0020;
     private const uint ShowWindow = 0x0040;
     private const uint HideWindow = 0x0080;
+    private const uint NoOwnerZOrder = 0x0200;
     private const uint Parent = 1;
     private const uint Root = 2;
+    private const uint PreviousWindow = 3;
+    private const string DesktopSurfaceProperty = "QingzhouDock.DesktopSurface";
     private static nint shell;
     private static nint desktopHost;
 
@@ -30,6 +35,9 @@ public static class DesktopWindowLayer
         var host = FindDesktopHost();
         if (host == 0 || !IsAlive(window))
             return false;
+
+        if (UsesSiblingPlacement(host))
+            return AttachSibling(window, host);
 
         if (GetAncestor(window, Parent) == host && (GetWindowLongPtr(window, Style) & Child) != 0)
             return true;
@@ -47,23 +55,61 @@ public static class DesktopWindowLayer
         }
 
         // Insert above the desktop icon view, inside this parent only.
+        RemovePropW(window, DesktopSurfaceProperty);
         return SetWindowPos(window, 0, 0, 0, 0, 0, NoMove | NoSize | NoActivate | FrameChanged);
     }
 
     public static bool IsAttached(nint window) =>
         IsAlive(window) && FindDesktopHost() is var host && host != 0 &&
-        GetAncestor(window, Parent) == host && (GetWindowLongPtr(window, Style) & Child) != 0;
+        (UsesSiblingPlacement(host) ? IsDesktopSibling(window) :
+            GetAncestor(window, Parent) == host && (GetWindowLongPtr(window, Style) & Child) != 0);
+
+    public static bool IsAtDesktopOrder(nint window)
+    {
+        var host = FindDesktopHost();
+        if (host == 0 || !IsAlive(window))
+            return false;
+        if (!UsesSiblingPlacement(host))
+        {
+            if (GetAncestor(window, Parent) != host)
+                return false;
+            var view = FindWindowExW(host, 0, "SHELLDLL_DefView", null);
+            for (var previous = GetWindow(window, PreviousWindow); previous != 0; previous = GetWindow(previous, PreviousWindow))
+            {
+                if (previous == view)
+                    return false;
+            }
+            return true;
+        }
+
+        for (var previous = GetWindow(host, PreviousWindow); previous != 0; previous = GetWindow(previous, PreviousWindow))
+        {
+            if (previous == window)
+                return true;
+            if (IsWindowVisible(previous) && !IsDesktopSibling(previous))
+                return false;
+        }
+        return false;
+    }
 
     public static bool TryPosition(nint window, ScreenPixelRect physicalBounds, bool show = true)
     {
         var host = FindDesktopHost();
-        if (host == 0 || GetAncestor(window, Parent) != host)
+        if (host == 0 || !IsAlive(window))
+            return false;
+
+        bool sibling = UsesSiblingPlacement(host);
+        if (sibling ? !IsDesktopSibling(window) : GetAncestor(window, Parent) != host)
             return false;
 
         var origin = new NativePoint(physicalBounds.Left, physicalBounds.Top);
-        _ = MapWindowPoints(0, host, ref origin, 1);
-        return SetWindowPos(window, 0, origin.X, origin.Y, physicalBounds.Right - physicalBounds.Left,
-            physicalBounds.Bottom - physicalBounds.Top, NoActivate | NoZOrder | (show ? ShowWindow : 0));
+        if (!sibling)
+            _ = MapWindowPoints(0, host, ref origin, 1);
+        bool preserveOrder = IsAtDesktopOrder(window);
+        var after = sibling && !preserveOrder ? SiblingInsertionPoint(host, window) : 0;
+        return SetWindowPos(window, after, origin.X, origin.Y, physicalBounds.Right - physicalBounds.Left,
+            physicalBounds.Bottom - physicalBounds.Top,
+            NoActivate | NoOwnerZOrder | (preserveOrder ? NoZOrder : 0) | (show ? ShowWindow : 0));
     }
 
     // Focus can move between desktop controls once the desktop itself has foreground input.
@@ -71,9 +117,49 @@ public static class DesktopWindowLayer
     {
         var host = FindDesktopHost();
         var foreground = GetForegroundWindow();
-        return host != 0 && foreground != 0 &&
-            GetAncestor(foreground, Root) == GetAncestor(host, Root);
+        if (host == 0 || foreground == 0)
+            return false;
+        var root = GetAncestor(foreground, Root);
+        return root == GetAncestor(host, Root) || IsDesktopSibling(root) ||
+            (foreground == GetShellWindow() && IsWindowVisible(host));
     }
+
+    private static bool AttachSibling(nint window, nint host)
+    {
+        if (IsDesktopSibling(window))
+            return true;
+
+        var style = GetWindowLongPtr(window, Style);
+        var extended = GetWindowLongPtr(window, ExtendedStyle);
+        SetWindowPos(window, -2, 0, 0, 0, 0, NoMove | NoSize | NoActivate | HideWindow);
+        if ((style & Child) != 0)
+        {
+            _ = SetParent(window, 0);
+            SetWindowLongPtr(window, Style, (style | Popup) & ~Child);
+        }
+        SetWindowLongPtr(window, ExtendedStyle, (extended | ToolWindow) & ~(Topmost | AppWindow));
+        if (!SetPropW(window, DesktopSurfaceProperty, 1))
+            return false;
+        if (SetWindowPos(window, SiblingInsertionPoint(host, window), 0, 0, 0, 0,
+            NoMove | NoSize | NoActivate | NoOwnerZOrder | FrameChanged))
+            return true;
+        RemovePropW(window, DesktopSurfaceProperty);
+        return false;
+    }
+
+    private static nint SiblingInsertionPoint(nint host, nint window)
+    {
+        var previous = GetWindow(host, PreviousWindow);
+        if (previous == window)
+            previous = GetWindow(previous, PreviousWindow);
+        // Inserting after a topmost window would make a regular window topmost as well.
+        return previous != 0 && (GetWindowLongPtr(previous, ExtendedStyle) & Topmost) == 0 ? previous : 0;
+    }
+
+    private static bool UsesSiblingPlacement(nint host) => (GetWindowLongPtr(host, ExtendedStyle) & NoRedirectionBitmap) != 0;
+    private static bool IsDesktopSibling(nint window) =>
+        window != 0 && GetPropW(window, DesktopSurfaceProperty) != 0 &&
+        (GetWindowLongPtr(window, ExtendedStyle) & Topmost) == 0;
 
     public static bool IsAlive(nint window) => window != 0 && IsWindow(window);
 
@@ -134,6 +220,16 @@ public static class DesktopWindowLayer
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool IsWindow(nint window);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindowVisible(nint window);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetWindow(nint window, uint command);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint GetPropW(nint window, string key);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool SetPropW(nint window, string key, nint value);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint RemovePropW(nint window, string key);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool EnumWindows(EnumWindowsCallback callback, nint data);

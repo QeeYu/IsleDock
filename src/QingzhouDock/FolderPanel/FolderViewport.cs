@@ -354,7 +354,7 @@ internal sealed class FolderTile : Button
     {
         list = listMode;
         iconSize = logicalSize;
-        Padding = new Thickness(5, listMode ? 5 : 2, 5, listMode ? 5 : 2);
+        Padding = new Thickness(5, listMode ? 4 : 2, 5, listMode ? 4 : 2);
         content.ColumnDefinitions.Clear();
         content.RowDefinitions.Clear();
         imageHost.Width = logicalSize;

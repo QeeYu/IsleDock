@@ -26,16 +26,19 @@ internal sealed partial class FolderPanelWindow : Window
     private const string PressColor = "FolderPanelPressed";
     private const string AccentColor = "FolderPanelAccent";
 
-    private readonly Grid titleHost = new() { VerticalAlignment = VerticalAlignment.Center, ClipToBounds = true };
-    private readonly TextBlock status = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis };
-    private readonly TextBlock empty = new() { FontSize = 13, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
+    private readonly Grid titleHost = new() { ClipToBounds = true };
+    private readonly TextBlock status = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis,
+        VerticalAlignment = VerticalAlignment.Center, Margin = new(3, 0, 3, 0) };
+    private readonly TextBlock empty = new() { FontSize = 12, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock placeholder = new() { Text = "筛选当前文件夹", IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Center };
     private readonly Button retry;
     private readonly Button back;
     private readonly Button openExplorer;
     private readonly Button openSearch;
     private readonly RowDefinition searchRow = new() { Height = new GridLength(0) };
-    private readonly Border surface = new() { CornerRadius = new(8), BorderThickness = new(1), Padding = new(12, 7, 12, 7), Margin = new(5) };
+    private readonly RowDefinition statusRow = new() { Height = new GridLength(0) };
+    private readonly Border surface = new() { CornerRadius = new(8), BorderThickness = new(FolderPanelPlacement.FrameBorder),
+        Padding = new(FolderPanelPlacement.FramePadding), Margin = new(FolderPanelPlacement.FrameMargin) };
     private readonly TextBlock hintText = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Border hint = new() { CornerRadius = new(8), BorderThickness = new(1), Padding = new(8, 5, 8, 5),
         VerticalAlignment = VerticalAlignment.Bottom, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
@@ -44,6 +47,8 @@ internal sealed partial class FolderPanelWindow : Window
     private readonly DispatcherTimer hintDelay = new() { Interval = TimeSpan.FromMilliseconds(550) };
     private Border? searchField;
     private AnimationClock? openingClock;
+    private bool attachedToDesktop;
+    private bool heldOnDesktop;
 
     internal FolderPanelWindow(IShellIconService icons)
     {
@@ -72,6 +77,8 @@ internal sealed partial class FolderPanelWindow : Window
         AutomationProperties.SetName(Search, "筛选当前文件夹");
         placeholder.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
         status.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
+        status.MouseEnter += (_, _) => ScheduleHint(status.Text);
+        status.MouseLeave += (_, _) => ScheduleHint(null);
 
         back = ToolbarButton("\uE72B", "返回上一级", 29);
         back.Click += (_, _) => BackRequested?.Invoke();
@@ -102,6 +109,7 @@ internal sealed partial class FolderPanelWindow : Window
     internal FolderViewport Viewport { get; }
     internal TextBox Search { get; }
     internal bool IsSearchVisible => searchRow.Height.Value > 0;
+    internal bool IsStatusVisible => statusRow.Height.Value > 0;
     internal bool IsOpeningAnimated => openingClock is not null;
     internal void FocusSearchEntry() => (IsSearchVisible ? (Control)Search : openSearch).Focus();
     internal nint Handle => new WindowInteropHelper(this).Handle;
@@ -133,6 +141,7 @@ internal sealed partial class FolderPanelWindow : Window
 
     internal bool MoveTo(FolderPanelPlacement placement, bool attachToDesktop)
     {
+        attachedToDesktop = attachToDesktop;
         Width = placement.Width;
         Height = placement.Height;
         new WindowInteropHelper(this).EnsureHandle();
@@ -146,12 +155,34 @@ internal sealed partial class FolderPanelWindow : Window
     {
         if (Handle == 0)
             return false;
-        PanelNative.SetNoActivate(Handle, !held);
+        attachedToDesktop = attachToDesktop;
+        heldOnDesktop = held && attachToDesktop;
+        var canActivate = held && (!attachToDesktop || DesktopWindowLayer.HasDesktopForeground());
+        PanelNative.SetNoActivate(Handle, !canActivate);
         if (!held || !IsVisible)
             return false;
         if (!attachToDesktop)
             return Activate();
-        return DesktopWindowLayer.HasDesktopForeground() && PanelNative.Focus(Handle);
+        return canActivate && PanelNative.Focus(Handle);
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        HwndSource.FromHwnd(Handle)?.AddHook(WindowMessage);
+    }
+
+    private nint WindowMessage(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
+    {
+        const int mouseActivate = 0x0021;
+        const int noActivate = 3;
+        if (message != mouseActivate || !attachedToDesktop)
+            return 0;
+
+        var canActivate = heldOnDesktop && DesktopWindowLayer.HasDesktopForeground();
+        PanelNative.SetNoActivate(hwnd, !canActivate);
+        handled = !canActivate;
+        return handled ? noActivate : 0;
     }
 
     internal void CloseBreadcrumbMenu()
@@ -171,7 +202,7 @@ internal sealed partial class FolderPanelWindow : Window
         titleHost.Children.Clear();
         var title = frames[^1];
         var label = PathLabel(title);
-        label.FontSize = 16;
+        label.FontSize = 14;
         label.FontWeight = FontWeights.SemiBold;
         label.Margin = new Thickness(3, 0, 0, 0);
         if (frames.Count == 1)
@@ -181,7 +212,8 @@ internal sealed partial class FolderPanelWindow : Window
         }
 
         var pathSelector = new DockPanel();
-        var chevron = new TextBlock { Text = "⌄", Margin = new Thickness(4, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        var chevron = new TextBlock { Text = "⌄", FontSize = 11, Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center };
         DockPanel.SetDock(chevron, WpfDock.Right);
         pathSelector.Children.Add(chevron);
         pathSelector.Children.Add(label);
@@ -201,14 +233,16 @@ internal sealed partial class FolderPanelWindow : Window
 
     internal void SetSearchVisible(bool visible)
     {
-        searchRow.Height = new GridLength(visible ? 32 : 0);
+        searchRow.Height = new GridLength(visible ? FolderPanelPlacement.SearchHeight : 0);
         searchField!.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         openSearch.Visibility = visible ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    internal void Present(string statusText, string? emptyText, bool showRetry)
+    internal void Present(string? statusText, string? emptyText, bool showRetry)
     {
-        status.Text = statusText;
+        status.Text = statusText ?? "";
+        status.Visibility = statusText is null ? Visibility.Collapsed : Visibility.Visible;
+        statusRow.Height = new GridLength(statusText is null ? 0 : FolderPanelPlacement.StatusHeight);
         empty.Text = emptyText ?? "";
         empty.Visibility = emptyText is null ? Visibility.Collapsed : Visibility.Visible;
         retry.Visibility = showRetry ? Visibility.Visible : Visibility.Collapsed;
@@ -233,9 +267,9 @@ internal sealed partial class FolderPanelWindow : Window
     private UIElement BuildUi()
     {
         var grid = new Grid();
-        grid.RowDefinitions.Add(new() { Height = new GridLength(30) });
+        grid.RowDefinitions.Add(new() { Height = new GridLength(FolderPanelPlacement.ToolbarHeight) });
         grid.RowDefinitions.Add(searchRow);
-        grid.RowDefinitions.Add(new() { Height = new GridLength(18) });
+        grid.RowDefinitions.Add(statusRow);
         grid.RowDefinitions.Add(new());
         surface.Child = grid;
 
@@ -253,6 +287,7 @@ internal sealed partial class FolderPanelWindow : Window
         Grid.SetRow(searchField, 1);
         grid.Children.Add(searchField);
         Grid.SetRow(status, 2);
+        status.Visibility = Visibility.Collapsed;
         grid.Children.Add(status);
         Grid.SetRow(Viewport, 3);
         grid.Children.Add(Viewport);
@@ -287,7 +322,7 @@ internal sealed partial class FolderPanelWindow : Window
             filterBorder.SetResourceReference(Border.BorderBrushProperty, Search.IsKeyboardFocusWithin ? AccentColor : BorderColor);
         var row = new DockPanel { LastChildFill = true };
         var glyph = new TextBlock { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Text = "\uE721",
-            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0), FontSize = 13 };
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0), FontSize = 11 };
         row.Children.Add(glyph);
         var clear = ToolbarButton("\uE711", "清除筛选", 23);
         clear.Visibility = Visibility.Collapsed;
@@ -341,7 +376,7 @@ internal sealed partial class FolderPanelWindow : Window
         var button = PlainButton(glyph, meaning);
         button.Width = width;
         button.FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
-        button.FontSize = 14;
+        button.FontSize = 12;
         return button;
     }
 

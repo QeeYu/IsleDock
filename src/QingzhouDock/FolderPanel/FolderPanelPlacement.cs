@@ -8,28 +8,38 @@ internal readonly record struct FolderPanelPlacement(
     ScreenPixelRect Bounds, double Width, double Height, double Scale, int Columns, double RowHeight,
     double TileWidth, double IconSize, double ItemSpacing)
 {
-    internal const double ChromeHeight = 106;
-    internal const double HorizontalChrome = 54;
+    internal const double FrameMargin = 4;
+    internal const double FrameBorder = 1;
+    internal const double FramePadding = 4;
+    internal const double ToolbarHeight = 30;
+    internal const double SearchHeight = 32;
+    internal const double StatusHeight = 19;
+    private const double FrameThickness = 2 * (FrameMargin + FrameBorder + FramePadding);
+    private const double IdleChromeHeight = FrameThickness + ToolbarHeight + 1;
+    internal const double ChromeHeight = IdleChromeHeight + SearchHeight;
+    private const double ScrollbarGutter = 18;
+    private const double MinimumSideWidth = 150;
+    private const double SideGap = 6;
 
     internal static FolderPanelPlacement Calculate(DockAnchor anchor, ScreenPixelRect workArea, double scale,
         int itemCount, bool list, double preferredIconSize = 32, bool sidePane = false, bool searchVisible = true,
-        double preferredSpacing = 8)
+        double preferredSpacing = 8, bool statusVisible = false)
     {
-        var chromeHeight = searchVisible ? ChromeHeight : ChromeHeight - 32;
+        var chromeHeight = (searchVisible ? ChromeHeight : IdleChromeHeight) + (statusVisible ? StatusHeight : 0);
         var anchorBounds = anchor.Bounds;
         var workWidth = Math.Max(1, (workArea.Right - workArea.Left) / scale);
         var workHeight = Math.Max(1, (workArea.Bottom - workArea.Top) / scale);
-        var gap = Math.Max(1, (int)Math.Round(8 * scale));
+        var gap = PixelGap(sidePane ? SideGap : 8, scale);
         var edge = anchor.Edge;
         if (sidePane)
         {
             var leftRoom = (anchorBounds.Left - workArea.Left - gap) / scale;
             var rightRoom = (workArea.Right - anchorBounds.Right - gap) / scale;
             var lateralRoom = Math.Max(leftRoom, rightRoom);
-            if (lateralRoom >= 150)
+            if (lateralRoom >= MinimumSideWidth)
             {
                 workWidth = Math.Min(workWidth, lateralRoom);
-                edge = DockEdge.Left;
+                edge = rightRoom >= leftRoom ? DockEdge.Left : DockEdge.Right;
             }
             else
             {
@@ -41,18 +51,19 @@ internal readonly record struct FolderPanelPlacement(
         }
         var configuredIconSize = double.IsFinite(preferredIconSize) ? Math.Clamp(preferredIconSize, 12, 96) : 32;
         var spacing = double.IsFinite(preferredSpacing) ? Math.Clamp(preferredSpacing, 0, 24) : 8;
-        var iconSize = Math.Min(Math.Max(12, workWidth - HorizontalChrome - 10), configuredIconSize);
-        var gridCell = Math.Max(60, iconSize + 48) + spacing;
-        var columns = list ? 1 : Math.Clamp((int)((workWidth - HorizontalChrome) / gridCell), 1, 6);
+        var iconSize = Math.Min(Math.Max(12, workWidth - FrameThickness - ScrollbarGutter - 10), configuredIconSize);
+        var gridCell = Math.Max(56, iconSize + 40) + spacing;
+        var columns = list ? 1 : Math.Clamp((int)((workWidth - FrameThickness - ScrollbarGutter) / gridCell), 1, 6);
         columns = Math.Min(columns, Math.Max(1, itemCount));
-        var width = Math.Min(workWidth, list && itemCount > 0
-            ? (itemCount <= 4 ? 296 : 418)
-            : Math.Max(224, HorizontalChrome + columns * gridCell));
-        var rowHeight = list ? Math.Max(38, iconSize + 12) + spacing : gridCell;
+        var rowHeight = list ? Math.Max(34, iconSize + 10) + spacing : Math.Max(60, iconSize + 48) + spacing;
         var heightLimit = Math.Min(workHeight, Math.Max(chromeHeight + rowHeight, Math.Floor(workHeight * 0.55)));
         var rowCount = (int)Math.Ceiling(itemCount / (double)columns);
         var rowsPerScreen = Math.Max(1, (int)((heightLimit - chromeHeight) / rowHeight));
-        var height = Math.Min(workHeight, chromeHeight + (rowCount == 0 ? 52 : Math.Min(rowCount, rowsPerScreen) * rowHeight));
+        var width = Math.Min(workWidth, list && itemCount > 0
+            ? itemCount switch { <= 2 => 238, <= 4 => 296, _ => 418 }
+            : Math.Max(itemCount == 0 ? 184 : 154,
+                FrameThickness + columns * gridCell + (rowCount > rowsPerScreen ? ScrollbarGutter : 0)));
+        var height = Math.Min(workHeight, chromeHeight + (rowCount == 0 ? 54 : Math.Min(rowCount, rowsPerScreen) * rowHeight));
 
         var pixelWidth = Math.Max(1, (int)Math.Round(width * scale));
         var pixelHeight = Math.Max(1, (int)Math.Round(height * scale));
@@ -76,8 +87,10 @@ internal readonly record struct FolderPanelPlacement(
     internal static bool CanOpenBeside(ScreenPixelRect parent, ScreenPixelRect workArea, double scale)
     {
         var available = Math.Max(parent.Left - workArea.Left, workArea.Right - parent.Right);
-        return available >= (150 + 8) * scale;
+        return available - PixelGap(SideGap, scale) >= MinimumSideWidth * scale;
     }
+
+    private static int PixelGap(double gap, double scale) => Math.Max(1, (int)Math.Round(gap * scale));
 
     private static int PlaceAlongAxis(int anchorStart, int anchorEnd, int areaStart, int areaEnd, int size, int gap, bool preferAfter)
     {
@@ -113,7 +126,9 @@ internal static class PanelNative
         const int extendedStyle = -20;
         const int noActivate = 0x08000000;
         var style = GetWindowLong(hwnd, extendedStyle);
-        SetWindowLong(hwnd, extendedStyle, enabled ? style | noActivate : style & ~noActivate);
+        var updated = enabled ? style | noActivate : style & ~noActivate;
+        if (style != updated)
+            SetWindowLong(hwnd, extendedStyle, updated);
     }
 
     internal static bool Focus(nint window)

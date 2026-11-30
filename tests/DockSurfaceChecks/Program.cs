@@ -38,6 +38,8 @@ internal static class Program
             using var services = new AppModules();
             if (args is ["--integration", var fixtureRoot, var evidence])
                 return VerifyIntegration(app, services, fixtureRoot, evidence);
+            if (args is ["--desktop-pixels"] or ["--desktop-pixels", "--wait-on-desktop"] or ["--desktop-shell-pixels"])
+                return CheckDesktopPixels(app, services, args.Length == 2, args[0] == "--desktop-shell-pixels");
             if (args is ["--desktop-occlusion"] or ["--show-desktop"])
                 return CheckDesktopOcclusion(app, services, args[0] == "--show-desktop");
 
@@ -203,8 +205,8 @@ internal static class Program
             Check(WaitFor(() => app.Windows.Cast<Window>().Any(window => window.Title == "轻舟 Dock 子文件夹" && window.IsVisible)),
                 "integrated file button opens the side pane");
             var side = app.Windows.Cast<Window>().Single(window => window.Title == "轻舟 Dock 子文件夹");
-            Check(panelWindow.IsVisible && DesktopWindowLayer.IsAttached(Handle(side)) &&
-                GetParent(Handle(panelWindow)) == GetParent(Handle(side)), "both folder panes stay on the Explorer desktop");
+            Check(panelWindow.IsVisible && DesktopWindowLayer.IsAttached(Handle(panelWindow)) &&
+                DesktopWindowLayer.IsAttached(Handle(side)), "both folder panes stay on the Explorer desktop");
             Capture(side, Path.Combine(evidence, "folder-side.png"));
             side.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(side),
                 Environment.TickCount, Key.Escape) { RoutedEvent = UIElement.PreviewKeyDownEvent });
@@ -212,6 +214,92 @@ internal static class Program
             Check(panelWindow.IsVisible && !side.IsVisible, "Esc closes the side pane and leaves the parent");
         }
         return 0;
+    }
+
+    private static int CheckDesktopPixels(Application app, AppModules services, bool waitOnDesktop, bool useShell)
+    {
+        var configuration = new DockConfiguration
+        {
+            Items = [Item("像素测试", DockItemKind.Folder)],
+            Layout = new(AnchorFraction: 0.76, EdgeOffset: 6),
+            Behavior = new(SuppressInFullscreen: false)
+        };
+        var session = new ConfigurationSession(new ConfigurationStore(Path.GetTempPath()),
+            new ConfigurationLoadResult(configuration, ConfigurationLoadStatus.Loaded));
+        using var panel = new DemoPanel();
+        using var dock = services.CreateDock!(new DockSurfaceContext(session, panel, services.Launcher,
+            services.Icons, () => { }, Console.WriteLine));
+        dock.Show();
+        Pump();
+        var window = AppDockWindow(app);
+        var bar = (Border)window.FindName("Bar");
+        bar.Background = new SolidColorBrush(Color.FromRgb(197, 10, 243));
+        var physical = bar.PointToScreen(new Point(4, bar.ActualHeight / 2));
+        var point = new NativePoint((int)Math.Round(physical.X), (int)Math.Round(physical.Y));
+        const uint marker = 0xF30AC5;
+        if (useShell)
+        {
+            var coverBeforeDesktop = NewCover("显示桌面回归测试窗口", point);
+            try
+            {
+                ActivateTestCover(coverBeforeDesktop);
+                Check(WaitFor(() => HitTopLevel(point) == Handle(coverBeforeDesktop) && ReadScreenPixel(point) != marker),
+                    "Ordinary window covers the Dock before showing the desktop");
+                InvokeShellDesktop("MinimizeAll");
+                try
+                {
+                    Check(WaitFor(() => WindowFromPoint(point) == Handle(window)),
+                        $"Explorer's Show Desktop exposes the Dock hit target (hit {Describe(WindowFromPoint(point))}, " +
+                        $"Dock {Describe(Handle(window))}, cover {Describe(Handle(coverBeforeDesktop))}, foreground {Describe(GetForegroundWindow())})");
+                    Check(WaitFor(() => ReadScreenPixel(point) == marker),
+                        $"Explorer's Show Desktop exposes the Dock pixels (read 0x{ReadScreenPixel(point):x6})");
+                    Pump(400);
+                }
+                finally { InvokeShellDesktop("UndoMinimizeALL"); }
+                coverBeforeDesktop.WindowState = WindowState.Normal;
+                ActivateTestCover(coverBeforeDesktop);
+                var desktop = DesktopWindowLayer.FindDesktopHost();
+                Check(WaitFor(() =>
+                {
+                    var stack = TopLevelWindows();
+                    int hitIndex = stack.IndexOf(HitTopLevel(point));
+                    return hitIndex >= 0 && hitIndex < stack.IndexOf(desktop) &&
+                        WindowFromPoint(point) != Handle(window) && ReadScreenPixel(point) != marker;
+                }), $"Restoring ordinary windows covers Dock pixels and input again (foreground {Describe(GetForegroundWindow())}, " +
+                    $"hit {Describe(WindowFromPoint(point))}, cover {Describe(Handle(coverBeforeDesktop))}, " +
+                    $"desktop {Describe(desktop)}, pixel 0x{ReadScreenPixel(point):x6})");
+            }
+            finally { coverBeforeDesktop.Close(); }
+            return 0;
+        }
+
+        Console.WriteLine("Waiting for the test location to be uncovered. Show the Windows desktop if necessary.");
+        bool hit = WaitFor(() => WindowFromPoint(point) == Handle(window), waitOnDesktop ? 90000 : 4000);
+        Check(hit, $"Test Dock can be hit on the exposed desktop. Point {point}, {RectOf(Handle(window))}, " +
+            $"hit {Describe(WindowFromPoint(point))}, Dock {Describe(Handle(window))}, ordered {DesktopWindowLayer.IsAtDesktopOrder(Handle(window))}");
+        Check(WaitFor(() => ReadScreenPixel(point) == marker),
+            $"DWM draws the Dock's known background on the physical desktop (read 0x{ReadScreenPixel(point):x6})");
+        Window cover = NewCover("桌面像素覆盖测试", point);
+        try
+        {
+            ActivateTestCover(cover);
+            dock.Show();
+            Check(WaitFor(() => HitTopLevel(point) == Handle(cover) && ReadScreenPixel(point) != marker),
+                "Ordinary window covers both Dock pixels and its mouse hit target");
+        }
+        finally { cover.Close(); }
+        Check(WaitFor(() => WindowFromPoint(point) == Handle(window) && ReadScreenPixel(point) == marker),
+            "Dock pixels and input return when the ordinary window closes");
+        return 0;
+    }
+
+    private static uint ReadScreenPixel(NativePoint point)
+    {
+        var dc = GetDC(0);
+        if (dc == 0)
+            return uint.MaxValue;
+        try { return GetPixel(dc, point.X, point.Y); }
+        finally { _ = ReleaseDC(0, dc); }
     }
 
     private static int CheckDesktopOcclusion(Application app, AppModules services, bool checkShowDesktop)
@@ -236,7 +324,7 @@ internal static class Program
         var window = AppDockWindow(app);
         var dockHandle = Handle(window);
         Check(window.IsVisible && DesktopWindowLayer.IsAttached(dockHandle) &&
-            GetForegroundWindow() == foreground, "Dock is an inactive Explorer desktop child");
+            GetForegroundWindow() == foreground, "Dock joins the Explorer desktop layer without taking focus");
         Check(dock.TryGetAnchor(tool.Id, out var anchor) && anchor is not null, "Desktop Dock provides a screen anchor");
         var dockPoint = Center(anchor!.Bounds);
         Click(Tile(window, tool.DisplayName));
@@ -244,8 +332,11 @@ internal static class Program
         var folder = app.Windows.Cast<Window>().Single(item => item.Title == "轻舟 Dock 文件夹");
         var panelHandle = Handle(folder);
         Check(panel.State.IsOpen && DesktopWindowLayer.IsAttached(panelHandle) &&
-            GetParent(panelHandle) == GetParent(dockHandle), "Folder and Dock share the Explorer desktop parent");
-        Check(!IsTopLevel(dockHandle) && !IsTopLevel(panelHandle), "Dock and panel are outside top-level app switching");
+            DesktopWindowLayer.IsAttached(dockHandle), "Folder and Dock use the Explorer desktop layer");
+        bool ordered = WaitFor(() => DesktopWindowLayer.IsAtDesktopOrder(dockHandle) && DesktopWindowLayer.IsAtDesktopOrder(panelHandle));
+        Check(ordered && (GetWindowLongPtr(dockHandle, -20) & 0x00040008) == 0 && (GetWindowLongPtr(panelHandle, -20) & 0x00040008) == 0,
+            $"Dock and panel occupy desktop order without topmost or taskbar app styles (Dock ordered {DesktopWindowLayer.IsAtDesktopOrder(dockHandle)}, " +
+            $"panel ordered {DesktopWindowLayer.IsAtDesktopOrder(panelHandle)}, styles 0x{GetWindowLongPtr(dockHandle, -20):x}, 0x{GetWindowLongPtr(panelHandle, -20):x})");
         var panelPoint = Center(RectOf(panelHandle));
 
         var firstCover = NewCover("轻舟测试覆盖窗口一", dockPoint);
@@ -258,7 +349,7 @@ internal static class Program
             ActivateTestCover(firstCover);
             Check(SetWindowPos(second, first, 0, 0, 0, 0, 0x0013), "Place both ordinary covers above unrelated windows");
             Pump();
-            var desktop = GetAncestor(dockHandle, 2);
+            var desktop = DesktopWindowLayer.FindDesktopHost();
             var stack = TopLevelWindows();
             int desktopOrder = stack.IndexOf(desktop);
             Check(desktopOrder >= 0 && stack.IndexOf(first) is >= 0 and var firstOrder && firstOrder < desktopOrder &&
@@ -306,23 +397,23 @@ internal static class Program
     {
         ActivateTestCover(cover);
         Check(WaitFor(() => GetForegroundWindow() == Handle(cover)), "test cover has foreground before Win+D");
-        PressShowDesktopShortcut();
+        InvokeShellDesktop("ToggleDesktop");
         try
         {
             bool dockHit = WaitFor(() => WindowFromPoint(point) == dockHandle);
             Check(dockHit, $"actual Win+D exposes the Dock as the mouse hit target. Hit {Describe(WindowFromPoint(point))}, " +
-                $"foreground {Describe(GetForegroundWindow())}, Dock {Describe(dockHandle)} parent {Describe(GetParent(dockHandle))} " +
+                $"foreground {Describe(GetForegroundWindow())}, Dock {Describe(dockHandle)} " +
                 $"visible {DockWindows.IsWindowVisible(dockHandle)}, cover visible {DockWindows.IsWindowVisible(Handle(cover))}.");
             Check(dock.TryGetAnchor(item.Id, out _), "Dock remains usable on the shown desktop");
             Pump(400);
         }
         finally
         {
-            PressShowDesktopShortcut();
+            InvokeShellDesktop("ToggleDesktop");
             Pump(250);
         }
 
-        nint desktop = GetAncestor(dockHandle, 2);
+        nint desktop = DesktopWindowLayer.FindDesktopHost();
         bool covered = WaitFor(() =>
         {
             var stack = TopLevelWindows();
@@ -333,16 +424,12 @@ internal static class Program
             $"foreground {Describe(GetForegroundWindow())}.");
     }
 
-    private static void PressShowDesktopShortcut()
+    private static void InvokeShellDesktop(string action)
     {
-        const byte windows = 0x5B;
-        const byte d = 0x44;
-        const uint extended = 1;
-        const uint keyUp = 2;
-        keybd_event(windows, 0, extended, 0);
-        keybd_event(d, 0, 0, 0);
-        keybd_event(d, 0, keyUp, 0);
-        keybd_event(windows, 0, extended | keyUp, 0);
+        var type = Type.GetTypeFromProgID("Shell.Application", throwOnError: true)!;
+        var shell = Activator.CreateInstance(type)!;
+        try { type.InvokeMember(action, BindingFlags.InvokeMethod, null, shell, null); }
+        finally { _ = Marshal.FinalReleaseComObject(shell); }
     }
 
     private static void ActivateTestCover(Window cover)
@@ -369,7 +456,7 @@ internal static class Program
             Title = title,
             WindowStartupLocation = WindowStartupLocation.Manual,
             WindowStyle = WindowStyle.None,
-            ResizeMode = ResizeMode.NoResize,
+            ResizeMode = ResizeMode.CanMinimize,
             Background = Brushes.SteelBlue,
             Width = 12,
             Height = 12,
@@ -380,8 +467,6 @@ internal static class Program
             "Place ordinary test window");
         return window;
     }
-
-    private static bool IsTopLevel(nint handle) => TopLevelWindows().Contains(handle);
 
     private static List<nint> TopLevelWindows()
     {
@@ -417,10 +502,10 @@ internal static class Program
     private static bool ContainsEntry(Window window, string name) => Children(window).OfType<Button>()
         .Any(button => AutomationProperties.GetName(button).StartsWith(name, StringComparison.Ordinal));
 
-    private static bool WaitFor(Func<bool> condition)
+    private static bool WaitFor(Func<bool> condition, int timeoutMilliseconds = 4000)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        while (!condition() && clock.ElapsedMilliseconds < 4000)
+        while (!condition() && clock.ElapsedMilliseconds < timeoutMilliseconds)
             Pump(50);
         return condition();
     }
@@ -538,9 +623,6 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
 
-    [DllImport("user32.dll")]
-    private static extern void keybd_event(byte key, byte scan, uint flags, nuint extraInfo);
-
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
 
@@ -562,9 +644,6 @@ internal static class Program
     private static extern bool EnumWindows(WindowEnumeration callback, nint data);
 
     [DllImport("user32.dll")]
-    private static extern nint GetParent(nint window);
-
-    [DllImport("user32.dll")]
     private static extern nint GetAncestor(nint window, uint flags);
 
     [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
@@ -575,6 +654,18 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern nint WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern nint GetWindowLongPtr(nint window, int index);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetDC(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(nint window, nint dc);
+
+    [DllImport("gdi32.dll")]
+    private static extern uint GetPixel(nint dc, int x, int y);
 
     [DllImport("user32.dll")]
     private static extern bool DestroyWindow(nint window);
