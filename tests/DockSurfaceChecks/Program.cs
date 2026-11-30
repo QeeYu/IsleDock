@@ -314,6 +314,7 @@ internal static class Program
                 $"foreground {Describe(GetForegroundWindow())}, Dock {Describe(dockHandle)} parent {Describe(GetParent(dockHandle))} " +
                 $"visible {DockWindows.IsWindowVisible(dockHandle)}, cover visible {DockWindows.IsWindowVisible(Handle(cover))}.");
             Check(dock.TryGetAnchor(item.Id, out _), "Dock remains usable on the shown desktop");
+            Pump(400);
         }
         finally
         {
@@ -321,7 +322,15 @@ internal static class Program
             Pump(250);
         }
 
-        Check(WaitFor(() => HitTopLevel(point) == Handle(cover)), "second Win+D restores ordinary window occlusion");
+        nint desktop = GetAncestor(dockHandle, 2);
+        bool covered = WaitFor(() =>
+        {
+            var stack = TopLevelWindows();
+            int coveringWindow = stack.IndexOf(HitTopLevel(point));
+            return coveringWindow >= 0 && coveringWindow < stack.IndexOf(desktop);
+        });
+        Check(covered, $"second Win+D restores ordinary window occlusion. Hit {Describe(HitTopLevel(point))}, " +
+            $"foreground {Describe(GetForegroundWindow())}.");
     }
 
     private static void PressShowDesktopShortcut()

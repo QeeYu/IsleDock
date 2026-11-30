@@ -39,4 +39,4 @@ dotnet run --project .\tests\DockSurfaceChecks -c Release -- --desktop-occlusion
 
 `--desktop-occlusion` 已在 Windows 11 26H2 上验证实际 Explorer 桌面父级、两扇普通窗口对 Dock 和面板的原生遮挡、非顶层窗口枚举、托盘等价重显、重复文件夹热键留下原前台、隐藏与恢复，以及测试 Dock HWND 销毁后的重建。测试只操作自己的临时窗口。
 
-实际 Win+D、150% Windows 显示缩放、第二显示器拔插、全屏退出后的边缘唤出、Explorer 真实重启及托盘实际点击留待桌面复测。系统现代菜单结束后 Esc 恢复待原生宿主实证。
+`--show-desktop` 也已通过实际 Win+D 验证。显示桌面时指针命中 Dock，再次按下 Win+D 恢复普通窗口遮挡。150% Windows 显示缩放、第二显示器拔插、独立全屏应用、Explorer 重启、资源管理器真实拖放及托盘实际点击待复测。文件夹面板的内联菜单另有 Esc 和回收检查。
