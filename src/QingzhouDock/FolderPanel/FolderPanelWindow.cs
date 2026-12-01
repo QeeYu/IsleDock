@@ -1,10 +1,10 @@
+using System.Diagnostics;
 using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
@@ -27,8 +27,7 @@ internal sealed partial class FolderPanelWindow : Window
     private const double OpeningMilliseconds = 210;
     private const double SideOpeningMilliseconds = 170;
 
-    private readonly Grid openingHost = new();
-    private readonly Grid openingVisual = new();
+    private readonly Grid openingHost = new() { Focusable = true };
     private readonly Grid shadow = new() { IsHitTestVisible = false };
     private readonly Grid titleHost = new() { ClipToBounds = true };
     private readonly TextBlock status = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis,
@@ -46,11 +45,10 @@ internal sealed partial class FolderPanelWindow : Window
     private readonly Border ancestorChoices = new() { CornerRadius = new(8), BorderThickness = new(1),
         Padding = new Thickness(4), Visibility = Visibility.Collapsed };
     private Border? searchField;
-    private RectangleGeometry? openingClip;
-    private TranslateTransform? openingOffset;
-    private Rect fullOpeningRect;
-    private TimeSpan openingDuration;
-    private AnimationClock? openingClock;
+    private Opening? opening;
+    private int presentedExtent;
+    private double revealElapsed;
+    private long lastRevealFrame;
     private DispatcherOperation? pendingPresentation;
     private long openingVersion;
     private bool openingCloaked;
@@ -101,6 +99,7 @@ internal sealed partial class FolderPanelWindow : Window
 
     internal event Action<int>? BreadcrumbRequested;
     internal event Action? BackRequested;
+    internal event Action? OpeningFinished;
     internal event Action? ExplorerRequested;
     internal event Action? SearchRequested;
     internal event Action? RetryRequested;
@@ -111,17 +110,19 @@ internal sealed partial class FolderPanelWindow : Window
     internal bool IsStatusVisible => statusRow.Height.Value > 0;
     internal string EmptyMessage => empty.Text;
     internal bool IsPointerOverBreadcrumbMenu => ancestorChoices.IsMouseOver;
-    internal bool IsOpeningAnimated => openingClip is not null;
+    internal bool IsOpeningAnimated => opening is not null;
     internal bool HasOpened { get; private set; }
-    internal void FocusSearchEntry() => (IsSearchVisible ? (Control)Search : openSearch).Focus();
+    internal bool FocusPanel() => openingHost.Focus();
     internal nint Handle => new WindowInteropHelper(this).Handle;
 
     internal void WarmUp()
     {
         new WindowInteropHelper(this).EnsureHandle();
         var size = new Size(240, 140);
-        openingVisual.Measure(size);
-        openingVisual.Arrange(new Rect(size));
+        SetSearchVisible(true);
+        openingHost.Measure(size);
+        openingHost.Arrange(new Rect(size));
+        SetSearchVisible(false);
         Viewport.WarmUp();
     }
 
@@ -135,39 +136,23 @@ internal sealed partial class FolderPanelWindow : Window
         if (behavior.ReduceMotion || !SystemParameters.ClientAreaAnimation)
             return;
 
-        openingDuration = TimeSpan.FromMilliseconds(behavior.ScaleAnimationDuration(sidePane ? SideOpeningMilliseconds : OpeningMilliseconds));
-        var width = (placement.Bounds.Right - placement.Bounds.Left) / placement.Scale;
-        var height = (placement.Bounds.Bottom - placement.Bounds.Top) / placement.Scale;
-        fullOpeningRect = new Rect(0, 0, width, height);
-        var horizontal = placement.RevealFrom is DockEdge.Left or DockEdge.Right;
-        var extent = horizontal ? width : height;
-        var visible = Math.Min(extent, Math.Max(32, extent * 0.24));
-        var offset = Math.Min(14, Math.Max(0, (visible - FolderPanelPlacement.FrameMargin) / 2));
-        var firstRect = placement.RevealFrom switch
-        {
-            DockEdge.Top => new Rect(0, 0, width, visible),
-            DockEdge.Bottom => new Rect(0, height - visible, width, visible),
-            DockEdge.Left => new Rect(0, 0, visible, height),
-            _ => new Rect(width - visible, 0, visible, height)
-        };
-        var fromFarEdge = placement.RevealFrom is DockEdge.Right or DockEdge.Bottom;
-        offset = fromFarEdge ? offset : -offset;
-        openingClip = new RectangleGeometry(firstRect);
-        openingOffset = horizontal ? new TranslateTransform(offset, 0) : new TranslateTransform(0, offset);
+        var first = new Opening(placement.Bounds.Right - placement.Bounds.Left,
+            placement.Bounds.Bottom - placement.Bounds.Top, placement.RevealFrom,
+            behavior.ScaleAnimationDuration(sidePane ? SideOpeningMilliseconds : OpeningMilliseconds));
+        var initialExtent = Math.Min(first.FullExtent, Math.Max((int)Math.Round(32 * placement.Scale), first.FullExtent / 4));
+        if (initialExtent == first.FullExtent || !PanelNative.SetRevealRegion(Handle, first.Region(initialExtent)))
+            return;
+        presentedExtent = initialExtent;
+        Volatile.Write(ref opening, first);
         Viewport.PauseIconPresentation(true);
-        // Move a cached panel while its opening clip changes. Keep the cache within WPF's software limits.
-        if (placement.Bounds.Right - placement.Bounds.Left <= 2048 && placement.Bounds.Bottom - placement.Bounds.Top <= 2048)
-            openingVisual.CacheMode = new BitmapCache();
-        openingHost.Clip = openingClip;
-        openingVisual.RenderTransform = openingOffset;
     }
 
     internal void RevealOpening()
     {
         if (openingCloaked)
             CompositionTarget.Rendering += QueueOpeningPresentation;
-        else
-            StartOpeningAnimation();
+        else if (opening is not null)
+            pendingPresentation = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(PresentOpening));
     }
 
     private void QueueOpeningPresentation(object? sender, EventArgs e)
@@ -195,21 +180,70 @@ internal sealed partial class FolderPanelWindow : Window
 
     private void StartOpeningAnimation()
     {
-        if (openingClip is null || openingOffset is null)
+        if (opening is not { } reveal)
             return;
-
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var reveal = new RectAnimation(openingClip.Rect, fullOpeningRect, openingDuration) { EasingFunction = ease };
-        openingClock = reveal.CreateClock();
-        openingClock.Completed += OpeningCompleted;
-        openingClip.ApplyAnimationClock(RectangleGeometry.RectProperty, openingClock);
-        var horizontal = openingOffset.X != 0;
-        var translation = new DoubleAnimation(horizontal ? openingOffset.X : openingOffset.Y, 0, openingDuration)
-            { EasingFunction = ease };
-        openingOffset.BeginAnimation(horizontal ? TranslateTransform.XProperty : TranslateTransform.YProperty, translation);
+        var firstExtent = presentedExtent;
+        revealElapsed = 0;
+        lastRevealFrame = Stopwatch.GetTimestamp();
+        _ = Task.Run(() => AnimateOpeningAsync(reveal, firstExtent));
     }
 
-    private void OpeningCompleted(object? sender, EventArgs e) => StopOpeningAnimation();
+    private async Task AnimateOpeningAsync(Opening reveal, int firstExtent)
+    {
+        // Windows clips the retained window image. WPF does not repaint its contents just to expose another row of pixels.
+        void Draw()
+        {
+            Volatile.Write(ref reveal.FrameQueued, 0);
+            AdvanceOpening(reveal, firstExtent);
+        }
+
+        Action draw = Draw;
+        while (ReferenceEquals(Volatile.Read(ref opening), reveal) && !Dispatcher.HasShutdownStarted)
+        {
+            await CompositorFrameClock.WaitAsync().ConfigureAwait(false);
+            if (!ReferenceEquals(Volatile.Read(ref opening), reveal))
+                return;
+            // A slow window update can overlap the next refresh. Keep at most one waiting update.
+            if (Interlocked.Exchange(ref reveal.FrameQueued, 1) == 0)
+                _ = Dispatcher.BeginInvoke(DispatcherPriority.Render, draw);
+        }
+    }
+
+    private void AdvanceOpening(Opening reveal, int firstExtent)
+    {
+        if (!ReferenceEquals(opening, reveal))
+            return;
+        var now = Stopwatch.GetTimestamp();
+        // A delayed first render must not consume the reveal or jump straight to a mostly open panel.
+        revealElapsed += Math.Min(25, Stopwatch.GetElapsedTime(lastRevealFrame, now).TotalMilliseconds);
+        lastRevealFrame = now;
+        var time = Math.Min(1, revealElapsed / reveal.DurationMilliseconds);
+        var remaining = 1 - time;
+        var extent = reveal.FullExtent - (int)Math.Ceiling((reveal.FullExtent - firstExtent) * remaining * remaining);
+        if (time >= 1)
+            StopOpeningAnimation();
+        else if (presentedExtent != extent)
+        {
+            if (!PanelNative.SetRevealRegion(Handle, reveal.Region(extent)))
+                StopOpeningAnimation();
+            else
+                presentedExtent = extent;
+        }
+    }
+
+    private sealed record Opening(int Width, int Height, DockEdge Edge, double DurationMilliseconds)
+    {
+        internal int FrameQueued;
+        internal int FullExtent => Edge is DockEdge.Left or DockEdge.Right ? Width : Height;
+
+        internal ScreenPixelRect Region(int extent) => Edge switch
+        {
+            DockEdge.Top => new(0, 0, Width, extent),
+            DockEdge.Bottom => new(0, Height - extent, Width, Height),
+            DockEdge.Left => new(0, 0, extent, Height),
+            _ => new(Width - extent, 0, Width, Height)
+        };
+    }
 
     internal void DisableOpeningMotion() => StopOpeningAnimation();
 
@@ -243,20 +277,13 @@ internal sealed partial class FolderPanelWindow : Window
 
     internal void StopOpeningAnimation()
     {
-        if (openingClock is not null)
-        {
-            openingClock.Completed -= OpeningCompleted;
-            openingClock = null;
-            openingClip!.ApplyAnimationClock(RectangleGeometry.RectProperty, null);
-        }
-        if (openingClip is null)
+        if (opening is null)
             return;
-        openingClip = null;
-        openingOffset = null;
-        openingHost.Clip = null;
-        openingVisual.RenderTransform = Transform.Identity;
-        openingVisual.CacheMode = null;
+        Volatile.Write(ref opening, null);
+        if (Handle != 0)
+            PanelNative.SetRevealRegion(Handle, null);
         Viewport.PauseIconPresentation(false);
+        OpeningFinished?.Invoke();
     }
 
     internal bool MoveTo(FolderPanelPlacement placement, bool attachToDesktop, bool raise = false)
@@ -443,9 +470,8 @@ internal sealed partial class FolderPanelWindow : Window
         shadow.Children.Add(ShadowOutline(8, new Thickness(0, 1, 0, 0), 12));
         shadow.Children.Add(ShadowOutline(13, new Thickness(1, 2, 1, 1), 11));
         shadow.Children.Add(ShadowOutline(20, new Thickness(2, 3, 2, 2), 10));
-        openingVisual.Children.Add(shadow);
-        openingVisual.Children.Add(surface);
-        openingHost.Children.Add(openingVisual);
+        openingHost.Children.Add(shadow);
+        openingHost.Children.Add(surface);
         return openingHost;
     }
 

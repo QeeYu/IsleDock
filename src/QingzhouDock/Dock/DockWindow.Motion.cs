@@ -4,13 +4,13 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using QingzhouDock.Configuration;
+using QingzhouDock.Services;
 
 namespace QingzhouDock.Dock;
 
 internal sealed partial class DockWindow
 {
     private const double InitialMotionStep = .008;
-    private static readonly TimeSpan FallbackFrameInterval = TimeSpan.FromMilliseconds(16);
     private int firstAnimatedSlot = -1;
     private int lastAnimatedSlot = -1;
     private double? pointerTarget;
@@ -93,17 +93,11 @@ internal sealed partial class DockWindow
         {
             while (ReferenceEquals(Volatile.Read(ref motionRun), run) && !Dispatcher.HasShutdownStarted)
             {
-                long waitStarted = Stopwatch.GetTimestamp();
-                if (!DockWindows.WaitForCompositorFrame())
-                {
-                    TimeSpan remaining = FallbackFrameInterval - Stopwatch.GetElapsedTime(waitStarted);
-                    if (remaining > TimeSpan.Zero)
-                        await Task.Delay(remaining).ConfigureAwait(false);
-                }
+                await CompositorFrameClock.WaitAsync().ConfigureAwait(false);
                 if (!ReferenceEquals(Volatile.Read(ref motionRun), run))
                     return;
 
-                await Dispatcher.InvokeAsync(() => AdvanceMotionFrame(run), DispatcherPriority.Input).Task.ConfigureAwait(false);
+                await Dispatcher.InvokeAsync(() => AdvanceMotionFrame(run), DispatcherPriority.Render).Task.ConfigureAwait(false);
             }
         }
         catch (TaskCanceledException) when (Dispatcher.HasShutdownStarted) { }
@@ -127,9 +121,9 @@ internal sealed partial class DockWindow
         double positionTarget = pointerTarget ?? pointerPosition;
         double previousPosition = pointerPosition;
         double previousStrength = pointerStrength;
-        // Track pointer distance so icons of different widths respond at the same pace.
-        pointerPosition = Approach(pointerPosition, positionTarget, 1 - Math.Exp(-seconds / .030), .12);
-        pointerStrength = Approach(pointerStrength, strengthTarget, 1 - Math.Exp(-seconds / .035), .006);
+        // Keep the magnification centered close to a moving pointer while easing the scale independently.
+        pointerPosition = Approach(pointerPosition, positionTarget, 1 - Math.Exp(-seconds / .014), .12);
+        pointerStrength = Approach(pointerStrength, strengthTarget, 1 - Math.Exp(-seconds / .024), .006);
         bool moving = pointerPosition != positionTarget || pointerStrength != strengthTarget;
 
         if (pointerStrength == 0)
@@ -186,12 +180,14 @@ internal sealed partial class DockWindow
         var motion = (MatrixTransform)transform.Children[0];
         var position = Movement(along, lift);
         var matrix = new Matrix(scale, 0, 0, scale, position.X, position.Y);
-        if (motion.Matrix != matrix)
-            motion.Matrix = matrix;
-        var image = (Image)icon.Children[1];
-        var scaling = scale > 1.001 ? BitmapScalingMode.Linear : BitmapScalingMode.HighQuality;
-        if (RenderOptions.GetBitmapScalingMode(image) != scaling)
-            RenderOptions.SetBitmapScalingMode(image, scaling);
+        var previous = motion.Matrix;
+        if (previous == matrix)
+            return;
+        motion.Matrix = matrix;
+        bool magnified = scale > 1.001;
+        if ((previous.M11 > 1.001) != magnified)
+            RenderOptions.SetBitmapScalingMode((Image)icon.Children[1],
+                magnified ? BitmapScalingMode.Linear : BitmapScalingMode.HighQuality);
     }
 
     private Point Movement(double along, double inward) => effective.Layout.Edge switch

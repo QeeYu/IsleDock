@@ -568,20 +568,23 @@ internal static class Program
         await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
         var window = WindowsPanel();
         Require(!window.IsOpeningAnimated, "reduced motion bypasses opening animation");
+        Require(panel.Observe().Selection is null && !window.Viewport.HasTileFocus,
+            "opening begins with no selected entry and no focus outline on a tile");
         panel.Close(generation);
         Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "reduce-motion preview undone");
         var visual = (UIElement)window.Content;
-        var frames = new List<Rect>();
+        var frames = new List<ScreenPixelRect>();
         var unchangedNativeBounds = true;
         void RecordFrame(object? sender, EventArgs args)
         {
-            if (!window.IsVisible || visual.Clip is not RectangleGeometry clip)
+            if (!window.IsVisible || GetWindowRgnBox(window.Handle, out var clip) == 0)
                 return;
-            frames.Add(clip.Rect);
+            frames.Add(clip);
             unchangedNativeBounds &= panel.Bounds is { } bounds && PanelNative.IsAtBounds(window.Handle, bounds);
         }
 
-        CompositionTarget.Rendering += RecordFrame;
+        var watch = new DispatcherTimer(TimeSpan.FromMilliseconds(5), DispatcherPriority.Input, RecordFrame, window.Dispatcher);
+        watch.Start();
         try
         {
             var click = Request(folder, FolderOpenMode.Grid, anchor, ++generation, DockFolderActivity.Held);
@@ -590,21 +593,37 @@ internal static class Program
             Require(window.IsOpeningAnimated == SystemParameters.ClientAreaAnimation, "opening follows the Windows animation setting");
             await UntilAsync(() => !window.IsOpeningAnimated);
         }
-        finally { CompositionTarget.Rendering -= RecordFrame; }
+        finally { watch.Stop(); }
         if (SystemParameters.ClientAreaAnimation)
         {
-            var fullHeight = ((FrameworkElement)visual).ActualHeight;
-            Require(frames.Select(frame => frame.Height).Distinct().Count() >= 3 && unchangedNativeBounds &&
-                frames[0].Height > 0 && frames[0].Height < fullHeight * 0.5 &&
-                frames.All(frame => Math.Abs(frame.Bottom - fullHeight) < 1),
+            var bounds = panel.Bounds!.Value;
+            var fullHeight = bounds.Bottom - bounds.Top;
+            Require(frames.Select(frame => frame.Bottom - frame.Top).Distinct().Count() >= 3 && unchangedNativeBounds &&
+                frames[0].Bottom - frames[0].Top > 0 && frames[0].Bottom - frames[0].Top < fullHeight * 0.6 &&
+                frames.All(frame => frame.Bottom == fullHeight),
                 "multiple visible clip sizes share the same Dock-facing edge and native window bounds");
-            Console.WriteLine($"Directional opening sampled {frames.Count} frames at {frames[0].Height:F0}–{frames[^1].Height:F0} DIP.");
+            Console.WriteLine($"Directional opening sampled {frames.Count} native regions.");
         }
+        Require(panel.Observe().Selection is null && !window.Viewport.HasTileFocus,
+            "clicking to reopen the folder also avoids auto-selection");
+        var down = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!, Environment.TickCount, Key.Down)
+            { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+        visual.RaiseEvent(down);
+        Require(down.Handled && panel.Observe().Selection == window.Viewport.EntryAt(0)?.Source.StableId,
+            "pressing Down still selects the first visible entry");
         panel.Close(generation);
-        Require(!window.IsOpeningAnimated && visual.Opacity == 1 && visual.Clip is null,
-            "hidden panels release the temporary reveal geometry");
+        Require(!window.IsOpeningAnimated && GetWindowRgnBox(window.Handle, out _) == 0,
+            "hidden panels release the temporary reveal region");
+        panel.Open(Request(folder, FolderOpenMode.Grid, anchor, ++generation, DockFolderActivity.Held) with { ExplicitClick = true });
+        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed && !window.IsOpeningAnimated);
+        Require(panel.Observe().Selection is null && !window.Viewport.HasTileFocus,
+            "an entry selected in the previous session stays unselected when the window is reused");
+        panel.Close(generation);
         Console.WriteLine("Directional opening, motion preference and hidden cleanup: PASS.");
     }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetWindowRgnBox(nint window, out ScreenPixelRect bounds);
 
     private static async Task VerifyStableSlotsAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
     {

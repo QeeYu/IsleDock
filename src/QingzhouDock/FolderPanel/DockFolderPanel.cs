@@ -62,7 +62,7 @@ internal sealed class DockFolderPanel : IFolderPanel
 
     internal void ScheduleWarmUp() => Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
     {
-        if (disposed || window is not null)
+        if (disposed || window is not null || parentPane is { State.IsOpen: false })
             return;
         var panel = EnsureWindow();
         ApplyTheme(panel, context.Configuration.Effective.Layout.Theme);
@@ -138,7 +138,10 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (panel.IsVisible)
         {
             var held = request.Activity == DockFolderActivity.Held;
-            pendingKeyboardFocus = panel.SetHeld(held, UseDesktopLayer) || (held && !UseDesktopLayer);
+            if (held)
+                FocusNewPanel();
+            else
+                panel.SetHeld(false, UseDesktopLayer);
         }
         ReportState();
         if (CurrentLevel == level)
@@ -166,11 +169,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             return false;
         }
         if (request.Activity == DockFolderActivity.Held)
-        {
-            pendingKeyboardFocus = panel.SetHeld(true, UseDesktopLayer) || !UseDesktopLayer;
-            if (pendingKeyboardFocus && CurrentLevel?.Matches.Count == 0)
-                panel.FocusSearchEntry();
-        }
+            FocusNewPanel();
         panel.RevealOpening();
         ReportState();
         return current?.Generation == request.Generation;
@@ -309,6 +308,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         panel.PreviewTextInput += TypeToFilter;
         panel.Search.TextChanged += (_, _) => FilterChanged();
         panel.BackRequested += Back;
+        panel.OpeningFinished += () => sidePane?.ScheduleWarmUp();
         panel.BreadcrumbRequested += NavigateBack;
         panel.ExplorerRequested += OpenExplorer;
         panel.SearchRequested += () => ShowSearch(selectAll: false);
@@ -402,9 +402,20 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (current is not { Activity: DockFolderActivity.Preview } preview)
             return;
         current = preview with { Activity = DockFolderActivity.Held };
-        window!.SetHeld(true, UseDesktopLayer);
-        FocusSelection(ensureVisible: false);
+        RestoreKeyboardFocus();
         ReportState();
+    }
+
+    private void FocusNewPanel()
+    {
+        var wasRestoringFocus = restoringKeyboardFocus;
+        restoringKeyboardFocus = true;
+        try
+        {
+            var panel = window!;
+            pendingKeyboardFocus = (panel.SetHeld(true, UseDesktopLayer) || !UseDesktopLayer) && !panel.FocusPanel();
+        }
+        finally { restoringKeyboardFocus = wasRestoringFocus; }
     }
 
     private void HandleDeactivated()
@@ -727,15 +738,20 @@ internal sealed class DockFolderPanel : IFolderPanel
                     continue;
                 }
 
-                level.Status = batch.Status;
                 level.CompleteMs = Stopwatch.GetElapsedTime(level.Started).TotalMilliseconds;
                 if (level.Entries.Count > 0)
                 {
-                    level.PendingSort = true;
+                    var entries = level.Entries.ToArray();
+                    var prepared = await Task.Run(() => PrepareEntries(entries), token);
+                    if (token.IsCancellationRequested || CurrentLevel != level || generation != readGeneration)
+                        return;
+                    level.Status = batch.Status;
+                    level.Prepared = prepared;
                     SettlePendingSort();
                 }
                 else
                 {
+                    level.Status = batch.Status;
                     PresentLevel(level);
                 }
                 return;
@@ -776,9 +792,9 @@ internal sealed class DockFolderPanel : IFolderPanel
 
     private void SettlePendingSort()
     {
-        if (CurrentLevel is not { PendingSort: true } level || window!.Viewport.HasPointerGesture || HasOwnMenu)
+        if (CurrentLevel is not { Prepared: { } prepared } level || window!.Viewport.HasPointerGesture || HasOwnMenu)
             return;
-        level.PendingSort = false;
+        level.Prepared = null;
         var anchor = level.AwaitingScrollRestore ? level.Scroll : window.Viewport.ReadAnchor();
         level.AwaitingScrollRestore = false;
         var focused = window.Viewport.HasTileFocus;
@@ -787,15 +803,11 @@ internal sealed class DockFolderPanel : IFolderPanel
             level.ModeDetermined = true;
             level.IsList = level.Entries.Count(entry => entry.Kind == DockItemKind.Document) > level.Entries.Count / 2;
         }
-        var names = StringComparer.CurrentCultureIgnoreCase;
-        level.Entries.Sort((left, right) =>
-        {
-            var name = names.Compare(left.DisplayName, right.DisplayName);
-            return name != 0 ? name : StringComparer.Ordinal.Compare(left.Source.StableId, right.Source.StableId);
-        });
         // The service can deliver unsorted batches. Assign visible slots once the complete order is known.
+        level.Entries.Clear();
+        level.Entries.AddRange(prepared.Entries);
         level.HasPublishedItems = true;
-        level.Labels = FolderEntryLabels.Create(level.Entries);
+        level.Labels = prepared.Labels;
         RebuildFilter(level);
         var initialLayout = CommitOpeningLayout(level);
         if (!Reposition())
@@ -807,7 +819,8 @@ internal sealed class DockFolderPanel : IFolderPanel
             level.Entries.Any(entry => entry.Kind == DockItemKind.Folder) && CanUseSidePane())
         {
             sidePane = CreateSidePane();
-            sidePane.ScheduleWarmUp();
+            if (!window.IsOpeningAnimated)
+                sidePane.ScheduleWarmUp();
         }
         if (level.RestoreFocusAfterRead)
         {
@@ -833,6 +846,17 @@ internal sealed class DockFolderPanel : IFolderPanel
                 }
             }));
         }
+    }
+
+    private static PreparedEntries PrepareEntries(DirectoryEntry[] entries)
+    {
+        var names = StringComparer.CurrentCultureIgnoreCase;
+        Array.Sort(entries, (left, right) =>
+        {
+            var name = names.Compare(left.DisplayName, right.DisplayName);
+            return name != 0 ? name : StringComparer.Ordinal.Compare(left.Source.StableId, right.Source.StableId);
+        });
+        return new(entries, FolderEntryLabels.Create(entries));
     }
 
     private void PresentLevel(Level level, bool refreshPlacement = true)
@@ -869,7 +893,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             {
                 RestoreScroll(level, scroll);
                 if (initialLayout && pendingKeyboardFocus)
-                    window.FocusSearchEntry();
+                    pendingKeyboardFocus = !window.FocusPanel();
             }
         }
         if (refreshPlacement && readyToReveal)
@@ -953,13 +977,8 @@ internal sealed class DockFolderPanel : IFolderPanel
             UseDesktopLayer && !DesktopWindowLayer.HasDesktopForeground())
             return;
         var index = Find(level, level.Selection);
-        if (index < 0 && level.Matches.Count > 0)
-        {
-            index = 0;
-            Select(level, level.Matches[index]);
-        }
         if (!panel.Viewport.FocusItem(index, ensureVisible))
-            panel.FocusSearchEntry();
+            panel.FocusPanel();
     }
 
     private void RestoreKeyboardFocus()
@@ -1009,7 +1028,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             PrepareLevel();
             if (current is null)
                 return;
-            window.FocusSearchEntry();
+            window.FocusPanel();
             pendingKeyboardFocus = true;
             StartRead(path[^1]);
             return;
@@ -1372,7 +1391,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         }
         else
         {
-            window!.FocusSearchEntry();
+            window!.FocusPanel();
             pendingKeyboardFocus = true;
         }
     }
@@ -1434,7 +1453,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         }
 
         var searchFocused = window!.Search.IsKeyboardFocusWithin;
-        if (!searchFocused && !window.Viewport.HasTileFocus && key != Key.Down)
+        if (!searchFocused && !window.Viewport.HasTileFocus && key is not (Key.Down or Key.Up or Key.Home or Key.End))
             return;
         var index = Find(level, level.Selection);
         if (level.Matches.Count == 0)
@@ -1460,6 +1479,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         var movement = key switch
         {
             Key.Down when searchFocused || index < 0 => 0,
+            Key.Up when !searchFocused && index < 0 => level.Matches.Count - 1,
             Key.Up when !searchFocused => index - columns,
             Key.Down => index + columns,
             Key.Left when !searchFocused => index - 1,
@@ -1519,7 +1539,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         public DirectoryBatchStatus Status { get; set; } = DirectoryBatchStatus.Items;
         public bool IsList { get; set; } = mode == FolderOpenMode.List;
         public bool ModeDetermined { get; set; } = mode is FolderOpenMode.List or FolderOpenMode.Grid;
-        public bool PendingSort { get; set; }
+        public PreparedEntries? Prepared { get; set; }
         public bool HasPublishedItems { get; set; }
         public bool AwaitingScrollRestore { get; set; }
         public bool RestoreFocusAfterRead { get; set; }
@@ -1536,11 +1556,13 @@ internal sealed class DockFolderPanel : IFolderPanel
             Labels = FolderEntryLabels.Empty;
             Identities.Clear();
             Status = DirectoryBatchStatus.Items;
-            PendingSort = false;
+            Prepared = null;
             HasPublishedItems = false;
             CanonicalIdentity = null;
         }
     }
+
+    private sealed record PreparedEntries(DirectoryEntry[] Entries, IReadOnlyDictionary<string, FolderEntryLabel> Labels);
 
     private sealed class MenuSession(long generation, long panelGeneration, Level level, bool isExtended) : IDisposable
     {
