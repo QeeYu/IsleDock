@@ -158,8 +158,7 @@ internal static class Program
         await VerifyEntryLabelsAsync(context, fixture, anchor);
         await VerifyPointerTargetsAsync(context, fixture, anchor);
         await VerifyHeldLeaveAndMenuAsync(context, fixture, anchor);
-        await VerifyOpeningAnimationAsync(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, ++generation);
-        generation++;
+        generation = await VerifyOpeningAnimationAsync(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, ++generation);
         var maximum = FolderPanelPlacement.Calculate(anchor, area, scale, 10000, list: false);
         var exact = maximum.Columns * Math.Max(1, (int)((maximum.Height - FolderPanelPlacement.ChromeHeight) / maximum.RowHeight));
         var cases = new (string Label, int Count)[]
@@ -558,7 +557,7 @@ internal static class Program
         Console.WriteLine("Folder gap preview moves the root panel and restores it on undo: PASS.");
     }
 
-    private static async Task VerifyOpeningAnimationAsync(ConfigurationSession configuration, DockFolderPanel panel, string folder,
+    private static async Task<long> VerifyOpeningAnimationAsync(ConfigurationSession configuration, DockFolderPanel panel, string folder,
         DockAnchor anchor, long generation)
     {
         var edit = configuration.BeginEdit();
@@ -620,6 +619,7 @@ internal static class Program
             "an entry selected in the previous session stays unselected when the window is reused");
         panel.Close(generation);
         Console.WriteLine("Directional opening, motion preference and hidden cleanup: PASS.");
+        return generation;
     }
 
     [DllImport("user32.dll", ExactSpelling = true)]
