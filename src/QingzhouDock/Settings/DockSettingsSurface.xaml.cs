@@ -4,6 +4,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
@@ -23,6 +24,10 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
     private Guid? selectedItem;
     private int pageRevision;
     private CancellationTokenSource? pageIcons;
+    private FrameworkElement? itemDetails;
+    private Action? refreshPreview;
+
+    private enum SettingsPage { Appearance, Display, Folders, Commands, Items, System }
 
     internal DockSettingsSurface(SettingsSurfaceContext context)
     {
@@ -32,22 +37,31 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
         needsInitialSave = context.Configuration.InitialLoad.Status is ConfigurationLoadStatus.Empty or ConfigurationLoadStatus.Migrated or
             ConfigurationLoadStatus.RecoveredBackup or ConfigurationLoadStatus.RecoveredDefaults;
         InitializeComponent();
-        foreach (var (label, icon) in new[] { ("项目与图标", "\uE8F1"), ("外观与位置", "\uE771"), ("点击与动画", "\uE713"), ("文件夹面板", "\uE8B7"), ("常规与备份", "\uE8B5") })
+        foreach (var (page, label, icon) in new[]
+        {
+            (SettingsPage.Appearance, "Dock 外观", "\uE771"),
+            (SettingsPage.Display, "位置与显示", "\uE7F4"),
+            (SettingsPage.Folders, "文件夹面板", "\uE8B7"),
+            (SettingsPage.Commands, "操作与快捷键", "\uE765"),
+            (SettingsPage.Items, "固定项目", "\uE718"),
+            (SettingsPage.System, "启动与备份", "\uE895")
+        })
         {
             var row = new StackPanel { Orientation = Orientation.Horizontal };
-            row.Children.Add(Glyph(icon, 15, new Thickness(0, 1, 11, 0)));
+            row.Children.Add(Glyph(icon, 17, new Thickness(0, 1, 12, 0)));
             row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
-            var item = new ListBoxItem { Content = row };
+            var item = new ListBoxItem { Content = row, Tag = page };
             AutomationProperties.SetName(item, label);
             Navigation.Items.Add(item);
         }
+        Navigation.SelectedIndex = 0;
         Navigation.SelectionChanged += (_, _) =>
         {
             RenderPage(resetScroll: true);
             if (IsVisible && !draft.Behavior.ReduceMotion && SystemParameters.ClientAreaAnimation &&
                 Page.Content is FrameworkElement content)
             {
-                content.BeginAnimation(OpacityProperty, new DoubleAnimation(0.78, 1, TimeSpan.FromMilliseconds(125))
+                content.BeginAnimation(OpacityProperty, new DoubleAnimation(0.85, 1, TimeSpan.FromMilliseconds(120))
                 {
                     FillBehavior = FillBehavior.Stop,
                     EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
@@ -60,7 +74,6 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
         SystemEvents.UserPreferenceChanged += WindowsPreferenceChanged;
         context.Configuration.EffectiveChanged += OnExternalConfigurationChanged;
         Reset(App.GetLoadNotice(context.Configuration.InitialLoad.Status));
-        Navigation.SelectedIndex = 0;
     }
 
     void ISettingsSurface.Show()
@@ -78,9 +91,20 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
     void ISettingsSurface.ShowItem(Guid itemId)
     {
         selectedItem = itemId;
-        Navigation.SelectedIndex = 0;
+        if (Navigation.SelectedItem is ListBoxItem { Tag: SettingsPage.Items })
+            RenderPage(resetScroll: false);
+        else
+            Navigation.SelectedItem = Navigation.Items.OfType<ListBoxItem>().Single(item => item.Tag is SettingsPage.Items);
         ((ISettingsSurface)this).Show();
-        RenderPage(resetScroll: false);
+        var details = itemDetails;
+        if (details is not null)
+        {
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (details == itemDetails)
+                    details.BringIntoView(new Rect(0, 0, details.ActualWidth, Math.Min(180, details.ActualHeight)));
+            }, DispatcherPriority.Loaded);
+        }
     }
 
     private void Reset(string? message)
@@ -114,8 +138,10 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
             ShowStatus("无法预览这项更改。请检查输入，或撤销后重试。");
             return false;
         }
+        bool themeChanged = draft.Layout.Theme != change.Layout.Theme;
         draft = change;
-        ApplyPalette();
+        if (themeChanged)
+            ApplyPalette();
         ShowStatus(null);
         return true;
     }
@@ -182,17 +208,20 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
 
     private void RenderPage(bool resetScroll)
     {
-        if (Navigation.SelectedIndex < 0)
+        if (Navigation.SelectedItem is not ListBoxItem { Tag: SettingsPage page })
             return;
         CancelPageIcons();
+        refreshPreview = null;
+        itemDetails = null;
         pageRevision++;
         double offset = resetScroll ? 0 : PageScroller.VerticalOffset;
-        Page.Content = Navigation.SelectedIndex switch
+        Page.Content = page switch
         {
-            1 => BuildAppearance(),
-            2 => BuildBehavior(),
-            3 => BuildFolderSettings(),
-            4 => BuildGeneral(),
+            SettingsPage.Appearance => BuildAppearance(),
+            SettingsPage.Display => BuildDisplay(),
+            SettingsPage.Folders => BuildFolderSettings(),
+            SettingsPage.Commands => BuildCommands(),
+            SettingsPage.System => BuildSystem(),
             _ => BuildItems()
         };
         PageScroller.ScrollToVerticalOffset(offset);
@@ -248,18 +277,33 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
 #pragma warning restore WPF0001
         bool dark = draft.Layout.Theme == DockTheme.Dark || draft.Layout.Theme == DockTheme.System && SystemDark();
         bool contrast = SystemParameters.HighContrast;
-        Resources["SettingsCanvas"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x202020 : 0xF3F3F3);
-        Resources["SettingsSurface"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x2B2B2B : 0xFDFDFD);
-        Resources["SettingsText"] = contrast ? SystemColors.WindowTextBrush : ColorBrush(dark ? 0xF5F5F5 : 0x202020);
-        Resources["SettingsMuted"] = contrast ? SystemColors.WindowTextBrush : ColorBrush(dark ? 0xCBCBCB : 0x5B5B5B);
-        Resources["SettingsBorder"] = contrast ? SystemColors.WindowTextBrush : ColorBrush(dark ? 0x414141 : 0xDFDFDF);
-        Resources["SettingsSelected"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x36383B : 0xEEF2F6);
-        Resources["SettingsHover"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x343434 : 0xF1F1F1);
-        Resources["SettingsPreviewLeft"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x3A4656 : 0xD4E0E9);
-        Resources["SettingsPreviewRight"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x28303C : 0xEEF1F4);
-        Resources["SettingsFocus"] = contrast ? SystemColors.HighlightBrush : SystemColors.AccentColorBrush;
+        Resources["SettingsCanvas"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x1C2023 : 0xF4F7F9);
+        Resources["SettingsSidebar"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x22282D : 0xEAF0F4);
+        Resources["SettingsSurface"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x272D32 : 0xFFFFFF);
+        Resources["SettingsText"] = contrast ? SystemColors.WindowTextBrush : ColorBrush(dark ? 0xF4F7F9 : 0x17232D);
+        Resources["SettingsMuted"] = contrast ? SystemColors.WindowTextBrush : ColorBrush(dark ? 0xBDC9D2 : 0x4F6373);
+        Resources["SettingsBorder"] = contrast ? SystemColors.WindowTextBrush : ColorBrush(dark ? 0x3C4850 : 0xD9E3EA);
+        Resources["SettingsSelected"] = contrast ? SystemColors.HighlightBrush : ColorBrush(dark ? 0x343F49 : 0xDCE8EF);
+        Resources["SettingsItemSelected"] = contrast ? SystemColors.WindowBrush : Resources["SettingsSelected"];
+        Resources["SettingsSelectedText"] = contrast ? SystemColors.HighlightTextBrush : Resources["SettingsText"];
+        Resources["SettingsHover"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x303A42 : 0xE4ECF2);
+        Resources["SettingsPreviewLeft"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x303C4D : 0xE6EDF6);
+        Resources["SettingsPreviewRight"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x3A485E : 0xD4E5F3);
+        var accent = dark ? SystemColors.AccentColorLight2Brush : SystemColors.AccentColorDark1Brush;
+        Resources["SettingsFocus"] = contrast ? SystemColors.HighlightBrush : accent;
         Resources["SettingsAccentText"] = contrast ? SystemColors.HighlightTextBrush :
-            SystemColors.AccentColor is { R: var r, G: var g, B: var b } && r * 0.299 + g * 0.587 + b * 0.114 > 154 ? Brushes.Black : Brushes.White;
+            UseDarkForeground(accent.Color) ? Brushes.Black : Brushes.White;
+        refreshPreview?.Invoke();
+    }
+
+    private static bool UseDarkForeground(Color accent)
+    {
+        static double Linearize(byte channel)
+        {
+            double component = channel / 255d;
+            return component <= 0.04045 ? component / 12.92 : Math.Pow((component + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Linearize(accent.R) + 0.7152 * Linearize(accent.G) + 0.0722 * Linearize(accent.B) > 0.179;
     }
 
     private static bool SystemDark()
@@ -292,20 +336,36 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
         Margin = margin, VerticalAlignment = VerticalAlignment.Center
     };
 
-    private static StackPanel PageHeader(string name, string summary)
+    private static StackPanel PageHeader(string name)
     {
         var stack = Column();
-        stack.Children.Add(Text(name, 30, heading: true));
-        var detail = Text(summary, 14, muted: true);
-        detail.Margin = new Thickness(0, 4, 0, 20);
-        stack.Children.Add(detail);
+        var title = Text(name, 31, heading: true);
+        AutomationProperties.SetHeadingLevel(title, AutomationHeadingLevel.Level1);
+        title.Margin = new Thickness(0, 0, 0, 20);
+        stack.Children.Add(title);
         return stack;
     }
 
-    private static Border Card(UIElement child, Thickness? margin = null)
+    private static void AddSection(StackPanel page, string title, params UIElement[] rows)
     {
-        var border = new Border { Child = child, CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1),
-            Margin = margin ?? new Thickness(0, 0, 0, 12), Padding = new Thickness(16, 12, 16, 16) };
+        var heading = Text(title, 15, heading: true);
+        AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
+        heading.Margin = new Thickness(0, 0, 0, 8);
+        page.Children.Add(heading);
+        var stack = Column();
+        for (int index = 0; index < rows.Length; index++)
+        {
+            if (index > 0)
+                stack.Children.Add(Divider(new Thickness(0)));
+            stack.Children.Add(rows[index]);
+        }
+        page.Children.Add(Card(stack, padding: new Thickness(16, 1, 16, 1)));
+    }
+
+    private static Border Card(UIElement child, Thickness? margin = null, Thickness? padding = null)
+    {
+        var border = new Border { Child = child, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1),
+            Margin = margin ?? new Thickness(0, 0, 0, 20), Padding = padding ?? new Thickness(16, 14, 16, 16) };
         border.SetResourceReference(Border.BackgroundProperty, "SettingsSurface");
         border.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
         return border;
@@ -337,7 +397,7 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
 
     private static CheckBox Check(string title, bool value, Action<bool> changed)
     {
-        var check = new CheckBox { Content = title, IsChecked = value, Margin = new Thickness(0, 7, 0, 5), MinHeight = 24 };
+        var check = new CheckBox { Content = title, IsChecked = value, MinHeight = 48 };
         check.Checked += (_, _) => changed(true);
         check.Unchecked += (_, _) => changed(false);
         return check;

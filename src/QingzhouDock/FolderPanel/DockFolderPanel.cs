@@ -154,7 +154,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             return false;
         }
         panel.SetHeld(false, UseDesktopLayer);
-        panel.PrepareOpening(frame, context.Configuration.Effective.Behavior.ReduceMotion);
+        panel.PrepareOpening(frame, context.Configuration.Effective.Behavior.ReduceMotion, sidePane: parentPane is not null);
         panel.Show();
         if (!panel.ConfirmShownPosition(frame, raise: request.ExplicitClick))
         {
@@ -280,6 +280,10 @@ internal sealed class DockFolderPanel : IFolderPanel
             }
             Group.keepAcrossActivation = false;
             PromoteToHeld();
+            // A folder tile decides whether to toggle or replace the side pane when it activates.
+            if (sidePane?.current is { } side && e.ChangedButton == MouseButton.Left &&
+                !FolderViewport.IsFolderTileInput(e.OriginalSource))
+                sidePane.Close(side.Generation);
             if (e.ChangedButton == MouseButton.XButton1)
             {
                 e.Handled = true;
@@ -776,6 +780,12 @@ internal sealed class DockFolderPanel : IFolderPanel
         RestoreScroll(level, initialLayout ? level.Scroll : anchor);
         if (!ShowOpening())
             return;
+        if (parentPane is null && sidePane is null && path.Count == 1 &&
+            level.Entries.Any(entry => entry.Kind == DockItemKind.Folder) && CanUseSidePane())
+        {
+            sidePane = CreateSidePane();
+            sidePane.ScheduleWarmUp();
+        }
         if (level.RestoreFocusAfterRead)
         {
             level.RestoreFocusAfterRead = false;
@@ -956,6 +966,12 @@ internal sealed class DockFolderPanel : IFolderPanel
                 ShowNavigationNotice("此目录指向已打开的上级文件夹。");
                 return;
             }
+            if (sidePane is { current: { } expanded } pane && string.Equals(pane.path[0].Directory.StableId,
+                entry.Source.StableId, StringComparison.OrdinalIgnoreCase))
+            {
+                pane.Close(expanded.Generation);
+                return;
+            }
             if (parentPane is null && path.Count == 1 && CanUseSidePane())
             {
                 OpenSidePane(entry);
@@ -982,12 +998,6 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (current is not { } shown || placement is null || entry.Source.FileSystemPath is not { Length: > 0 } directory)
             return;
         var pane = sidePane ??= CreateSidePane();
-        if (pane.current is not null && pane.path[0].Directory.StableId == entry.Source.StableId)
-        {
-            pane.RestoreKeyboardFocus();
-            return;
-        }
-
         var id = Guid.NewGuid();
         var item = new DockItem(id, entry.DisplayName, DockItemKind.Folder, new(DockSourceKind.FileSystem, directory), entry.Launch);
         switchingSide = true;

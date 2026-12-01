@@ -41,7 +41,7 @@ internal static class Program
                 var demo = arguments switch { ["--demo"] => "Tool", ["--demo", "Temp"] => "Temp", ["--demo", "Tool"] => "Tool", _ => null };
                 var render = arguments is ["--render", var destination] ? Path.GetFullPath(destination) : null;
                 await CheckAsync(fixture, demo, arguments is ["--desktop"], render, arguments is ["--file-actions"],
-                    arguments is ["--opening"]);
+                    arguments is ["--opening"], arguments is ["--navigation"]);
             }
             catch (Exception exception)
             {
@@ -58,7 +58,8 @@ internal static class Program
         return application.Run();
     }
 
-    private static async Task CheckAsync(string fixture, string? demo, bool desktop, string? render, bool fileActions, bool opening)
+    private static async Task CheckAsync(string fixture, string? demo, bool desktop, string? render, bool fileActions, bool opening,
+        bool navigationInput)
     {
         using var modules = new AppModules();
         Require(modules.CreateFolderPanel is not null && !modules.Directories.GetType().Name.Contains("Unavailable"), "production services and panel registered");
@@ -89,6 +90,12 @@ internal static class Program
         if (fileActions)
         {
             await VerifyMenuFileActionsAsync(panel, fixture, anchor);
+            return;
+        }
+
+        if (navigationInput)
+        {
+            await VerifyNavigationInputAsync(context, fixture, anchor, area, scale);
             return;
         }
 
@@ -731,6 +738,165 @@ internal static class Program
         }
         Console.WriteLine("List and grid labels hide the final extension and disambiguate collisions while search and actions retain sources: PASS.");
     }
+
+    private static async Task VerifyNavigationInputAsync(FolderPanelContext context, string fixture, DockAnchor anchor,
+        ScreenPixelRect area, double scale)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(fixture, "navigation-input")).FullName;
+        var first = Directory.CreateDirectory(Path.Combine(directory, "A child")).FullName;
+        var second = Fixture(directory, "B sibling", 1, ".txt");
+        var firstId = ShellIdentity.FromPath(first).StableId;
+        var secondId = ShellIdentity.FromPath(second).StableId;
+        var nested = Directory.CreateDirectory(Path.Combine(first, "nested")).FullName;
+        Fixture(nested, "deeper", 1, ".txt");
+        using var panel = new DockFolderPanel(context, attachToDesktop: false);
+        var outside = new Window
+        {
+            Left = (area.Left + 24) / scale, Top = (area.Top + 24) / scale,
+            Width = 128, Height = 96, Background = Brushes.White, ShowInTaskbar = false, ShowActivated = false, Topmost = true,
+            WindowStartupLocation = WindowStartupLocation.Manual, WindowStyle = WindowStyle.None
+        };
+        var originalCursor = PanelNative.CursorPosition();
+        var activatedBeforeClose = false;
+        outside.Activated += (_, _) => activatedBeforeClose |= panel.State.IsOpen;
+        try
+        {
+            var outsideHandle = new WindowInteropHelper(outside).EnsureHandle();
+            HwndSource.FromHwnd(outsideHandle)!.AddHook(IgnoreMouseActivation);
+            outside.Show();
+            PanelNative.SetNoActivate(outsideHandle, true);
+            panel.Open(Request(directory, FolderOpenMode.List, anchor, 1, DockFolderActivity.Held) with { ExplicitClick = true });
+            await UntilAsync(() => panel.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 2 });
+            var root = WindowsPanel();
+            await Dispatcher.Yield(DispatcherPriority.SystemIdle);
+            var child = Application.Current.Windows.OfType<FolderPanelWindow>().Single(window => window.Title == "轻舟 Dock 子文件夹");
+            Require(child.Handle != 0 && !child.IsVisible, "the side window is prepared on idle while the parent stays visible");
+            var firstTile = await WaitForInputTileAsync(root, 0);
+            var secondTile = await WaitForInputTileAsync(root, 1);
+            var rootBounds = panel.Bounds;
+
+            var frames = new List<Rect>();
+            void RecordFrame(object? sender, EventArgs e)
+            {
+                if (child.IsVisible && ((UIElement)child.Content).Clip is RectangleGeometry clip)
+                    frames.Add(clip.Rect);
+            }
+            CompositionTarget.Rendering += RecordFrame;
+            try
+            {
+                var openedAt = await ClickAsync(firstTile, root.Handle);
+                await UntilAsync(() => panel.VisibleSidePane?.Observe() is { DirectoryId: { } active, Containers: 1 } &&
+                    active == firstId && child.IsVisible);
+                Console.WriteLine($"Side slots ready after {Stopwatch.GetElapsedTime(openedAt).TotalMilliseconds:F0} ms from click.");
+                await WaitForInputTileAsync(child, 0);
+            }
+            finally { CompositionTarget.Rendering -= RecordFrame; }
+            var side = panel.VisibleSidePane!;
+            if (SystemParameters.ClientAreaAnimation)
+            {
+                var width = ((FrameworkElement)child.Content).ActualWidth;
+                var sideOnRight = side.Bounds!.Value.Left >= rootBounds!.Value.Right;
+                Require(frames.Select(frame => frame.Width).Distinct().Count() >= 3 && frames[0].Width < width * 0.5 &&
+                    frames.All(frame => Math.Abs(sideOnRight ? frame.Left : frame.Right - width) < 1),
+                    "the side reveal expands across multiple frames from the parent-facing edge");
+            }
+
+            await ClickAsync(secondTile, root.Handle);
+            await UntilAsync(() => side.Observe() is { DirectoryId: { } active, Status: DirectoryBatchStatus.Completed } && active == secondId);
+            Require(panel.VisibleSidePane == side && child.IsVisible && panel.Bounds == rootBounds,
+                "clicking a sibling switches the existing child window and leaves the parent visible");
+            await ClickAsync(secondTile, root.Handle);
+            await UntilAsync(() => panel.VisibleSidePane is null);
+            Require(panel.State.IsOpen && root.IsVisible && !child.IsVisible && panel.Bounds == rootBounds,
+                "clicking the expanded folder again closes only its side window");
+
+            await ClickAsync(firstTile, root.Handle);
+            await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed);
+            var blank = new Point(root.Viewport.ActualWidth / 2, 2);
+            Require(!FolderViewport.IsFolderTileInput(root.Viewport.InputHitTest(blank)), "the parent click is between list items");
+            var blankScreen = root.Viewport.PointToScreen(blank);
+            await PressAsync(new((int)Math.Round(blankScreen.X), (int)Math.Round(blankScreen.Y)), root.Handle);
+            try { await UntilAsync(() => panel.VisibleSidePane is null); }
+            finally { MouseEvent(0x0004, 0, 0, 0, 0); }
+            Require(panel.State.IsOpen && root.IsVisible && !child.IsVisible,
+                "pressing blank space in the parent closes the child before mouse release");
+
+            await ClickAsync(firstTile, root.Handle);
+            await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed);
+            for (var depth = 2; depth <= 3; depth++)
+            {
+                var tile = await WaitForInputTileAsync(child, 0);
+                await ClickAsync(tile, child.Handle);
+                var expectedDepth = depth;
+                await UntilAsync(() => side.Observe().Depth == expectedDepth && side.Observe().Status == DirectoryBatchStatus.Completed);
+            }
+
+            var outsideScreen = outside.PointToScreen(new Point(32, 32));
+            var outsidePoint = new ScreenPixelPoint((int)Math.Round(outsideScreen.X), (int)Math.Round(outsideScreen.Y));
+            var pressedAt = await PressAsync(outsidePoint, outsideHandle);
+            try
+            {
+                await UntilAsync(() => !panel.State.IsOpen);
+                Require(!root.IsVisible && !child.IsVisible && side.Observe().Depth == 0,
+                    "the outside mouse-down clears the root and all child levels");
+                Require(!activatedBeforeClose, "the outside target did not take focus before the panels closed");
+                Require(PanelNative.IsPointerButtonDown(), "the windows closed before mouse release");
+                Console.WriteLine($"Outside mouse-down closed all three child levels and the root within {Stopwatch.GetElapsedTime(pressedAt).TotalMilliseconds:F0} ms.");
+            }
+            finally { MouseEvent(0x0004, 0, 0, 0, 0); }
+        }
+        finally
+        {
+            outside.Close();
+            if (originalCursor is { } cursor)
+                SetCursorPos(cursor.X, cursor.Y);
+        }
+        Console.WriteLine("Native mouse navigation, sibling switching, and ancestor dismissal: PASS.");
+    }
+
+    private static nint IgnoreMouseActivation(nint window, int message, nint wParam, nint lParam, ref bool handled)
+    {
+        const int mouseActivate = 0x0021;
+        const int noActivate = 3;
+        handled = message == mouseActivate;
+        return handled ? noActivate : 0;
+    }
+
+    private static async Task<ScreenPixelPoint> WaitForInputTileAsync(FolderPanelWindow window, int index)
+    {
+        await UntilAsync(() => window.IsVisible && !window.IsOpeningAnimated && window.Viewport.MenuPointFor(index) is { } point &&
+            PanelNative.IsInputFor(PanelNative.HitWindow(point), window.Handle));
+        return window.Viewport.MenuPointFor(index)!.Value;
+    }
+
+    private static async Task<long> ClickAsync(ScreenPixelPoint point, nint expectedWindow)
+    {
+        await PressAsync(point, expectedWindow);
+        try
+        {
+            await Task.Delay(30);
+            return Stopwatch.GetTimestamp();
+        }
+        finally { MouseEvent(0x0004, 0, 0, 0, 0); }
+    }
+
+    private static async Task<long> PressAsync(ScreenPixelPoint point, nint expectedWindow)
+    {
+        Require(SetCursorPos(point.X, point.Y), "the test can move the pointer on the interactive desktop");
+        await Task.Delay(30);
+        var hit = PanelNative.HitWindow(point);
+        Require(PanelNative.IsInputFor(hit, expectedWindow),
+            $"native click at {point} reaches {expectedWindow:X}, hit {hit:X}");
+        var pressedAt = Stopwatch.GetTimestamp();
+        MouseEvent(0x0002, 0, 0, 0, 0);
+        return pressedAt;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll", EntryPoint = "mouse_event")]
+    private static extern void MouseEvent(uint flags, uint x, uint y, uint data, nuint extra);
 
     private static async Task VerifyPointerTargetsAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
     {

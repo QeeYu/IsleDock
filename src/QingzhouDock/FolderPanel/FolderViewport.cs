@@ -146,6 +146,16 @@ internal sealed class FolderViewport : ScrollViewer
 
     internal FolderEntryLabel? LabelAt(int index) => active.TryGetValue(index, out var tile) ? tile.Label : null;
 
+    internal static bool IsFolderTileInput(object? source)
+    {
+        for (var visual = source as Visual; visual is not null; visual = VisualTreeHelper.GetParent(visual) as Visual)
+        {
+            if (visual is FolderTile tile)
+                return tile.Entry?.Kind == DockItemKind.Folder;
+        }
+        return false;
+    }
+
     private void RenderRows()
     {
         if (renderingPaused || pressed is not null || placement.Columns < 1 || placement.RowHeight <= 0 || ViewportHeight <= 0)

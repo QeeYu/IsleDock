@@ -220,7 +220,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
             return;
 
         bool alreadyHosted = DesktopWindowLayer.IsAttached(nativeWindow);
-        if (!alreadyHosted && !DesktopWindowLayer.TryAttach(nativeWindow))
+        if (!alreadyHosted && !DesktopWindowLayer.TryAttachDock(nativeWindow))
         {
             if (IsVisible)
                 Hide();

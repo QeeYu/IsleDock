@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Controls;
 using QingzhouDock.Configuration;
 
@@ -7,15 +8,17 @@ internal sealed partial class DockSettingsSurface
 {
     private void AddBackupCard(StackPanel page)
     {
-        var backup = Column();
-        backup.Children.Add(Text("恢复备份", 17, heading: true));
-        backup.Children.Add(Text("恢复上一份有效配置，当前保存的配置将成为下一份备份。", muted: true));
-        var backupActions = Actions();
+        var backup = new DockPanel { Margin = new Thickness(0, 8, 0, 8) };
         var restore = ActionButton("恢复上一份备份", () => _ = RestoreAsync());
         restore.IsEnabled = context.Configuration.InitialLoad.CanWrite;
-        backupActions.Children.Add(restore);
-        backup.Children.Add(backupActions);
-        page.Children.Add(Card(backup));
+        restore.Margin = new Thickness(12, 0, 0, 0);
+        restore.VerticalAlignment = VerticalAlignment.Center;
+        DockPanel.SetDock(restore, System.Windows.Controls.Dock.Right);
+        backup.Children.Add(restore);
+        var description = Text("恢复上一份有效配置，当前保存的配置将成为下一份备份。", 13, muted: true);
+        description.VerticalAlignment = VerticalAlignment.Center;
+        backup.Children.Add(description);
+        AddSection(page, "配置备份", backup);
     }
 
     private async Task RestoreAsync()

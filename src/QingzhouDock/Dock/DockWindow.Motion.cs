@@ -25,23 +25,22 @@ internal sealed partial class DockWindow
     private static TransformGroup CreateMotionTransform()
     {
         var group = new TransformGroup();
-        group.Children.Add(new ScaleTransform());
-        group.Children.Add(new TranslateTransform());
+        group.Children.Add(new MatrixTransform());
         group.Children.Add(new TranslateTransform());
         return group;
     }
 
     private void UpdatePointerMotion(Point position)
     {
-        if (!MotionEnabled || EditingDock || MenuOpen || slotCenters.Length == 0 || slotCenters.Length != Slots.Children.Count)
+        if (!MotionEnabled || MotionMagnification <= 1 || EditingDock || MenuOpen || slotCenters.Length == 0 || slotCenters.Length != Slots.Children.Count)
         {
             ClearPointerMotion(animate: MotionEnabled && !EditingDock);
             return;
         }
 
         double axis = DockGeometry.Horizontal(effective.Layout.Edge) ? position.X : position.Y;
-        double target = DockPointerMotion.Position(axis, slotCenters);
-        if (pointerTarget is { } previous && Math.Abs(previous - target) < .002)
+        double target = Math.Clamp(axis, slotCenters[0], slotCenters[^1]);
+        if (pointerTarget is { } previous && Math.Abs(previous - target) < .1)
             return;
         if (pointerStrength == 0)
             pointerPosition = target;
@@ -88,17 +87,17 @@ internal sealed partial class DockWindow
         var time = ((RenderingEventArgs)args).RenderingTime;
         if (lastMotionFrame == time)
             return;
-        double seconds = lastMotionFrame is { } last ? Math.Clamp((time - last).TotalSeconds, 0, .035) : 1d / 60;
+        double seconds = lastMotionFrame is { } last ? Math.Clamp((time - last).TotalSeconds, 0, .1) : 1d / 60;
         lastMotionFrame = time;
-        double blend = 1 - Math.Exp(-seconds / .037);
         double strengthTarget = pointerTarget.HasValue ? 1 : 0;
         double positionTarget = pointerTarget ?? pointerPosition;
-        pointerPosition = Approach(pointerPosition, positionTarget, blend);
-        pointerStrength = Approach(pointerStrength, strengthTarget, blend);
+        // Track pointer distance so icons of different widths respond at the same pace.
+        pointerPosition = Approach(pointerPosition, positionTarget, 1 - Math.Exp(-seconds / .030), .12);
+        pointerStrength = Approach(pointerStrength, strengthTarget, 1 - Math.Exp(-seconds / .035), .006);
         bool moving = pointerPosition != positionTarget || pointerStrength != strengthTarget;
 
         if (pointerStrength > 0)
-            RenderPointerTransforms(moving);
+            RenderPointerTransforms();
         else
             ResetPointerTransforms();
         DrawClickMotion();
@@ -106,10 +105,10 @@ internal sealed partial class DockWindow
             StopMotionFrames();
     }
 
-    private static double Approach(double current, double target, double blend) => Math.Abs(current - target) <= .007
+    private static double Approach(double current, double target, double blend, double tolerance) => Math.Abs(current - target) <= tolerance
         ? target : current + (target - current) * blend;
 
-    private void RenderPointerTransforms(bool moving)
+    private void RenderPointerTransforms()
     {
         bool horizontal = DockGeometry.Horizontal(effective.Layout.Edge);
         double offset = horizontal ? Viewport.HorizontalOffset : Viewport.VerticalOffset;
@@ -119,15 +118,19 @@ internal sealed partial class DockWindow
             (int)Math.Ceiling(DockPointerMotion.Position(offset + length + iconClearance, slotCenters)) + 2);
         for (int index = firstAnimatedSlot; index >= 0 && index <= lastAnimatedSlot; index++)
             if (index < first || index > last)
-                SetPointerTransform(index, 1, 0, 0, false);
+                SetPointerTransform(index, 1, 0, 0);
 
         double growth = (MotionMagnification - 1) * pointerStrength;
+        double pointerIndex = DockPointerMotion.Position(pointerPosition, slotCenters);
+        Span<double> weights = stackalloc double[DockPointerMotion.WeightBufferSize];
+        Span<double> growthBefore = stackalloc double[DockPointerMotion.WeightBufferSize + 1];
+        var profile = new DockPointerMotion.HoverProfile(pointerIndex, slotSizes, weights, growthBefore);
         for (int index = first; index <= last; index++)
         {
-            double weight = DockPointerMotion.Weight(pointerPosition, index);
+            double weight = profile.WeightAt(index);
             SetPointerTransform(index, 1 + growth * weight,
-                DockPointerMotion.Shift(pointerPosition, index, slotSizes, growth),
-                weight * (slotSizes[index] * growth / 2 + DockPointerMotion.HoverLift * pointerStrength), moving && weight > 0);
+                profile.ShiftAt(index) * growth,
+                weight * (slotSizes[index] * growth / 2 + DockPointerMotion.HoverLift * pointerStrength));
         }
         firstAnimatedSlot = first;
         lastAnimatedSlot = last;
@@ -136,22 +139,21 @@ internal sealed partial class DockWindow
     private void ResetPointerTransforms()
     {
         for (int index = firstAnimatedSlot; index >= 0 && index <= lastAnimatedSlot && index < Slots.Children.Count; index++)
-            SetPointerTransform(index, 1, 0, 0, false);
+            SetPointerTransform(index, 1, 0, 0);
         firstAnimatedSlot = lastAnimatedSlot = -1;
     }
 
-    private void SetPointerTransform(int index, double scale, double along, double lift, bool moving)
+    private void SetPointerTransform(int index, double scale, double along, double lift)
     {
         var icon = (Grid)((Button)Slots.Children[index]).Content;
         var transform = (TransformGroup)icon.RenderTransform;
-        var size = (ScaleTransform)transform.Children[0];
-        var offset = (TranslateTransform)transform.Children[1];
+        var motion = (MatrixTransform)transform.Children[0];
         var position = Movement(along, lift);
-        size.ScaleX = size.ScaleY = scale;
-        offset.X = position.X;
-        offset.Y = position.Y;
+        var matrix = new Matrix(scale, 0, 0, scale, position.X, position.Y);
+        if (motion.Matrix != matrix)
+            motion.Matrix = matrix;
         var image = (Image)icon.Children[1];
-        var scaling = moving ? BitmapScalingMode.Linear : BitmapScalingMode.HighQuality;
+        var scaling = scale > 1.001 ? BitmapScalingMode.Linear : BitmapScalingMode.HighQuality;
         if (RenderOptions.GetBitmapScalingMode(image) != scaling)
             RenderOptions.SetBitmapScalingMode(image, scaling);
     }
@@ -207,5 +209,5 @@ internal sealed partial class DockWindow
         offset.Y = position.Y;
     }
 
-    private static TranslateTransform ClickOffset(Grid icon) => (TranslateTransform)((TransformGroup)icon.RenderTransform).Children[2];
+    private static TranslateTransform ClickOffset(Grid icon) => (TranslateTransform)((TransformGroup)icon.RenderTransform).Children[1];
 }

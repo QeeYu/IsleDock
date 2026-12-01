@@ -39,10 +39,11 @@ internal static class Program
             using var services = new AppModules();
             if (args is ["--integration", var fixtureRoot, var evidence])
                 return VerifyIntegration(app, services, fixtureRoot, evidence);
-            if (args is ["--desktop-pixels"] or ["--desktop-pixels", "--wait-on-desktop"] or ["--desktop-shell-pixels"])
-                return CheckDesktopPixels(app, services, args.Length == 2, args[0] == "--desktop-shell-pixels");
-            if (args is ["--desktop-occlusion"] or ["--show-desktop"])
-                return CheckDesktopOcclusion(app, services, args[0] == "--show-desktop");
+            if (args is ["--desktop-pixels"] or ["--desktop-pixels", "--wait-on-desktop"] or
+                ["--desktop-shell-pixels"] or ["--show-desktop"])
+                return CheckDesktopPixels(app, services, args[0], args.Length == 2);
+            if (args is ["--desktop-occlusion"])
+                return CheckDesktopOcclusion(app, services);
 
             bool preview = !args.Contains("--check");
             using var panel = new DemoPanel();
@@ -74,7 +75,7 @@ internal static class Program
             Check(toolTile.FocusVisualStyle is not null &&
                 toolTile.Template.FindName("Tile", toolTile) is Border { BorderBrush: SolidColorBrush { Color.A: 0 } },
                 "Dock uses a keyboard focus cue and the pointer tile border stays transparent");
-            CheckPointerRendering(window, dock, tool, toolTile, tempTile, calls);
+            CheckPointerRendering(window, dock, tool, toolTile, tempTile, calls, session);
             Click(toolTile);
             Check(panel.Request is { Item.DisplayName: "Tool", Activity: DockFolderActivity.Held, ExplicitClick: false },
                 "a routed button invocation opens held without taking mouse-click focus");
@@ -260,11 +261,12 @@ internal static class Program
         return 0;
     }
 
-    private static int CheckDesktopPixels(Application app, AppModules services, bool waitOnDesktop, bool useShell)
+    private static int CheckDesktopPixels(Application app, AppModules services, string mode, bool waitOnDesktop)
     {
+        var item = Item("像素测试", DockItemKind.Folder);
         var configuration = new DockConfiguration
         {
-            Items = [Item("像素测试", DockItemKind.Folder)],
+            Items = [item],
             Layout = new(AnchorFraction: 0.76, EdgeOffset: 6),
             Behavior = new(SuppressInFullscreen: false)
         };
@@ -281,7 +283,7 @@ internal static class Program
         var physical = bar.PointToScreen(new Point(4, bar.ActualHeight / 2));
         var point = new NativePoint((int)Math.Round(physical.X), (int)Math.Round(physical.Y));
         const uint marker = 0xF30AC5;
-        if (useShell)
+        if (mode is "--desktop-shell-pixels" or "--show-desktop")
         {
             var coverBeforeDesktop = NewCover("显示桌面回归测试窗口", point);
             try
@@ -291,6 +293,11 @@ internal static class Program
                 Check(WaitFor(() => IsOrdinaryWindowCovering(point, desktop, Handle(window), marker)),
                     $"Ordinary window covers the Dock before showing the desktop (point {point}, " +
                     $"foreground {Describe(GetForegroundWindow())}, hit {Describe(WindowFromPoint(point))})");
+                if (mode == "--show-desktop")
+                {
+                    VerifyShowDesktop(dock, item, Handle(window), desktop, point, marker);
+                    return 0;
+                }
                 InvokeShellDesktop("MinimizeAll");
                 try
                 {
@@ -350,7 +357,7 @@ internal static class Program
         finally { _ = ReleaseDC(0, dc); }
     }
 
-    private static int CheckDesktopOcclusion(Application app, AppModules services, bool checkShowDesktop)
+    private static int CheckDesktopOcclusion(Application app, AppModules services)
     {
         DockItem tool = Item("桌面测试工具", DockItemKind.Folder);
         var configuration = new DockConfiguration
@@ -420,8 +427,6 @@ internal static class Program
             Check(HitTopLevel(dockPoint) == first && HitTopLevel(panelPoint) == second &&
                 GetForegroundWindow() == beforeShow, "Repeated hotkeys keep both surfaces below ordinary applications");
 
-            if (checkShowDesktop)
-                VerifyShowDesktop(dock, tool, firstCover, dockHandle, dockPoint);
         }
         finally
         {
@@ -441,35 +446,53 @@ internal static class Program
         return 0;
     }
 
-    private static void VerifyShowDesktop(IDockSurface dock, DockItem item, Window cover, nint dockHandle, NativePoint point)
+    private static void VerifyShowDesktop(IDockSurface dock, DockItem item, nint dockHandle, nint desktop,
+        NativePoint point, uint marker)
     {
-        ActivateTestCover(cover);
-        Check(WaitFor(() => GetForegroundWindow() == Handle(cover)), "test cover has foreground before Win+D");
-        InvokeShellDesktop("ToggleDesktop");
+        bool isSibling = GetAncestor(dockHandle, 1) != desktop;
+        var initialBounds = RectOf(dockHandle);
+        bool fellBehindDesktop = false;
+        bool markerAppeared = false;
+        bool markerDisappeared = false;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        PressWindowsD();
         try
         {
-            bool dockHit = WaitFor(() => WindowFromPoint(point) == dockHandle);
-            Check(dockHit, $"actual Win+D exposes the Dock as the mouse hit target. Hit {Describe(WindowFromPoint(point))}, " +
-                $"foreground {Describe(GetForegroundWindow())}, Dock {Describe(dockHandle)} " +
-                $"visible {DockWindows.IsWindowVisible(dockHandle)}, cover visible {DockWindows.IsWindowVisible(Handle(cover))}.");
-            Check(dock.TryGetAnchor(item.Id, out _), "Dock remains usable on the shown desktop");
-            Pump(400);
+            while (clock.ElapsedMilliseconds < 1000)
+            {
+                if (isSibling)
+                {
+                    var stack = TopLevelWindows();
+                    fellBehindDesktop |= stack.IndexOf(dockHandle) > stack.IndexOf(desktop);
+                }
+                bool markerVisible = ReadScreenPixel(point) == marker;
+                markerDisappeared |= markerAppeared && !markerVisible;
+                markerAppeared |= markerVisible;
+                Pump(8);
+            }
+            Check(!fellBehindDesktop, "Dock stays above the Explorer desktop throughout Win+D");
+            Check(markerAppeared && !markerDisappeared, "Dock pixels appear once and stay visible through Win+D");
+            Check(WindowFromPoint(point) == dockHandle && dock.TryGetAnchor(item.Id, out _) && RectOf(dockHandle) == initialBounds,
+                "Win+D exposes the Dock hit target at its original position");
         }
         finally
         {
-            InvokeShellDesktop("ToggleDesktop");
+            PressWindowsD();
             Pump(250);
         }
 
-        nint desktop = DesktopWindowLayer.FindDesktopHost();
-        bool covered = WaitFor(() =>
-        {
-            var stack = TopLevelWindows();
-            int coveringWindow = stack.IndexOf(HitTopLevel(point));
-            return coveringWindow >= 0 && coveringWindow < stack.IndexOf(desktop);
-        });
-        Check(covered, $"second Win+D restores ordinary window occlusion. Hit {Describe(HitTopLevel(point))}, " +
-            $"foreground {Describe(GetForegroundWindow())}.");
+        Check(WaitFor(() => IsOrdinaryWindowCovering(point, desktop, dockHandle, marker)),
+            "Second Win+D restores ordinary window occlusion of Dock pixels and input");
+    }
+
+    private static void PressWindowsD()
+    {
+        const ushort windows = 0x5B;
+        const ushort d = 0x44;
+        const uint keyUp = 2;
+        NativeKeyboardInput[] input = [new(windows), new(d), new(d, keyUp), new(windows, keyUp)];
+        Check(SendInput((uint)input.Length, input, Marshal.SizeOf<NativeKeyboardInput>()) == input.Length,
+            "Send the Windows+D keyboard shortcut");
     }
 
     private static void InvokeShellDesktop(string action)
@@ -611,24 +634,25 @@ internal static class Program
     private static void CheckPointerMotion()
     {
         double[] sizes = [30, 72, 46, 24, 60, 36, 28, 50, 46];
-        const double growth = 1;
         Check(DockPointerMotion.Position(55, [15, 95, 154]) == 0.5 && DockPointerMotion.Position(154, [15, 95, 154]) == 2,
             "unequal slots map the mouse position continuously between their centers");
         Check(DockPointerMotion.Weight(4, 4) == 1 &&
             DockPointerMotion.Weight(4.5, 4) == DockPointerMotion.Weight(4.5, 5) &&
             DockPointerMotion.Weight(4.8, 4) < DockPointerMotion.Weight(4.8, 5),
             "magnification transfers continuously between adjacent icons");
-        Check(DockPointerMotion.Shift(4, 4, sizes, growth) == 0 &&
-            DockPointerMotion.Shift(4, 3, sizes, growth) < 0 &&
-            DockPointerMotion.Shift(4, 5, sizes, growth) > 0, "neighbors move away without shifting the focus");
+        Span<double> weights = stackalloc double[DockPointerMotion.WeightBufferSize];
+        Span<double> growthBefore = stackalloc double[DockPointerMotion.WeightBufferSize + 1];
+        var centered = new DockPointerMotion.HoverProfile(4, sizes, weights, growthBefore);
+        Check(centered.ShiftAt(4) == 0 && centered.ShiftAt(3) < 0 && centered.ShiftAt(5) > 0,
+            "neighbors move away without shifting the focus");
         bool gapsHold = true;
         foreach (double pointer in new[] { 0, 0.3, 4d, 4.5, 7.4, 8 })
         {
+            var profile = new DockPointerMotion.HoverProfile(pointer, sizes, weights, growthBefore);
             for (int index = 0; index < sizes.Length - 1; index++)
             {
-                double separation = DockPointerMotion.Shift(pointer, index + 1, sizes, growth) -
-                    DockPointerMotion.Shift(pointer, index, sizes, growth);
-                double required = growth * (sizes[index] * DockPointerMotion.Weight(pointer, index) +
+                double separation = profile.ShiftAt(index + 1) - profile.ShiftAt(index);
+                double required = (sizes[index] * DockPointerMotion.Weight(pointer, index) +
                     sizes[index + 1] * DockPointerMotion.Weight(pointer, index + 1)) / 2;
                 gapsHold &= Math.Abs(separation - required) < 0.001;
             }
@@ -637,7 +661,7 @@ internal static class Program
     }
 
     private static void CheckPointerRendering(Window window, IDockSurface dock, DockItem firstItem,
-        Button first, Button next, DemoLauncher icons)
+        Button first, Button next, DemoLauncher icons, ConfigurationSession session)
     {
         if (!SystemParameters.ClientAreaAnimation)
         {
@@ -648,12 +672,11 @@ internal static class Program
         var update = typeof(DockWindow).GetMethod("UpdatePointerMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var clear = typeof(DockWindow).GetMethod("ClearPointerMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
         TransformGroup Motion(Button button) => (TransformGroup)((FrameworkElement)button.Content).RenderTransform;
-        ScaleTransform Scale(Button button) => (ScaleTransform)Motion(button).Children[0];
-        TranslateTransform Move(Button button) => (TranslateTransform)Motion(button).Children[1];
+        Matrix State(Button button) => ((MatrixTransform)Motion(button).Children[0]).Matrix;
         Check(dock.TryGetAnchor(firstItem.Id, out DockAnchor? before), "motion test has a visible folder anchor");
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
         Pump(220);
-        Check(Scale(first).ScaleX > Scale(next).ScaleX && Move(first).Y < 0 && Move(next).X > 0,
+        Check(State(first).M11 > State(next).M11 && State(first).OffsetY < 0 && State(next).OffsetX > 0,
             "hover lifts the centered icon and pushes its neighbor to the side");
         Rect Bounds(FrameworkElement element) => element.TransformToAncestor(window)
             .TransformBounds(new Rect(new Size(element.ActualWidth, element.ActualHeight)));
@@ -664,31 +687,45 @@ internal static class Program
             "a compact visible frame allows the lifted icon to draw completely above it");
         var midpoint = (VisualTreeHelper.GetOffset(first).X + VisualTreeHelper.GetOffset(next).X + first.ActualWidth) / 2;
         update.Invoke(window, [new Point(midpoint, first.ActualHeight / 2)]);
-        Check(Scale(first).ScaleX > Scale(next).ScaleX, "pointer movement does not instantly jump to the next scale");
+        Check(State(first).M11 > State(next).M11, "pointer movement does not instantly jump to the next scale");
         Pump(220);
-        Check(Math.Abs(Scale(first).ScaleX - Scale(next).ScaleX) < 0.01 && Scale(first).ScaleX > 1,
+        Check(Math.Abs(State(first).M11 - State(next).M11) < 0.01 && State(first).M11 > 1,
             "both real buttons enlarge between adjacent slots");
         Check(dock.TryGetAnchor(firstItem.Id, out DockAnchor? after) && before == after,
             "animated icons do not move the folder popup anchor");
         clear.Invoke(window, [true]);
         Pump(240);
         var activeMotion = typeof(DockWindow).GetField("motionSubscribed", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        Check(Scale(first).ScaleX == 1 && Move(next).X == 0 && activeMotion.GetValue(window) is false,
+        Check(State(first).IsIdentity && State(next).IsIdentity && activeMotion.GetValue(window) is false,
             "leaving eases the icons to rest and turns off frame updates");
         Check(icons.IconSizes.Count > 0 && icons.IconSizes.Min() >= 47,
             "icons are fetched once at their maximum animated size at 100% DPI or above");
         var pulse = typeof(DockWindow).GetMethod("PlayClickMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
         Pump(235);
-        double hoverScale = Scale(first).ScaleX;
+        double hoverScale = State(first).M11;
         pulse.Invoke(window, [first]);
-        var pulseOffset = (TranslateTransform)Motion(first).Children[2];
+        var pulseOffset = (TranslateTransform)Motion(first).Children[1];
         Pump(65);
-        Check(Scale(first).ScaleX == hoverScale && pulseOffset.Y < 0 && viewport.Contains(Bounds(icon)),
+        Check(State(first).M11 == hoverScale && pulseOffset.Y < 0 && viewport.Contains(Bounds(icon)),
             "click briefly lifts the icon within the drawable area and keeps the hover magnification");
         Pump(155);
-        Check(Scale(first).ScaleX == hoverScale && pulseOffset.Y == 0, "the click settles into the existing hover position");
+        Check(State(first).M11 == hoverScale && pulseOffset.Y == 0, "the click settles into the existing hover position");
         clear.Invoke(window, [false]);
+
+        var edit = session.BeginEdit();
+        var original = session.Effective;
+        session.Preview(edit, original with { Layout = original.Layout with { Magnification = 1.65 } });
+        Pump();
+        update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        Pump(240);
+        Check(Math.Abs(State(first).M11 - 1.65) < 0.01, "the configured hover size controls the actual dock drawing");
+        session.Preview(edit, original with { Layout = original.Layout with { Magnification = 1 } });
+        Pump();
+        update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        Check(State(first).IsIdentity && activeMotion.GetValue(window) is false, "100 percent disables idle hover rendering");
+        session.CancelPreview(edit);
+        Pump();
     }
 
     private static void CheckDockMenu(Window window, Button folder, Button application)
@@ -804,6 +841,18 @@ internal static class Program
 
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct NativeRect(int Left, int Top, int Right, int Bottom);
+
+    // Win32 INPUT contains a type and a union of mouse, keyboard, and hardware input. The x64 union starts at byte 8.
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    private readonly struct NativeKeyboardInput(ushort key, uint flags = 0)
+    {
+        [FieldOffset(0)] private readonly uint type = 1;
+        [FieldOffset(8)] private readonly ushort virtualKey = key;
+        [FieldOffset(12)] private readonly uint keyboardFlags = flags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint SendInput(uint count, NativeKeyboardInput[] input, int size);
 
     private delegate bool WindowEnumeration(nint window, nint data);
 

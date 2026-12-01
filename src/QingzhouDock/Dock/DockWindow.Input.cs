@@ -85,7 +85,7 @@ internal sealed partial class DockWindow
             VerticalAlignment = VerticalAlignment.Center
         };
         placeholder.SetResourceReference(TextBlock.ForegroundProperty, "DockForeground");
-        var image = new Image { Stretch = Stretch.Uniform, Visibility = Visibility.Collapsed };
+        var image = new Image { Stretch = Stretch.Uniform, Visibility = Visibility.Hidden };
         RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
         icon.Children.Add(placeholder);
         icon.Children.Add(image);
@@ -455,6 +455,9 @@ internal sealed partial class DockWindow
         foreach (DockTile tile in tiles.Values)
         {
             int pixels = Math.Clamp((int)Math.Ceiling(tile.Item.ResolveIconSize(effective.Layout) * scale), 16, 512);
+            // Reuse a nearby higher resolution while size and magnification sliders move.
+            int step = pixels <= 96 ? 8 : 32;
+            pixels = (pixels + step - 1) / step * step;
             if (pixels == tile.RequestedIconPixels)
                 continue;
             tile.RequestedIconPixels = pixels;
@@ -470,15 +473,21 @@ internal sealed partial class DockWindow
         {
             ShellSourceIdentity identity = Identity(tile.Item);
             ShellIconResult result = await context.Icons.GetIconAsync(
-                new ShellIconRequest(identity, pixels, generation, tile.Item.Icon), cancellationToken);
-            if (cancellationToken.IsCancellationRequested || generation != tile.IconGeneration || result.Generation != generation ||
-                result.StableId != identity.StableId || result is not { Status: ShellIconStatus.Loaded, Image: not null } ||
-                tile.Image.Parent is not Grid icon || icon.Children[0] is not TextBlock glyph)
+                new ShellIconRequest(identity, pixels, generation, tile.Item.Icon), cancellationToken).ConfigureAwait(false);
+            if (result.Generation != generation || result.StableId != identity.StableId ||
+                result is not { Status: ShellIconStatus.Loaded, Image: { } image })
                 return;
 
-            glyph.Visibility = Visibility.Collapsed;
-            tile.Image.Source = result.Image;
-            tile.Image.Visibility = Visibility.Visible;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (cancellationToken.IsCancellationRequested || generation != tile.IconGeneration ||
+                    tile.Image.Parent is not Grid icon || icon.Children[0] is not TextBlock glyph)
+                    return;
+
+                tile.Image.Source = image;
+                tile.Image.Visibility = Visibility.Visible;
+                glyph.Visibility = Visibility.Hidden;
+            }, DispatcherPriority.Background, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception exception) { System.Diagnostics.Debug.WriteLine(exception); }

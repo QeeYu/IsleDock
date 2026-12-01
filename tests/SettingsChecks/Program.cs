@@ -22,7 +22,7 @@ internal static class Program
         try
         {
             string baseDir = args.Length == 1 ? Path.GetFullPath(args[0]) : Path.GetTempPath();
-            string run = Path.Combine(baseDir, $"settings07-{Guid.NewGuid():N}");
+            string run = Path.Combine(baseDir, $"settings-{Guid.NewGuid():N}");
             Directory.CreateDirectory(run);
             var app = new Application
             {
@@ -63,20 +63,35 @@ internal static class Program
         var window = (Window)surface;
         surface.Show();
         Pump(60);
-        Capture(window, Path.Combine(run, "01-first-run.png"));
+        var navigation = (ListBox)window.FindName("Navigation")!;
+        Check(navigation.Items.OfType<ListBoxItem>().Select(AutomationProperties.GetName).SequenceEqual(
+            ["Dock 外观", "位置与显示", "文件夹面板", "操作与快捷键", "固定项目", "启动与备份"]) &&
+            AutomationProperties.GetName((ListBoxItem)navigation.SelectedItem) == "Dock 外观", "navigation opens appearance and groups related settings");
+        WaitUntil(() => Children(window).OfType<Image>().Count(image => image.Source is not null) >= 4);
+        Capture(window, Path.Combine(run, "01-dock-light.png"));
+        Go(window, "固定项目");
         window.GetType().GetMethod("AddPaths", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [new[] { folder, document }]);
         Pump(50);
         Check(session.Effective.Items.Select(item => item.Kind).SequenceEqual([DockItemKind.Folder, DockItemKind.Document]), "manual files and folder enter draft in order");
         WaitUntil(() => Children(window).OfType<Image>().Any(image => image.Source is not null));
         Capture(window, Path.Combine(run, "02-items-light.png"));
-        Go(window, 1);
+        Go(window, "Dock 外观");
         ComboAt(window, "主题").SelectedIndex = 2;
-        Go(window, 0);
+        surface.ShowItem(session.Effective.Items[0].Id);
+        Pump(55);
+        var itemList = Find<ListBox>(window, list => AutomationProperties.GetName(list) == "固定项目列表");
+        Check(AutomationProperties.GetName((ListBoxItem)navigation.SelectedItem) == "固定项目" && itemList.SelectedIndex == 0 &&
+            Find<TextBox>(window, box => AutomationProperties.GetName(box) == "源文件或网址").Text == folder,
+            "ShowItem navigates to and opens the requested item detail");
+        surface.ShowItem(session.Effective.Items[1].Id);
+        Pump(55);
+        Check(Find<TextBox>(window, box => AutomationProperties.GetName(box) == "源文件或网址").Text == document,
+            "ShowItem can switch items while the fixed-items page is open");
         WaitUntil(() => Children(window).OfType<Image>().Any(image => image.Source is not null));
         Capture(window, Path.Combine(run, "02-items-dark.png"));
-        Go(window, 1);
+        Go(window, "Dock 外观");
         ComboAt(window, "主题").SelectedIndex = 0;
-        Go(window, 0);
+        Go(window, "固定项目");
         Click(window, "上移");
         Check(session.Effective.Items[0].Kind == DockItemKind.Document, "reorder preserves items");
         Click(window, "解除固定");
@@ -86,16 +101,28 @@ internal static class Program
         Check(Wait(new ConfigurationStore(Path.GetDirectoryName(store.ConfigurationPath)!).LoadAsync()).Configuration.Items[0].Source.Path == folder,
             "manual save reopens with the same source");
 
-        Go(window, 1);
+        Go(window, "Dock 外观");
         _ = Find<Border>(window, border => AutomationProperties.GetName(border) == "Dock 外观预览");
         Check(Children(window).OfType<Border>().All(border => AutomationProperties.GetName(border) != "文件夹面板外观预览"),
             "the appearance page shows only the Dock preview");
         SliderAt(window, "Dock 图标大小").Value = 61;
         SliderAt(window, "Dock 背景不透明度").Value = 0;
         SliderAt(window, "Dock 图标间距").Value = 16;
-        SliderAt(window, "离边距离").Value = 0;
+        var hoverPreview = Find<Border>(window, border => AutomationProperties.GetName(border) == "悬停放大预览");
+        double LargestSample() => Children(hoverPreview).OfType<Image>().Max(image => ((Grid)VisualTreeHelper.GetParent(image)).Width);
+        var magnification = SliderAt(window, "悬停放大");
+        Check(magnification is { Minimum: 100, Maximum: 200, Value: 130 } && LargestSample() == 61 * 1.3,
+            "hover magnification starts at 130 percent with a scaled preview");
+        magnification.Value = 100;
+        Check(LargestSample() == 61, "100 percent keeps the original icon size in the comparison");
+        magnification.Value = 160;
+        Check(LargestSample() == 61 * 1.6 && session.Effective.Layout.Magnification == 1.6 && session.Committed.Layout.Magnification == 1.3,
+            "hover magnification updates the settings preview and effective Dock before saving");
         ComboAt(window, "主题").SelectedIndex = 2;
-        Go(window, 3);
+        Go(window, "位置与显示");
+        SliderAt(window, "离边距离").Value = 0;
+        Capture(window, Path.Combine(run, "03-display-dark.png"));
+        Go(window, "文件夹面板");
         var folderPreview = Find<Border>(window, border => AutomationProperties.GetName(border) == "文件夹面板外观预览");
         var sampleTiles = Children(folderPreview).OfType<StackPanel>().Where(panel => panel.Orientation == Orientation.Vertical).ToArray();
         var initialTileWidth = sampleTiles[0].Width;
@@ -106,28 +133,32 @@ internal static class Program
         Check(sampleTiles.Length == 3 && sampleTiles.All(tile => tile.Width > initialTileWidth && tile.Margin.Left > initialTileGap),
             "the folder samples update size and spacing in place");
         Capture(window, Path.Combine(run, "03-folder-dark.png"));
-        Go(window, 1);
+        Go(window, "Dock 外观");
         Check(session.Effective.Layout is { Theme: DockTheme.Dark, IconSize: 61, IconSpacing: 16, EdgeOffset: 0,
-                FolderPanelIconSize: 58, FolderPanelIconSpacing: 13, FolderPanelGap: 2, BackgroundOpacity: 0 },
+                FolderPanelIconSize: 58, FolderPanelIconSpacing: 13, FolderPanelGap: 2, BackgroundOpacity: 0, Magnification: 1.6 },
             "appearance stages dark theme, both sizes, spacing, and zero opacity");
         Capture(window, Path.Combine(run, "03-appearance-dark.png"));
         Click(window, "撤销更改");
         Check(session.Effective.Layout == session.Committed.Layout && session.Effective.Layout == new DockLayout(), "undo restores all appearance settings");
         SliderAt(window, "Dock 图标大小").Value = 64;
         SliderAt(window, "Dock 背景不透明度").Value = 28;
-        Go(window, 3);
+        SliderAt(window, "悬停放大").Value = 160;
+        Go(window, "文件夹面板");
         SliderAt(window, "面板图标大小").Value = 70;
+        var closeDelay = SliderAt(window, "移开后关闭等待");
+        Check(!closeDelay.IsEnabled, "the close delay is disabled until automatic closing is enabled");
         Find<CheckBox>(window, check => Equals(check.Content, "指针移开后关闭点击打开的面板")).IsChecked = true;
-        SliderAt(window, "移开后关闭等待").Value = 800;
+        Check(closeDelay.IsEnabled, "enabling automatic closing enables its delay in place");
+        closeDelay.Value = 800;
         Click(window, "保存设置");
         WaitUntil(() => session.Committed.Layout.IconSize == 64 && !Busy(window));
         var saved = Wait(store.LoadAsync()).Configuration;
-        Check(saved.Layout is { IconSize: 64, FolderPanelIconSize: 70, BackgroundOpacity: 0.28 },
+        Check(saved.Layout is { IconSize: 64, FolderPanelIconSize: 70, BackgroundOpacity: 0.28, Magnification: 1.6 },
             "appearance persists after reloading from disk");
         Check(saved.Behavior is { AutoCloseHeldFoldersOnPointerLeave: true, FolderLeaveDelayMs: 800 },
             "held-folder auto-close and its delay persist");
 
-        Go(window, 0);
+        Go(window, "固定项目");
         var followDefault = Find<CheckBox>(window, check => Equals(check.Content, "跟随 Dock 默认大小"));
         var itemSize = SliderAt(window, "此项目图标大小");
         Check(followDefault.IsChecked == true && !itemSize.IsEnabled && itemSize.Value == 64,
@@ -144,8 +175,16 @@ internal static class Program
         WaitUntil(() => session.Committed.Items[0].IconSize == 48 && !Busy(window));
         Check(Wait(store.LoadAsync()).Configuration.Items[0].IconSize == 48, "individual size persists after reloading from disk");
 
-        Go(window, 4);
-        Capture(window, Path.Combine(run, "04-behavior.png"));
+        Go(window, "操作与快捷键");
+        ComboAt(window, "新开应用窗口").SelectedIndex = 1;
+        Find<CheckBox>(window, check => Equals(check.Content, "减少动画")).IsChecked = true;
+        Check(session.Effective.Behavior is { NewWindowGesture: DockNewWindowGesture.MiddleClick, ReduceMotion: true } &&
+            Find<TextBox>(window, box => AutomationProperties.GetName(box) == "唤出 Dock 快捷键").IsEnabled,
+            "gesture, reduced motion, and the Dock shortcut are available together");
+        Click(window, "撤销更改");
+        Capture(window, Path.Combine(run, "04-commands-light.png"));
+        Go(window, "启动与备份");
+        Capture(window, Path.Combine(run, "05-system-light.png"));
         Find<CheckBox>(window, check => Equals(check.Content, "登录 Windows 时启动轻舟 Dock")).IsChecked = true;
         Check(!startup.Enabled && session.Effective.Behavior.StartWithWindows, "startup option stages without writing OS state");
         using (var locked = new FileStream(store.ConfigurationPath, FileMode.Open, FileAccess.Read, FileShare.None))
@@ -161,6 +200,21 @@ internal static class Program
 
         Check(runtime.ReadStartup().Enabled == true && new StartupRegistration(isolated: true).Read().Enabled is null,
             "startup reports actual backend state and protects an isolated profile");
+
+        Go(window, "Dock 外观");
+        SliderAt(window, "悬停放大").Value = 172;
+        Click(window, "保存设置");
+        WaitUntil(() => session.Committed.Layout.Magnification == 1.72 && !Busy(window));
+        Go(window, "启动与备份");
+        Click(window, "恢复上一份备份");
+        WaitUntil(() => session.Committed.Layout.Magnification == 1.6 && !Busy(window));
+        Check(Status(window).Contains("已恢复") && Wait(store.LoadAsync()).Configuration.Layout.Magnification == 1.6,
+            "the recovery action restores the previously saved configuration");
+
+        window.Width = window.MinWidth;
+        window.Height = window.MinHeight;
+        Go(window, "Dock 外观");
+        Capture(window, Path.Combine(run, "06-dock-compact.png"));
     }
 
     private static void CheckAppearanceDefaults(string run)
@@ -232,9 +286,10 @@ internal static class Program
         button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent, button));
         Pump(40);
     }
-    private static void Go(Window window, int index)
+    private static void Go(Window window, string name)
     {
-        ((ListBox)window.FindName("Navigation")!).SelectedIndex = index;
+        var navigation = (ListBox)window.FindName("Navigation")!;
+        navigation.SelectedItem = navigation.Items.OfType<ListBoxItem>().Single(item => AutomationProperties.GetName(item) == name);
         Pump(60);
     }
     private static Slider SliderAt(Window window, string name) => Find<Slider>(window, slider => AutomationProperties.GetName(slider) == name);

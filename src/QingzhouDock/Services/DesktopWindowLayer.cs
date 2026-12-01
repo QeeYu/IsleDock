@@ -7,6 +7,7 @@ namespace QingzhouDock.Services;
 // that host as nonactivating tool windows so Win32 hit-testing and DWM rendering agree.
 public static class DesktopWindowLayer
 {
+    private const int OwnerIndex = -8;
     private const int Style = -16;
     private const int ExtendedStyle = -20;
     private const int Child = 0x40000000;
@@ -28,6 +29,7 @@ public static class DesktopWindowLayer
     private const uint Parent = 1;
     private const uint Root = 2;
     private const uint PreviousWindow = 3;
+    private const uint Owner = 4;
     private const string DesktopSurfaceProperty = "QingzhouDock.DesktopSurface";
     private static nint shell;
     private static nint desktopHost;
@@ -35,13 +37,19 @@ public static class DesktopWindowLayer
     public static bool TryAttach(nint window) => TryAttach(window, preserveVisibility: false);
 
     internal static bool TryAttach(nint window, bool preserveVisibility)
+        => TryAttach(window, preserveVisibility, followDesktopOrder: false);
+
+    internal static bool TryAttachDock(nint window)
+        => TryAttach(window, preserveVisibility: false, followDesktopOrder: true);
+
+    private static bool TryAttach(nint window, bool preserveVisibility, bool followDesktopOrder)
     {
         var host = FindDesktopHost();
         if (host == 0 || !IsAlive(window))
             return false;
 
         if (UsesSiblingPlacement(host))
-            return AttachSibling(window, host, preserveVisibility);
+            return AttachSibling(window, host, preserveVisibility, followDesktopOrder);
 
         if (GetAncestor(window, Parent) == host && (GetWindowLongPtr(window, Style) & Child) != 0)
             return true;
@@ -186,7 +194,7 @@ public static class DesktopWindowLayer
             (foreground == GetShellWindow() && IsWindowVisible(host));
     }
 
-    private static bool AttachSibling(nint window, nint host, bool preserveVisibility)
+    private static bool AttachSibling(nint window, nint host, bool preserveVisibility, bool followDesktopOrder)
     {
         if (IsDesktopSibling(window))
             return true;
@@ -201,11 +209,18 @@ public static class DesktopWindowLayer
             SetWindowLongPtr(window, Style, (style | Popup) & ~Child);
         }
         SetWindowLongPtr(window, ExtendedStyle, (extended | ToolWindow) & ~(Topmost | AppWindow));
-        if (!SetPropW(window, DesktopSurfaceProperty, 1))
+        if (!SetPropW(window, DesktopSurfaceProperty, host))
             return false;
+
+        // Explorer moves its owned windows with the desktop on Win+D, before foreground notifications settle.
+        var previousOwner = followDesktopOrder ? GetWindow(window, Owner) : 0;
+        if (followDesktopOrder)
+            _ = SetWindowLongPtr(window, OwnerIndex, host);
         if (SetWindowPos(window, SiblingInsertionPoint(host, window), 0, 0, 0, 0,
             NoMove | NoSize | NoActivate | NoOwnerZOrder | FrameChanged))
             return true;
+        if (followDesktopOrder)
+            _ = SetWindowLongPtr(window, OwnerIndex, previousOwner);
         RemovePropW(window, DesktopSurfaceProperty);
         return false;
     }
@@ -221,7 +236,7 @@ public static class DesktopWindowLayer
 
     private static bool UsesSiblingPlacement(nint host) => (GetWindowLongPtr(host, ExtendedStyle) & NoRedirectionBitmap) != 0;
     private static bool IsDesktopSibling(nint window) =>
-        window != 0 && GetPropW(window, DesktopSurfaceProperty) != 0 &&
+        window != 0 && desktopHost != 0 && GetPropW(window, DesktopSurfaceProperty) == desktopHost &&
         (GetWindowLongPtr(window, ExtendedStyle) & Topmost) == 0;
 
     public static bool IsAlive(nint window) => window != 0 && IsWindow(window);

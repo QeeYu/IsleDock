@@ -3,6 +3,7 @@ namespace QingzhouDock.Dock;
 internal static class DockPointerMotion
 {
     private const double Radius = 2.2;
+    internal const int WeightBufferSize = (int)(2 * Radius) + 1;
     internal const double HoverLift = 5;
     internal const double ClickLift = 3;
 
@@ -23,25 +24,52 @@ internal static class DockPointerMotion
         return next - 1 + (axis - centers[next - 1]) / (centers[next] - centers[next - 1]);
     }
 
-    // Keep the point beneath the cursor stationary as the row expands around it.
-    internal static double Shift(double pointerIndex, int index, double[] sizes, double growthFactor)
+    internal readonly ref struct HoverProfile
     {
-        var left = (int)Math.Floor(pointerIndex);
-        var right = Math.Min(left + 1, sizes.Length - 1);
-        double fraction = pointerIndex - left;
-        double pivot = GrowthBefore(pointerIndex, left, sizes) * (1 - fraction) +
-            GrowthBefore(pointerIndex, right, sizes) * fraction;
-        return growthFactor * (GrowthBefore(pointerIndex, index, sizes) - pivot);
-    }
+        private readonly int first;
+        private readonly ReadOnlySpan<double> weights;
+        private readonly ReadOnlySpan<double> growthBefore;
+        private readonly double pivot;
 
-    private static double GrowthBefore(double pointerIndex, int index, double[] sizes)
-    {
-        int start = Math.Max(0, (int)Math.Ceiling(pointerIndex - Radius));
-        int end = Math.Min(index, Math.Min(sizes.Length - 1, (int)Math.Floor(pointerIndex + Radius)));
-        double growth = 0;
-        for (int item = start; item <= end; item++)
-            growth += sizes[item] * Weight(pointerIndex, item) * (item == index ? 0.5 : 1);
-        return growth;
+        internal HoverProfile(double pointer, double[] sizes, Span<double> weightsBuffer, Span<double> growthBuffer)
+        {
+            first = Math.Max(0, (int)Math.Ceiling(pointer - Radius));
+            int last = Math.Min(sizes.Length - 1, (int)Math.Floor(pointer + Radius));
+            int count = last - first + 1;
+            weights = weightsBuffer[..count];
+            growthBefore = growthBuffer[..(count + 1)];
+            growthBuffer[0] = 0;
+            for (int index = 0; index < count; index++)
+            {
+                double weight = Weight(pointer, first + index);
+                weightsBuffer[index] = weight;
+                growthBuffer[index + 1] = growthBuffer[index] + sizes[first + index] * weight;
+            }
+
+            // Keep the point beneath the cursor stationary as the row expands around it.
+            int left = (int)Math.Floor(pointer);
+            pivot = 0;
+            double leftCenter = CenterGrowth(left);
+            pivot = leftCenter + (CenterGrowth(Math.Min(left + 1, sizes.Length - 1)) - leftCenter) * (pointer - left);
+        }
+
+        internal double WeightAt(int index)
+        {
+            int relative = index - first;
+            return (uint)relative < (uint)weights.Length ? weights[relative] : 0;
+        }
+
+        internal double ShiftAt(int index) => CenterGrowth(index) - pivot;
+
+        private double CenterGrowth(int index)
+        {
+            int relative = index - first;
+            if (relative < 0)
+                return 0;
+            if (relative >= weights.Length)
+                return growthBefore[^1];
+            return (growthBefore[relative] + growthBefore[relative + 1]) / 2;
+        }
     }
 
     internal static double RunClearance(double growth) => Math.Ceiling(growth * Radius);

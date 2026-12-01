@@ -25,6 +25,7 @@ internal sealed partial class FolderPanelWindow : Window
     private const string PressColor = "FolderPanelPressed";
     private const string AccentColor = "FolderPanelAccent";
     private static readonly TimeSpan OpeningDuration = TimeSpan.FromMilliseconds(210);
+    private static readonly TimeSpan SideOpeningDuration = TimeSpan.FromMilliseconds(170);
 
     private readonly Grid openingHost = new();
     private readonly Grid openingVisual = new();
@@ -48,8 +49,10 @@ internal sealed partial class FolderPanelWindow : Window
     private RectangleGeometry? openingClip;
     private TranslateTransform? openingOffset;
     private Rect fullOpeningRect;
+    private TimeSpan openingDuration;
     private AnimationClock? openingClock;
     private DispatcherOperation? pendingPresentation;
+    private long openingVersion;
     private bool openingCloaked;
     private bool attachedToDesktop;
     private bool heldOnDesktop;
@@ -117,7 +120,7 @@ internal sealed partial class FolderPanelWindow : Window
         openingVisual.Measure(new Size(240, 140));
     }
 
-    internal void PrepareOpening(FolderPanelPlacement placement, bool reduceMotion)
+    internal void PrepareOpening(FolderPanelPlacement placement, bool reduceMotion, bool sidePane)
     {
         CancelOpening();
         // A reused layered HWND can show its previous pixels before WPF submits the new visual.
@@ -125,6 +128,7 @@ internal sealed partial class FolderPanelWindow : Window
         if (reduceMotion || !SystemParameters.ClientAreaAnimation)
             return;
 
+        openingDuration = sidePane ? SideOpeningDuration : OpeningDuration;
         var width = (placement.Bounds.Right - placement.Bounds.Left) / placement.Scale;
         var height = (placement.Bounds.Bottom - placement.Bounds.Top) / placement.Scale;
         fullOpeningRect = new Rect(0, 0, width, height);
@@ -160,13 +164,16 @@ internal sealed partial class FolderPanelWindow : Window
         pendingPresentation = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(PresentOpening));
     }
 
-    private void PresentOpening()
+    private async void PresentOpening()
     {
         pendingPresentation = null;
         if (openingCloaked)
         {
-            // Rendering fires before WPF submits this frame. Release the cloak after the compositor sees it.
-            PanelNative.FlushComposition();
+            // Keep processing input while DWM finishes the first frame of the reused window.
+            var version = openingVersion;
+            await Task.Run(PanelNative.FlushComposition);
+            if (version != openingVersion)
+                return;
             PanelNative.SetWindowCloak(Handle, false);
             openingCloaked = false;
         }
@@ -174,12 +181,12 @@ internal sealed partial class FolderPanelWindow : Window
             return;
 
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var reveal = new RectAnimation(openingClip.Rect, fullOpeningRect, OpeningDuration) { EasingFunction = ease };
+        var reveal = new RectAnimation(openingClip.Rect, fullOpeningRect, openingDuration) { EasingFunction = ease };
         openingClock = reveal.CreateClock();
         openingClock.Completed += OpeningCompleted;
         openingClip.ApplyAnimationClock(RectangleGeometry.RectProperty, openingClock);
         var horizontal = openingOffset.X != 0;
-        var translation = new DoubleAnimation(horizontal ? openingOffset.X : openingOffset.Y, 0, OpeningDuration)
+        var translation = new DoubleAnimation(horizontal ? openingOffset.X : openingOffset.Y, 0, openingDuration)
             { EasingFunction = ease };
         openingOffset.BeginAnimation(horizontal ? TranslateTransform.XProperty : TranslateTransform.YProperty, translation);
     }
@@ -190,6 +197,7 @@ internal sealed partial class FolderPanelWindow : Window
 
     internal void CancelOpening()
     {
+        openingVersion++;
         CompositionTarget.Rendering -= QueueOpeningPresentation;
         pendingPresentation?.Abort();
         pendingPresentation = null;

@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
@@ -17,7 +18,7 @@ internal sealed partial class DockSettingsSurface
 
     private StackPanel BuildItems()
     {
-        var page = PageHeader("项目与图标", "管理 Dock 里的文件、程序与文件夹。");
+        var page = PageHeader("固定项目");
         var group = Column();
         var heading = new DockPanel { Margin = new Thickness(0, 0, 0, 12), LastChildFill = true };
         var toolbar = new WrapPanel();
@@ -44,9 +45,8 @@ internal sealed partial class DockSettingsSurface
         DockPanel.SetDock(toolbar, System.Windows.Controls.Dock.Right);
         heading.Children.Add(toolbar);
         var explanation = Column();
-        explanation.Children.Add(Text("固定项目", 18, heading: true));
-        var hint = Text("列表顺序与 Dock 一致，可拖动重排。", 12, muted: true);
-        hint.Margin = new Thickness(0, 4, 0, 0);
+        var hint = Text("拖动项目调整 Dock 顺序。", 13, muted: true);
+        hint.Margin = new Thickness(0, 7, 10, 0);
         explanation.Children.Add(hint);
         heading.Children.Add(explanation);
         group.Children.Add(heading);
@@ -110,12 +110,13 @@ internal sealed partial class DockSettingsSurface
             DockItem? tagged = row?.Tag as DockItem;
             DockItem? item = tagged is null ? null : draft.Items.FirstOrDefault(item => item.Id == tagged.Id);
             selectedItem = item?.Id;
-            detail.Content = item is null ? null : BuildItemDetail(item, name =>
+            itemDetails = item is null ? null : BuildItemDetail(item, name =>
             {
                 titles[item.Id].Text = name;
                 titles[item.Id].ToolTip = name;
                 AutomationProperties.SetName(row!, name);
             });
+            detail.Content = itemDetails;
         }
         list.SelectionChanged += (_, _) => Select();
         Select();
@@ -283,9 +284,9 @@ internal sealed partial class DockSettingsSurface
         return container;
     }
 
-    private static Border Divider()
+    private static Border Divider(Thickness? margin = null)
     {
-        var border = new Border { Height = 1, Margin = new Thickness(0, 0, 0, 4) };
+        var border = new Border { Height = 1, Margin = margin ?? new Thickness(0, 0, 0, 4) };
         border.SetResourceReference(Border.BackgroundProperty, "SettingsBorder");
         return border;
     }
@@ -303,128 +304,180 @@ internal sealed partial class DockSettingsSurface
 
     private StackPanel BuildAppearance()
     {
-        var page = PageHeader("外观与位置", "调整 Dock 的图标、背景和停靠方式。");
-        var appearance = Column();
-        appearance.Children.Add(Text("Dock 外观", 17, heading: true));
-        var deck = new Grid();
-        deck.ColumnDefinitions.Add(new ColumnDefinition());
-        deck.ColumnDefinitions.Add(new ColumnDefinition());
-        var firstHalf = new Border();
-        var secondHalf = new Border();
-        firstHalf.SetResourceReference(Border.BackgroundProperty, "SettingsPreviewLeft");
-        secondHalf.SetResourceReference(Border.BackgroundProperty, "SettingsPreviewRight");
-        Grid.SetColumn(secondHalf, 1);
-        deck.Children.Add(firstHalf);
-        deck.Children.Add(secondHalf);
-        var dockBand = new Grid();
-        var material = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1) };
-        material.SetResourceReference(Border.BackgroundProperty, "SettingsSurface");
-        material.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
-        var dockIcons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 6, 8, 6) };
-        dockBand.Children.Add(material);
-        dockBand.Children.Add(dockIcons);
-        var fitted = new Viewbox { Child = dockBand, StretchDirection = StretchDirection.DownOnly,
-            Margin = new Thickness(12, 6, 12, 6), HorizontalAlignment = HorizontalAlignment.Center };
-        Grid.SetColumnSpan(fitted, 2);
-        deck.Children.Add(fitted);
-        var background = new Border { Child = deck, CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1),
-            ClipToBounds = true, Margin = new Thickness(0, 10, 0, 10) };
-        background.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
-        AutomationProperties.SetName(background, "Dock 外观预览");
-        appearance.Children.Add(background);
+        var page = PageHeader("Dock 外观");
+        var preview = new Grid { Margin = new Thickness(0, 0, 0, 20) };
+        preview.ColumnDefinitions.Add(new ColumnDefinition());
+        preview.ColumnDefinitions.Add(new ColumnDefinition());
 
         pageIcons = new CancellationTokenSource();
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var application = new DockItem(Guid.NewGuid(), "记事本", DockItemKind.Application,
+            new(DockSourceKind.FileSystem, Path.Combine(windows, "System32", "notepad.exe")), new(DockLaunchKind.ShellItem));
         var folder = new DockItem(Guid.NewGuid(), "文件夹", DockItemKind.Folder,
             new(DockSourceKind.FileSystem, windows), new(DockLaunchKind.ShellItem));
-        var application = new DockItem(Guid.NewGuid(), "应用", DockItemKind.Application,
-            new(DockSourceKind.FileSystem, Path.Combine(windows, "System32", "notepad.exe")), new(DockLaunchKind.ShellItem));
-        var computer = new DockItem(Guid.NewGuid(), "此电脑", DockItemKind.SystemLocation,
-            new(DockSourceKind.KnownLocation, KnownLocation: DockKnownLocation.ThisPc), new(DockLaunchKind.KnownLocation, KnownLocation: DockKnownLocation.ThisPc));
-        Grid[] dockGraphics = [ItemGraphic(application, pageIcons.Token, 96), ItemGraphic(folder, pageIcons.Token, 96),
-            ItemGraphic(computer, pageIcons.Token, 96)];
-        foreach (Grid graphic in dockGraphics) dockIcons.Children.Add(graphic);
+        DockItem[] samples = [application, folder, StarterDock.ThisPc];
+        var normal = DockSample("默认大小", "SettingsPreviewLeft", samples, pageIcons.Token);
+        var hover = DockSample("指针悬停", "SettingsPreviewRight", samples, pageIcons.Token);
+        normal.Frame.Margin = new Thickness(0, 0, 4, 0);
+        hover.Frame.Margin = new Thickness(4, 0, 0, 0);
+        AutomationProperties.SetName(hover.Frame, "悬停放大预览");
+        Grid.SetColumn(hover.Frame, 1);
+        preview.Children.Add(normal.Frame);
+        preview.Children.Add(hover.Frame);
+        var previewFrame = new Border { Child = preview };
+        AutomationProperties.SetName(previewFrame, "Dock 外观预览");
+        page.Children.Add(previewFrame);
+
         void UpdatePreview()
         {
-            material.Opacity = SystemParameters.HighContrast ? 1 : draft.Layout.BackgroundOpacity;
-            foreach (Grid graphic in dockGraphics)
+            double gap = Math.Clamp(draft.Layout.IconSpacing, 0, 64);
+            double baseSize = Math.Clamp(draft.Layout.IconSize, DockItem.MinimumIconSize, DockItem.MaximumIconSize);
+            double magnification = Math.Clamp(draft.Layout.Magnification, 1, 2);
+            double[] hovered = Enumerable.Range(0, samples.Length)
+                .Select(index => baseSize * (1 + (magnification - 1) * DockPointerMotion.Weight(1, index))).ToArray();
+            double sampleWidth = hovered.Sum() + gap * (samples.Length - 1) + 24;
+            double opacity = SystemParameters.HighContrast ? 1 : draft.Layout.BackgroundOpacity;
+            normal.Sizing.Width = hover.Sizing.Width = sampleWidth;
+            normal.Sizing.Height = hover.Sizing.Height = hovered[1] + 13;
+            normal.Material.Opacity = hover.Material.Opacity = opacity;
+            for (int index = 0; index < samples.Length; index++)
             {
-                ResizePreviewIcon(graphic, draft.Layout.IconSize);
-                graphic.Margin = new Thickness(draft.Layout.IconSpacing / 2, 0, draft.Layout.IconSpacing / 2, 0);
+                ResizePreviewIcon(normal.Graphics[index], baseSize);
+                ResizePreviewIcon(hover.Graphics[index], hovered[index]);
+                normal.Graphics[index].Margin = hover.Graphics[index].Margin = new Thickness(index == 0 ? 0 : gap, 0, 0, 0);
             }
         }
         void Change(Func<DockLayout, DockLayout> apply)
         {
             if (Stage(draft with { Layout = apply(draft.Layout) })) UpdatePreview();
         }
-        UpdatePreview();
-        appearance.Children.Add(Range("Dock 图标大小", 12, Math.Max(96, Math.Ceiling(draft.Layout.IconSize)), draft.Layout.IconSize, "DIP",
-            value => Change(layout => layout with { IconSize = value })));
-        appearance.Children.Add(Range("Dock 图标间距", 0, Math.Max(48, Math.Ceiling(draft.Layout.IconSpacing)), draft.Layout.IconSpacing, "DIP",
-            value => Change(layout => layout with { IconSpacing = value })));
-        appearance.Children.Add(Range("Dock 背景不透明度", 0, 100, draft.Layout.BackgroundOpacity * 100, "%",
-            value => Change(layout => layout with { BackgroundOpacity = value / 100 })));
-        appearance.Children.Add(Range("悬停放大", 100, 200, Math.Min(draft.Layout.Magnification * 100, 200), "%",
-            value => Change(layout => layout with { Magnification = value / 100 })));
-        appearance.Children.Add(ControlRow("主题", Options("主题", new[] { new Option<DockTheme>(DockTheme.System, "跟随系统"), new(DockTheme.Light, "浅色"), new(DockTheme.Dark, "深色") },
-            draft.Layout.Theme, value => Change(layout => layout with { Theme = value }))));
-        page.Children.Add(Card(appearance));
 
-        var placement = Column();
-        placement.Children.Add(Text("停靠与显示器", 17, heading: true));
-        placement.Children.Add(ControlRow("停靠边缘", Options("停靠边缘", new[] { new Option<DockEdge>(DockEdge.Bottom, "底部"), new(DockEdge.Top, "顶部"), new(DockEdge.Left, "左侧"), new(DockEdge.Right, "右侧") },
-            draft.Layout.Edge, value => Change(layout => layout with { Edge = value }))));
+        refreshPreview = UpdatePreview;
+        UpdatePreview();
+        string magnificationHint = draft.Behavior.ReduceMotion ? "减少动画已开启，Dock 暂停悬停放大" : "100% 为原大小";
+        var magnification = Range("悬停放大", 100, 200, Math.Min(draft.Layout.Magnification * 100, 200), "%",
+            value => Change(layout => layout with { Magnification = value / 100 }), magnificationHint);
+        AddSection(page, "图标",
+            Range("Dock 图标大小", 12, Math.Max(96, Math.Ceiling(draft.Layout.IconSize)), draft.Layout.IconSize, "DIP",
+                value => Change(layout => layout with { IconSize = value })),
+            magnification,
+            Range("Dock 图标间距", 0, Math.Max(48, Math.Ceiling(draft.Layout.IconSpacing)), draft.Layout.IconSpacing, "DIP",
+                value => Change(layout => layout with { IconSpacing = value })));
+        AddSection(page, "背景与主题",
+            Range("Dock 背景不透明度", 0, 100, draft.Layout.BackgroundOpacity * 100, "%",
+                value => Change(layout => layout with { BackgroundOpacity = value / 100 })),
+            ControlRow("主题", Options("主题",
+                new[] { new Option<DockTheme>(DockTheme.System, "跟随系统"), new(DockTheme.Light, "浅色"), new(DockTheme.Dark, "深色") },
+                draft.Layout.Theme, value => Change(layout => layout with { Theme = value }))));
+        return page;
+    }
+
+    private (Border Frame, Grid Sizing, Border Material, Grid[] Graphics) DockSample(
+        string label, string background, DockItem[] samples, CancellationToken token)
+    {
+        var sizing = new Grid();
+        var band = new Grid { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom };
+        var material = new Border { CornerRadius = new CornerRadius(9), BorderThickness = new Thickness(1) };
+        material.SetResourceReference(Border.BackgroundProperty, "SettingsSurface");
+        material.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
+        var icons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(11, 5, 11, 7) };
+        Grid[] graphics = samples.Select(sample => ItemGraphic(sample, token, 96)).ToArray();
+        foreach (var graphic in graphics)
+        {
+            graphic.VerticalAlignment = VerticalAlignment.Bottom;
+            icons.Children.Add(graphic);
+        }
+        band.Children.Add(material);
+        band.Children.Add(icons);
+        sizing.Children.Add(band);
+
+        var contents = Column();
+        var caption = Text(label, 13, heading: true);
+        caption.HorizontalAlignment = HorizontalAlignment.Center;
+        contents.Children.Add(caption);
+        contents.Children.Add(new Viewbox { Child = sizing, Height = 96, Margin = new Thickness(8, 5, 8, 0),
+            StretchDirection = StretchDirection.DownOnly });
+        var frame = new Border { Child = contents, CornerRadius = new CornerRadius(10), Padding = new Thickness(10, 12, 10, 10),
+            BorderThickness = new Thickness(1) };
+        frame.SetResourceReference(Border.BackgroundProperty, background);
+        frame.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
+        return (frame, sizing, material, graphics);
+    }
+
+    private StackPanel BuildDisplay()
+    {
+        var page = PageHeader("位置与显示");
+        void ChangeLayout(Func<DockLayout, DockLayout> apply) => Stage(draft with { Layout = apply(draft.Layout) });
+        void ChangeBehavior(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
+
         var displays = new List<Option<string?>> { new(null, "主显示器") };
         displays.AddRange(Forms.Screen.AllScreens.Select((screen, index) => new Option<string?>(screen.DeviceName,
             $"显示器 {index + 1} · {screen.Bounds.Width} × {screen.Bounds.Height}")));
         if (draft.Layout.MonitorId is { } monitor && displays.All(display => display.Value != monitor))
             displays.Add(new Option<string?>(monitor, "先前选择的显示器（未连接）"));
-        placement.Children.Add(ControlRow("显示器", Options("显示器", displays, draft.Layout.MonitorId,
-            value => Change(layout => layout with { MonitorId = value }))));
-        placement.Children.Add(Check("锁定在当前位置", draft.Layout.PositionLocked,
-            value => Change(layout => layout with { PositionLocked = value })));
-        placement.Children.Add(Range("沿边位置", 0, 100, draft.Layout.AnchorFraction * 100, "%",
-            value => Change(layout => layout with { AnchorFraction = value / 100 })));
-        placement.Children.Add(Range("离边距离", 0, 200, draft.Layout.EdgeOffset, "DIP",
-            value => Change(layout => layout with { EdgeOffset = value })));
-        placement.Children.Add(Check("避开 Windows 任务栏保留区域", draft.Layout.RespectWorkArea,
-            value => Change(layout => layout with { RespectWorkArea = value })));
-        page.Children.Add(Card(placement));
+        AddSection(page, "停靠位置",
+            ControlRow("显示器", Options("显示器", displays, draft.Layout.MonitorId,
+                value => ChangeLayout(layout => layout with { MonitorId = value }))),
+            ControlRow("停靠边缘", Options("停靠边缘", new[]
+            {
+                new Option<DockEdge>(DockEdge.Bottom, "底部"), new(DockEdge.Top, "顶部"),
+                new(DockEdge.Left, "左侧"), new(DockEdge.Right, "右侧")
+            }, draft.Layout.Edge, value => ChangeLayout(layout => layout with { Edge = value }))),
+            Range("沿边位置", 0, 100, draft.Layout.AnchorFraction * 100, "%",
+                value => ChangeLayout(layout => layout with { AnchorFraction = value / 100 })),
+            Range("离边距离", 0, Math.Max(200, Math.Ceiling(draft.Layout.EdgeOffset)), draft.Layout.EdgeOffset, "DIP",
+                value => ChangeLayout(layout => layout with { EdgeOffset = value })),
+            Check("锁定在当前位置", draft.Layout.PositionLocked,
+                value => ChangeLayout(layout => layout with { PositionLocked = value })),
+            Check("避开 Windows 任务栏保留区域", draft.Layout.RespectWorkArea,
+                value => ChangeLayout(layout => layout with { RespectWorkArea = value })));
+        AddSection(page, "显示时机",
+            Check("指针离开后自动隐藏", draft.Behavior.AutoHide == DockAutoHide.WhenPointerLeaves,
+                value => ChangeBehavior(use => use with { AutoHide = value ? DockAutoHide.WhenPointerLeaves : DockAutoHide.Never })),
+            Check("全屏应用占用时暂停边缘显示", draft.Behavior.SuppressInFullscreen,
+                value => ChangeBehavior(use => use with { SuppressInFullscreen = value })));
         return page;
     }
 
-    private StackPanel BuildBehavior()
+    private StackPanel BuildCommands()
     {
-        var page = PageHeader("点击与动画", "选择新开窗口的手势，调整动画和桌面栏显示。");
-        var behavior = Column();
+        var page = PageHeader("操作与快捷键");
         void Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
-        behavior.Children.Add(Text("显示和交互", 17, heading: true));
-        behavior.Children.Add(Check("指针离开后自动隐藏", draft.Behavior.AutoHide == DockAutoHide.WhenPointerLeaves,
-            value => Change(use => use with { AutoHide = value ? DockAutoHide.WhenPointerLeaves : DockAutoHide.Never })));
-        behavior.Children.Add(Check("全屏应用占用时暂停边缘显示", draft.Behavior.SuppressInFullscreen, value => Change(use => use with { SuppressInFullscreen = value })));
-        behavior.Children.Add(Check("减少动画", draft.Behavior.ReduceMotion, value => Change(use => use with { ReduceMotion = value })));
-        behavior.Children.Add(Field("新开应用窗口", Options("新开应用窗口", new[]
-        {
-            new Option<DockNewWindowGesture>(DockNewWindowGesture.ControlClick, "Ctrl + 左键"),
-            new(DockNewWindowGesture.MiddleClick, "鼠标中键")
-        }, draft.Behavior.NewWindowGesture, value => Change(use => use with { NewWindowGesture = value }))));
-        page.Children.Add(Card(behavior));
+        AddSection(page, "鼠标与动画",
+            ControlRow("新开应用窗口", Options("新开应用窗口", new[]
+            {
+                new Option<DockNewWindowGesture>(DockNewWindowGesture.ControlClick, "Ctrl + 左键"),
+                new(DockNewWindowGesture.MiddleClick, "鼠标中键")
+            }, draft.Behavior.NewWindowGesture, value => Change(use => use with { NewWindowGesture = value }))),
+            Check("减少动画", draft.Behavior.ReduceMotion, value => Change(use => use with { ReduceMotion = value })));
+
+        var hotkeys = Column();
+        hotkeys.Margin = new Thickness(0, 0, 0, 12);
+        hotkeys.Children.Add(HotkeyField("唤出 Dock 快捷键", draft.Behavior.ShowDockHotkey,
+            keys => Change(use => use with { ShowDockHotkey = keys })));
+        if (context.Runtime is { ActiveHotkeyCount: > 0 } runtime)
+            hotkeys.Children.Add(Text($"已注册 {runtime.ActiveHotkeyCount} 个全局快捷键。", 12, muted: true));
+        foreach (string issue in context.Runtime?.HotkeyIssues ?? [])
+            hotkeys.Children.Add(Text(issue, 12, muted: true));
+        AddSection(page, "全局快捷键", hotkeys);
         return page;
     }
 
     private StackPanel BuildFolderSettings()
     {
-        var page = PageHeader("文件夹面板", "调整目录内容的呈现和打开方式。");
-        var icons = Column();
-        icons.Children.Add(Text("图标与间距", 17, heading: true));
+        var page = PageHeader("文件夹面板");
         var panelIcons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-        var preview = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6),
-            Margin = new Thickness(0, 10, 0, 10), Padding = new Thickness(6),
-            Child = new Viewbox { Child = panelIcons, StretchDirection = StretchDirection.DownOnly } };
-        preview.SetResourceReference(Border.BackgroundProperty, "SettingsHover");
+        var panel = new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 8, 10, 7),
+            BorderThickness = new Thickness(1), Child = panelIcons };
+        panel.SetResourceReference(Border.BackgroundProperty, "SettingsSurface");
+        panel.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
+        var preview = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(0, 0, 0, 20), Padding = new Thickness(12),
+            Child = new Viewbox { Child = panel, Height = 108, StretchDirection = StretchDirection.DownOnly } };
+        preview.SetResourceReference(Border.BackgroundProperty, "SettingsPreviewLeft");
         preview.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
         AutomationProperties.SetName(preview, "文件夹面板外观预览");
-        icons.Children.Add(preview);
+        page.Children.Add(preview);
 
         pageIcons = new CancellationTokenSource();
         var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
@@ -466,25 +519,34 @@ internal sealed partial class DockSettingsSurface
             if (Stage(draft with { Layout = apply(draft.Layout) })) UpdatePreview();
         }
         UpdatePreview();
-        icons.Children.Add(Range("面板图标大小", 12, 96, draft.Layout.FolderPanelIconSize, "DIP",
-            value => ChangeLayout(layout => layout with { FolderPanelIconSize = value })));
-        icons.Children.Add(Range("面板图标间距", 0, 24, draft.Layout.FolderPanelIconSpacing, "DIP",
-            value => ChangeLayout(layout => layout with { FolderPanelIconSpacing = value })));
-        icons.Children.Add(Range("面板与 Dock 的距离", 0, 24, draft.Layout.FolderPanelGap, "DIP",
-            value => ChangeLayout(layout => layout with { FolderPanelGap = value })));
-        page.Children.Add(Card(icons));
-        var timing = Column();
-        timing.Children.Add(Text("悬停与收起", 17, heading: true));
+        AddSection(page, "大小与间距",
+            Range("面板图标大小", 12, 96, draft.Layout.FolderPanelIconSize, "DIP",
+                value => ChangeLayout(layout => layout with { FolderPanelIconSize = value })),
+            Range("面板图标间距", 0, 24, draft.Layout.FolderPanelIconSpacing, "DIP",
+                value => ChangeLayout(layout => layout with { FolderPanelIconSpacing = value })),
+            Range("面板与 Dock 的距离", 0, 24, draft.Layout.FolderPanelGap, "DIP",
+                value => ChangeLayout(layout => layout with { FolderPanelGap = value })));
+
         void Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
-        timing.Children.Add(Check("悬停预览顶层文件夹", draft.Behavior.HoverFolderPreview,
-            value => Change(use => use with { HoverFolderPreview = value })));
-        timing.Children.Add(Range("悬停预览等待", 0, 1200, draft.Behavior.FolderHoverDelayMs, "ms",
-            value => Change(use => use with { FolderHoverDelayMs = (int)value })));
-        timing.Children.Add(Check("指针移开后关闭点击打开的面板", draft.Behavior.AutoCloseHeldFoldersOnPointerLeave,
-            value => Change(use => use with { AutoCloseHeldFoldersOnPointerLeave = value })));
-        timing.Children.Add(Range("移开后关闭等待", 0, Math.Max(5000, draft.Behavior.FolderLeaveDelayMs), draft.Behavior.FolderLeaveDelayMs, "ms",
-            value => Change(use => use with { FolderLeaveDelayMs = (int)value })));
-        page.Children.Add(Card(timing));
+        var openDelay = Range("悬停预览等待", 0, Math.Max(1200, draft.Behavior.FolderHoverDelayMs), draft.Behavior.FolderHoverDelayMs, "ms",
+            value => Change(use => use with { FolderHoverDelayMs = (int)value }));
+        var closeDelay = Range("移开后关闭等待", 0, Math.Max(5000, draft.Behavior.FolderLeaveDelayMs), draft.Behavior.FolderLeaveDelayMs, "ms",
+            value => Change(use => use with { FolderLeaveDelayMs = (int)value }));
+        openDelay.IsEnabled = draft.Behavior.HoverFolderPreview;
+        closeDelay.IsEnabled = draft.Behavior.AutoCloseHeldFoldersOnPointerLeave;
+        AddSection(page, "预览与收起",
+            Check("悬停预览顶层文件夹", draft.Behavior.HoverFolderPreview, value =>
+            {
+                Change(use => use with { HoverFolderPreview = value });
+                openDelay.IsEnabled = draft.Behavior.HoverFolderPreview;
+            }),
+            openDelay,
+            Check("指针移开后关闭点击打开的面板", draft.Behavior.AutoCloseHeldFoldersOnPointerLeave, value =>
+            {
+                Change(use => use with { AutoCloseHeldFoldersOnPointerLeave = value });
+                closeDelay.IsEnabled = draft.Behavior.AutoCloseHeldFoldersOnPointerLeave;
+            }),
+            closeDelay);
         return page;
     }
 
@@ -494,12 +556,12 @@ internal sealed partial class DockSettingsSurface
         ((TextBlock)graphic.Children[0]).FontSize = size * .78;
     }
 
-    private StackPanel BuildGeneral()
+    private StackPanel BuildSystem()
     {
-        var page = PageHeader("常规与备份", "管理登录启动、全局快捷键和配置备份。");
+        var page = PageHeader("启动与备份");
         void Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
         var windows = Column();
-        windows.Children.Add(Text("Windows 登录与快捷键", 17, heading: true));
+        windows.Margin = new Thickness(0, 0, 0, 12);
         var login = Check("登录 Windows 时启动轻舟 Dock", startupEdited ? draft.Behavior.StartWithWindows : startup.Enabled == true, value =>
         {
             startupEdited = value != startup.Enabled;
@@ -519,13 +581,7 @@ internal sealed partial class DockSettingsSurface
             }));
             windows.Children.Add(repair);
         }
-        windows.Children.Add(HotkeyField("唤出 Dock 快捷键", draft.Behavior.ShowDockHotkey,
-            keys => Change(use => use with { ShowDockHotkey = keys })));
-        if (context.Runtime is { } runtime && runtime.ActiveHotkeyCount > 0)
-            windows.Children.Add(Text($"已注册 {runtime.ActiveHotkeyCount} 个全局快捷键。", 12, muted: true));
-        foreach (string issue in context.Runtime?.HotkeyIssues ?? [])
-            windows.Children.Add(Text(issue, 12, muted: true));
-        page.Children.Add(Card(windows));
+        AddSection(page, "Windows 登录", windows);
         AddBackupCard(page);
         return page;
     }
@@ -539,7 +595,11 @@ internal sealed partial class DockSettingsSurface
         stack.Children.Add(title);
         var row = new DockPanel();
         var box = Input(label, HotkeyText.Format(keys));
+        box.Margin = new Thickness(0, 4, 8, 7);
         var clear = ActionButton("清除", () => { box.Text = ""; changed(null); });
+        clear.MinHeight = 32;
+        clear.VerticalAlignment = VerticalAlignment.Center;
+        clear.Margin = new Thickness(0, 4, 0, 7);
         DockPanel.SetDock(clear, System.Windows.Controls.Dock.Right);
         row.Children.Add(clear);
         row.Children.Add(box);
@@ -565,36 +625,56 @@ internal sealed partial class DockSettingsSurface
         return stack;
     }
 
-    private static FrameworkElement Range(string label, double min, double max, double value, string unit, Action<double> changed)
+    private static FrameworkElement Range(string label, double min, double max, double value, string unit, Action<double> changed,
+        string? hint = null)
     {
         string Format(double current) => unit == "%" ? $"{current:0}%" : $"{current:0} {unit}";
-        var count = Text(Format(value), 13, muted: true);
+        var count = Text(Format(Math.Clamp(value, min, max)), 13, muted: true);
+        Typography.SetNumeralAlignment(count, FontNumeralAlignment.Tabular);
         var input = new Slider { Minimum = min, Maximum = max, TickFrequency = 1, IsSnapToTickEnabled = true, Value = value,
+            IsMoveToPointEnabled = true, SmallChange = 1, LargeChange = Math.Max(1, Math.Round((max - min) / 20)),
             VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(input, label);
+        if (hint is not null) AutomationProperties.SetHelpText(input, hint);
         input.ValueChanged += (_, e) => { count.Text = Format(e.NewValue); changed(e.NewValue); };
-        return ControlRow(label, input, count);
+        return ControlRow(label, input, count, hint);
     }
 
-    private static Grid ControlRow(string label, FrameworkElement input, TextBlock? value = null)
+    private static Grid ControlRow(string label, FrameworkElement input, TextBlock? value = null, string? hint = null)
     {
-        var row = new Grid { MinHeight = 32, Margin = new Thickness(0, 3, 0, 0) };
-        row.ColumnDefinitions.Add(new() { Width = new GridLength(166) });
-        row.ColumnDefinitions.Add(new());
-        var caption = Text(label);
+        var row = new Grid { MinHeight = hint is null ? 48 : 56 };
+        row.ColumnDefinitions.Add(new() { Width = new GridLength(2, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new() { Width = new GridLength(3, GridUnitType.Star) });
+        var caption = Column();
         caption.VerticalAlignment = VerticalAlignment.Center;
-        caption.Margin = new Thickness(0, 0, 12, 0);
+        caption.Margin = new Thickness(0, 3, 12, 3);
+        caption.Children.Add(Text(label));
+        if (hint is not null) caption.Children.Add(Text(hint, 12, muted: true));
         row.Children.Add(caption);
         input.Margin = new Thickness(0);
-        Grid.SetColumn(input, 1);
-        row.Children.Add(input);
-        if (value is not null)
+        input.VerticalAlignment = VerticalAlignment.Center;
+        var control = new Grid();
+        control.ColumnDefinitions.Add(new());
+        control.Children.Add(input);
+        Grid.SetColumn(control, 1);
+        row.Children.Add(control);
+        if (value is null)
         {
-            row.ColumnDefinitions.Add(new() { Width = new GridLength(72) });
+            input.MaxWidth = 210;
+            input.HorizontalAlignment = HorizontalAlignment.Stretch;
+            control.HorizontalAlignment = HorizontalAlignment.Right;
+            control.Width = 210;
+        }
+        else
+        {
+            control.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
             value.HorizontalAlignment = HorizontalAlignment.Right;
             value.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetColumn(value, 2);
-            row.Children.Add(value);
+            value.Margin = new Thickness(12, 0, 0, 0);
+            value.MinWidth = 54;
+            value.TextAlignment = TextAlignment.Right;
+            Grid.SetColumn(value, 1);
+            control.Children.Add(value);
         }
         return row;
     }
