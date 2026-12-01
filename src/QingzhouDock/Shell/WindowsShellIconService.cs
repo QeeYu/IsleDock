@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
 
@@ -33,7 +34,8 @@ public sealed class WindowsShellIconService : IShellIconService, IDisposable
                 return new(request.Generation, request.Source.StableId, ShellIconStatus.Loaded, cached);
 
             var index = (int)((uint)Interlocked.Increment(ref nextApartment) % (uint)apartments.Length);
-            var pending = apartments[index].RunAsync(() => Extract(request, actualPixels, cancellationToken), cancellationToken);
+            var priority = request.IsPrefetch ? DispatcherPriority.Background : DispatcherPriority.Normal;
+            var pending = apartments[index].RunAsync(() => Extract(request, actualPixels, cancellationToken), cancellationToken, priority);
             var image = await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
             if (image is null)
                 return new(request.Generation, request.Source.StableId, ShellIconStatus.Unavailable);

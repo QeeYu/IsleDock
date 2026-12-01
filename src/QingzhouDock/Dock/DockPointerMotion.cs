@@ -7,6 +7,8 @@ internal static class DockPointerMotion
     internal const double HoverLift = 5;
     internal const double ClickLift = 3;
 
+    internal static double TrackingTime(double distance) => Math.Max(.005, .014 / (1 + distance / 24));
+
     internal static double Weight(double pointerIndex, int index)
     {
         var distance = Math.Abs(pointerIndex - index);

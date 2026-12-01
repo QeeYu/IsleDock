@@ -121,8 +121,9 @@ internal sealed partial class DockWindow
         double positionTarget = pointerTarget ?? pointerPosition;
         double previousPosition = pointerPosition;
         double previousStrength = pointerStrength;
-        // Keep the magnification centered close to a moving pointer while easing the scale independently.
-        pointerPosition = Approach(pointerPosition, positionTarget, 1 - Math.Exp(-seconds / .014), .12);
+        // Close larger tracking gaps faster while small pointer moves keep their usual easing.
+        double trackingTime = DockPointerMotion.TrackingTime(Math.Abs(pointerPosition - positionTarget));
+        pointerPosition = Approach(pointerPosition, positionTarget, 1 - Math.Exp(-seconds / trackingTime), .12);
         pointerStrength = Approach(pointerStrength, strengthTarget, 1 - Math.Exp(-seconds / .024), .006);
         bool moving = pointerPosition != positionTarget || pointerStrength != strengthTarget;
 

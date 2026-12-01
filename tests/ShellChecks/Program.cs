@@ -56,7 +56,7 @@ try
     using var services = new AppModules();
     if (args.Contains("--directory-cache"))
     {
-        await CheckDirectoryCacheAsync((WindowsDirectoryService)services.Directories, root);
+        await CheckDirectoryCacheAsync((WindowsDirectoryService)services.Directories, services.Icons, root);
         return;
     }
     if (args.Contains("--application-windows"))
@@ -330,7 +330,7 @@ static async Task<bool> ServeFixturePageAsync(TcpListener listener, Cancellation
     }
 }
 
-static async Task CheckDirectoryCacheAsync(WindowsDirectoryService directories, string root)
+static async Task CheckDirectoryCacheAsync(WindowsDirectoryService directories, IShellIconService icons, string root)
 {
     var first = Directory.CreateDirectory(Path.Combine(root, "Pinned")).FullName;
     var hidden = Path.Combine(first, "Hide me.txt");
@@ -355,7 +355,17 @@ static async Task CheckDirectoryCacheAsync(WindowsDirectoryService directories, 
 
     var item = new DockItem(Guid.NewGuid(), "Pinned", DockItemKind.Folder, new(DockSourceKind.FileSystem, first),
         new(DockLaunchKind.ShellItem));
-    await directories.WarmPinnedFolders([item]);
+    var recorded = new RecordingIcons(icons);
+    await directories.WarmPinnedFolders([item], recorded, 32);
+    Check(recorded.Requests.Count == WindowsDirectoryService.IconsPerPinnedFolder &&
+        recorded.Requests.All(request => request is { PixelSize: 32, IsPrefetch: true }) &&
+        Path.GetFileName(recorded.Requests[0].Source.FileSystemPath) == "Hide me.txt",
+        "Only the first ordered icons are requested, at the viewport size and with prefetch priority");
+    Check(recorded.Requests.All(request =>
+    {
+        var result = icons.GetIconAsync(request with { IsPrefetch = false, Generation = 21 });
+        return result.IsCompletedSuccessfully && result.Result is { Status: ShellIconStatus.Loaded, Generation: 21 };
+    }), "The first-screen icons can all be served directly from memory for a new open");
     async Task<string[]> ReadNames(long generation)
     {
         var listed = new List<string>();
@@ -663,6 +673,17 @@ sealed class DelayedIcons(IShellIconService inner, TimeSpan delay) : IShellIconS
     {
         await Task.Delay(delay, cancellationToken);
         return await inner.GetIconAsync(request, cancellationToken);
+    }
+}
+
+sealed class RecordingIcons(IShellIconService inner) : IShellIconService
+{
+    public List<ShellIconRequest> Requests { get; } = [];
+
+    public Task<ShellIconResult> GetIconAsync(ShellIconRequest request, CancellationToken cancellationToken = default)
+    {
+        Requests.Add(request);
+        return inner.GetIconAsync(request, cancellationToken);
     }
 }
 

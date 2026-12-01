@@ -21,6 +21,7 @@ internal sealed class DockFolderPanel : IFolderPanel
     private readonly List<Level> path = [];
     private FolderPanelWindow? window;
     private DockFolderRequest? current;
+    private ScreenPixelPoint? openingOrigin;
     private FolderPanelPlacement? placement;
     private CancellationTokenSource? reading;
     private MenuSession? menu;
@@ -82,7 +83,7 @@ internal sealed class DockFolderPanel : IFolderPanel
 
     public void Open(DockFolderRequest request) => OpenPane(request, null);
 
-    private void OpenPane(DockFolderRequest request, ShellSourceIdentity? rootIdentity)
+    private void OpenPane(DockFolderRequest request, ShellSourceIdentity? rootIdentity, ScreenPixelPoint? sourcePoint = null)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (current is { } shown && request.Generation == shown.Generation && request.Item.Id == shown.Item.Id)
@@ -109,6 +110,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         try { StopCurrent(); }
         finally { replacing = false; }
         current = request;
+        openingOrigin = sourcePoint;
         var panel = EnsureWindow();
         var layout = context.Configuration.Effective.Layout;
         ApplyTheme(panel, layout.Theme);
@@ -161,7 +163,8 @@ internal sealed class DockFolderPanel : IFolderPanel
             return false;
         }
         panel.SetHeld(false, UseDesktopLayer);
-        panel.PrepareOpening(frame, context.Configuration.Effective.Behavior, sidePane: parentPane is not null);
+        panel.PrepareOpening(frame, request.Anchor.Bounds, openingOrigin, context.Configuration.Effective.Behavior,
+            sidePane: parentPane is not null);
         panel.Show();
         if (!panel.ConfirmShownPosition(frame, raise: request.ExplicitClick))
         {
@@ -549,6 +552,7 @@ internal sealed class DockFolderPanel : IFolderPanel
     private void StopCurrent()
     {
         current = null;
+        openingOrigin = null;
         StopHeldLeaveTracking();
         placement = null;
         if (sidePane?.current is { } child)
@@ -1043,10 +1047,12 @@ internal sealed class DockFolderPanel : IFolderPanel
         var pane = sidePane ??= CreateSidePane();
         var id = Guid.NewGuid();
         var item = new DockItem(id, entry.DisplayName, DockItemKind.Folder, new(DockSourceKind.FileSystem, directory), entry.Launch);
+        var sourcePoint = CurrentLevel is { } level ? window?.Viewport.MenuPointFor(Find(level, entry.Source.StableId)) : null;
         switchingSide = true;
         try
         {
-            pane.OpenPane(new(item, SideAnchor(id), DockFolderActivity.Held, ++sideGeneration, shown.OwnerHwnd, shown.ExplicitClick), entry.Source);
+            pane.OpenPane(new(item, SideAnchor(id), DockFolderActivity.Held, ++sideGeneration, shown.OwnerHwnd, shown.ExplicitClick),
+                entry.Source, sourcePoint);
         }
         finally { switchingSide = false; }
     }

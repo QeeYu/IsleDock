@@ -10,7 +10,8 @@ internal sealed class ShellApartment(string name, Action? closing = null) : IDis
     private Task<Dispatcher>? dispatcher;
     private bool disposed;
 
-    public async Task<T> RunAsync<T>(Func<T> work, CancellationToken cancellationToken)
+    public async Task<T> RunAsync<T>(Func<T> work, CancellationToken cancellationToken,
+        DispatcherPriority priority = DispatcherPriority.Normal)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Task<Dispatcher> startup;
@@ -21,7 +22,7 @@ internal sealed class ShellApartment(string name, Action? closing = null) : IDis
         }
 
         var worker = await startup.WaitAsync(cancellationToken).ConfigureAwait(false);
-        return await worker.InvokeAsync(work, DispatcherPriority.Normal, cancellationToken).Task.ConfigureAwait(false);
+        return await worker.InvokeAsync(work, priority, cancellationToken).Task.ConfigureAwait(false);
     }
 
     private Task<Dispatcher> Start()

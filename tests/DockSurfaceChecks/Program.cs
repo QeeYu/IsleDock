@@ -638,6 +638,10 @@ internal static class Program
     private static void CheckPointerMotion()
     {
         double[] sizes = [30, 72, 46, 24, 60, 36, 28, 50, 46];
+        Check(DockPointerMotion.TrackingTime(2) > 0.012 &&
+            DockPointerMotion.TrackingTime(35) < 0.007 &&
+            DockPointerMotion.TrackingTime(500) >= 0.005,
+            "quick pointer sweeps tighten tracking while small movements stay eased and large jumps remain bounded");
         Check(DockPointerMotion.Position(55, [15, 95, 154]) == 0.5 && DockPointerMotion.Position(154, [15, 95, 154]) == 2,
             "unequal slots map the mouse position continuously between their centers");
         Check(DockPointerMotion.Weight(4, 4) == 1 &&

@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using QingzhouDock.Configuration;
+using QingzhouDock.FolderPanel;
 using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
 using QingzhouDock.Settings;
@@ -62,8 +63,32 @@ public partial class App : Application
             ShowDock();
             if (modules.Directories is WindowsDirectoryService directories)
             {
-                _ = directories.WarmPinnedFolders(configuration.Committed.Items);
-                configuration.EffectiveChanged += (_, _) => _ = directories.WarmPinnedFolders(configuration.Committed.Items);
+                DockConfiguration? lastWarmConfig = null;
+                void WarmFolders()
+                {
+                    var config = configuration.Committed;
+                    if (ReferenceEquals(config, lastWarmConfig))
+                        return;
+                    lastWarmConfig = config;
+                    var bounds = dock.CurrentBounds;
+                    if (bounds is null)
+                    {
+                        var display = Forms.Screen.AllScreens.FirstOrDefault(screen =>
+                            string.Equals(screen.DeviceName, config.Layout.MonitorId, StringComparison.OrdinalIgnoreCase))
+                            ?? Forms.Screen.PrimaryScreen;
+                        if (display?.Bounds is { } screenBounds)
+                            bounds = new(screenBounds.Left, screenBounds.Top, screenBounds.Right, screenBounds.Bottom);
+                    }
+                    int pixels = 0;
+                    if (bounds is { } anchor)
+                    {
+                        var (_, scale) = PanelNative.GetMonitor(new(Guid.Empty, anchor, config.Layout.Edge), 0);
+                        pixels = FolderViewport.IconPixels(config.Layout.FolderPanelIconSize, scale);
+                    }
+                    _ = directories.WarmPinnedFolders(config.Items, modules.Icons, pixels);
+                }
+                WarmFolders();
+                configuration.EffectiveChanged += (_, _) => WarmFolders();
             }
             settingsRuntime = new WindowsSettingsRuntime(configuration, !string.IsNullOrWhiteSpace(profile),
                 itemId =>

@@ -28,6 +28,7 @@ internal sealed partial class FolderPanelWindow : Window
     private const double SideOpeningMilliseconds = 170;
 
     private readonly Grid openingHost = new() { Focusable = true };
+    private readonly Grid openingScene = new();
     private readonly Grid shadow = new() { IsHitTestVisible = false };
     private readonly Grid titleHost = new() { ClipToBounds = true };
     private readonly TextBlock status = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis,
@@ -46,7 +47,6 @@ internal sealed partial class FolderPanelWindow : Window
         Padding = new Thickness(4), Visibility = Visibility.Collapsed };
     private Border? searchField;
     private Opening? opening;
-    private int presentedExtent;
     private double revealElapsed;
     private long lastRevealFrame;
     private DispatcherOperation? pendingPresentation;
@@ -126,7 +126,8 @@ internal sealed partial class FolderPanelWindow : Window
         Viewport.WarmUp();
     }
 
-    internal void PrepareOpening(FolderPanelPlacement placement, DockBehavior behavior, bool sidePane)
+    internal void PrepareOpening(FolderPanelPlacement placement, ScreenPixelRect anchor, ScreenPixelPoint? sourcePoint,
+        DockBehavior behavior, bool sidePane)
     {
         CancelOpening();
         if (retainedFrameNeedsClear && !PanelNative.ClearHiddenLayeredSurface(Handle))
@@ -136,15 +137,23 @@ internal sealed partial class FolderPanelWindow : Window
         if (behavior.ReduceMotion || !SystemParameters.ClientAreaAnimation)
             return;
 
-        var first = new Opening(placement.Bounds.Right - placement.Bounds.Left,
-            placement.Bounds.Bottom - placement.Bounds.Top, placement.RevealFrom,
+        var bounds = placement.Bounds;
+        var width = (bounds.Right - bounds.Left) / placement.Scale;
+        var height = (bounds.Bottom - bounds.Top) / placement.Scale;
+        double originX = sourcePoint?.X ?? (anchor.Left + (double)anchor.Right) / 2;
+        double originY = sourcePoint?.Y ?? (anchor.Top + (double)anchor.Bottom) / 2;
+        double startingScale = Math.Clamp(44 / Math.Max(width, height), .19, .35);
+        var x = Math.Clamp((originX - bounds.Left) / placement.Scale - width * startingScale / 2, 0, width * (1 - startingScale));
+        var y = Math.Clamp((originY - bounds.Top) / placement.Scale - height * startingScale / 2, 0, height * (1 - startingScale));
+        var reveal = new Opening(new Matrix(startingScale, 0, 0, startingScale, x, y),
             behavior.ScaleAnimationDuration(sidePane ? SideOpeningMilliseconds : OpeningMilliseconds));
-        var initialExtent = Math.Min(first.FullExtent, Math.Max((int)Math.Round(32 * placement.Scale), first.FullExtent / 4));
-        if (initialExtent == first.FullExtent || !PanelNative.SetRevealRegion(Handle, first.Region(initialExtent)))
-            return;
-        presentedExtent = initialExtent;
-        Volatile.Write(ref opening, first);
+        Volatile.Write(ref opening, reveal);
         Viewport.PauseIconPresentation(true);
+        // Keep the laid-out panel as one cached scene while it moves and scales.
+        double pixels = (double)(bounds.Right - bounds.Left) * (bounds.Bottom - bounds.Top);
+        openingScene.CacheMode = new BitmapCache(Math.Min(1, Math.Sqrt(2_000_000 / pixels)));
+        openingScene.RenderTransform = reveal.Transform;
+        openingScene.Opacity = Opening.InitialOpacity;
     }
 
     internal void RevealOpening()
@@ -182,19 +191,17 @@ internal sealed partial class FolderPanelWindow : Window
     {
         if (opening is not { } reveal)
             return;
-        var firstExtent = presentedExtent;
         revealElapsed = 0;
         lastRevealFrame = Stopwatch.GetTimestamp();
-        _ = Task.Run(() => AnimateOpeningAsync(reveal, firstExtent));
+        _ = Task.Run(() => AnimateOpeningAsync(reveal));
     }
 
-    private async Task AnimateOpeningAsync(Opening reveal, int firstExtent)
+    private async Task AnimateOpeningAsync(Opening reveal)
     {
-        // Windows clips the retained window image. WPF does not repaint its contents just to expose another row of pixels.
         void Draw()
         {
             Volatile.Write(ref reveal.FrameQueued, 0);
-            AdvanceOpening(reveal, firstExtent);
+            AdvanceOpening(reveal);
         }
 
         Action draw = Draw;
@@ -209,7 +216,7 @@ internal sealed partial class FolderPanelWindow : Window
         }
     }
 
-    private void AdvanceOpening(Opening reveal, int firstExtent)
+    private void AdvanceOpening(Opening reveal)
     {
         if (!ReferenceEquals(opening, reveal))
             return;
@@ -218,31 +225,24 @@ internal sealed partial class FolderPanelWindow : Window
         revealElapsed += Math.Min(25, Stopwatch.GetElapsedTime(lastRevealFrame, now).TotalMilliseconds);
         lastRevealFrame = now;
         var time = Math.Min(1, revealElapsed / reveal.DurationMilliseconds);
-        var remaining = 1 - time;
-        var extent = reveal.FullExtent - (int)Math.Ceiling((reveal.FullExtent - firstExtent) * remaining * remaining);
         if (time >= 1)
-            StopOpeningAnimation();
-        else if (presentedExtent != extent)
         {
-            if (!PanelNative.SetRevealRegion(Handle, reveal.Region(extent)))
-                StopOpeningAnimation();
-            else
-                presentedExtent = extent;
+            StopOpeningAnimation();
+            return;
         }
+        var remaining = 1 - time;
+        var distance = remaining * remaining;
+        var original = reveal.Initial;
+        var scale = 1 - (1 - original.M11) * distance;
+        reveal.Transform.Matrix = new Matrix(scale, 0, 0, scale, original.OffsetX * distance, original.OffsetY * distance);
+        openingScene.Opacity = 1 - (1 - Opening.InitialOpacity) * distance * remaining;
     }
 
-    private sealed record Opening(int Width, int Height, DockEdge Edge, double DurationMilliseconds)
+    private sealed record Opening(Matrix Initial, double DurationMilliseconds)
     {
+        internal const double InitialOpacity = .72;
+        internal MatrixTransform Transform { get; } = new(Initial);
         internal int FrameQueued;
-        internal int FullExtent => Edge is DockEdge.Left or DockEdge.Right ? Width : Height;
-
-        internal ScreenPixelRect Region(int extent) => Edge switch
-        {
-            DockEdge.Top => new(0, 0, Width, extent),
-            DockEdge.Bottom => new(0, Height - extent, Width, Height),
-            DockEdge.Left => new(0, 0, extent, Height),
-            _ => new(Width - extent, 0, Width, Height)
-        };
     }
 
     internal void DisableOpeningMotion() => StopOpeningAnimation();
@@ -280,8 +280,9 @@ internal sealed partial class FolderPanelWindow : Window
         if (opening is null)
             return;
         Volatile.Write(ref opening, null);
-        if (Handle != 0)
-            PanelNative.SetRevealRegion(Handle, null);
+        openingScene.RenderTransform = Transform.Identity;
+        openingScene.Opacity = 1;
+        openingScene.CacheMode = null;
         Viewport.PauseIconPresentation(false);
         OpeningFinished?.Invoke();
     }
@@ -470,8 +471,9 @@ internal sealed partial class FolderPanelWindow : Window
         shadow.Children.Add(ShadowOutline(8, new Thickness(0, 1, 0, 0), 12));
         shadow.Children.Add(ShadowOutline(13, new Thickness(1, 2, 1, 1), 11));
         shadow.Children.Add(ShadowOutline(20, new Thickness(2, 3, 2, 2), 10));
-        openingHost.Children.Add(shadow);
-        openingHost.Children.Add(surface);
+        openingScene.Children.Add(shadow);
+        openingScene.Children.Add(surface);
+        openingHost.Children.Add(openingScene);
         return openingHost;
     }
 

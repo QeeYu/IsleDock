@@ -572,13 +572,14 @@ internal static class Program
         panel.Close(generation);
         Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "reduce-motion preview undone");
         var visual = (UIElement)window.Content;
-        var frames = new List<ScreenPixelRect>();
+        var scene = (FrameworkElement)VisualTreeHelper.GetChild(visual, 0);
+        var frames = new List<(Matrix Transform, double Opacity)>();
         var unchangedNativeBounds = true;
         void RecordFrame(object? sender, EventArgs args)
         {
-            if (!window.IsVisible || GetWindowRgnBox(window.Handle, out var clip) == 0)
+            if (!window.IsVisible || !window.IsOpeningAnimated)
                 return;
-            frames.Add(clip);
+            frames.Add((scene.RenderTransform.Value, scene.Opacity));
             unchangedNativeBounds &= panel.Bounds is { } bounds && PanelNative.IsAtBounds(window.Handle, bounds);
         }
 
@@ -596,12 +597,15 @@ internal static class Program
         if (SystemParameters.ClientAreaAnimation)
         {
             var bounds = panel.Bounds!.Value;
-            var fullHeight = bounds.Bottom - bounds.Top;
-            Require(frames.Select(frame => frame.Bottom - frame.Top).Distinct().Count() >= 3 && unchangedNativeBounds &&
-                frames[0].Bottom - frames[0].Top > 0 && frames[0].Bottom - frames[0].Top < fullHeight * 0.6 &&
-                frames.All(frame => frame.Bottom == fullHeight),
-                "multiple visible clip sizes share the same Dock-facing edge and native window bounds");
-            Console.WriteLine($"Directional opening sampled {frames.Count} native regions.");
+            var height = (bounds.Bottom - bounds.Top) / VisualTreeHelper.GetDpi(window).DpiScaleY;
+            Require(frames.Select(frame => frame.Transform.M11).Distinct().Count() >= 3 && unchangedNativeBounds &&
+                frames[0] is { Transform.M11: > 0 and < .6, Opacity: < 1 } &&
+                frames.All(frame => frame.Transform.M11 == frame.Transform.M22 &&
+                    Math.Abs(frame.Transform.OffsetY + frame.Transform.M22 * height - height) < 1) &&
+                frames.Zip(frames.Skip(1)).All(pair => pair.First.Transform.M11 <= pair.Second.Transform.M11 &&
+                    pair.First.Opacity <= pair.Second.Opacity),
+                "the window expands and fades in from the Dock-facing edge at fixed native bounds");
+            Console.WriteLine($"Window restore sampled {frames.Count} scaled frames.");
         }
         Require(panel.Observe().Selection is null && !window.Viewport.HasTileFocus,
             "clicking to reopen the folder also avoids auto-selection");
@@ -611,19 +615,16 @@ internal static class Program
         Require(down.Handled && panel.Observe().Selection == window.Viewport.EntryAt(0)?.Source.StableId,
             "pressing Down still selects the first visible entry");
         panel.Close(generation);
-        Require(!window.IsOpeningAnimated && GetWindowRgnBox(window.Handle, out _) == 0,
-            "hidden panels release the temporary reveal region");
+        Require(!window.IsOpeningAnimated && scene.RenderTransform.Value.IsIdentity && scene.Opacity == 1 && scene.CacheMode is null,
+            "hidden panels release the temporary transform and cached scene");
         panel.Open(Request(folder, FolderOpenMode.Grid, anchor, ++generation, DockFolderActivity.Held) with { ExplicitClick = true });
         await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed && !window.IsOpeningAnimated);
         Require(panel.Observe().Selection is null && !window.Viewport.HasTileFocus,
             "an entry selected in the previous session stays unselected when the window is reused");
         panel.Close(generation);
-        Console.WriteLine("Directional opening, motion preference and hidden cleanup: PASS.");
+        Console.WriteLine("Window restore motion, preference and hidden cleanup: PASS.");
         return generation;
     }
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    private static extern int GetWindowRgnBox(nint window, out ScreenPixelRect bounds);
 
     private static async Task VerifyStableSlotsAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
     {

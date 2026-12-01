@@ -134,20 +134,6 @@ internal static class PanelNative
     internal static bool IsAtBounds(nint window, ScreenPixelRect bounds) =>
         GetWindowRect(window, out var rect) && bounds == new ScreenPixelRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
 
-    internal static bool SetRevealRegion(nint window, ScreenPixelRect? clip)
-    {
-        if (clip is not { } rect)
-            return SetWindowRgn(window, 0, false) != 0;
-
-        var region = CreateRectRgn(rect.Left, rect.Top, rect.Right, rect.Bottom);
-        if (region == 0)
-            return false;
-        if (SetWindowRgn(window, region, false) != 0)
-            return true; // Windows owns the region after a successful call.
-        _ = DeleteObject(region);
-        return false;
-    }
-
     internal static bool ClearHiddenLayeredSurface(nint hwnd)
     {
         if (!GetWindowRect(hwnd, out var bounds) || bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top)
@@ -261,16 +247,6 @@ internal static class PanelNative
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint MonitorFromRect(ref NativeRect rect, uint flags);
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    private static extern int SetWindowRgn(nint window, nint region, [MarshalAs(UnmanagedType.Bool)] bool repaint);
-
-    [DllImport("gdi32.dll", ExactSpelling = true)]
-    private static extern nint CreateRectRgn(int left, int top, int right, int bottom);
-
-    [DllImport("gdi32.dll", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DeleteObject(nint handle);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

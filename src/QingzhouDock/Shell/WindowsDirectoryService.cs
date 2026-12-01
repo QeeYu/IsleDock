@@ -12,30 +12,36 @@ namespace QingzhouDock.Shell;
 
 public sealed class WindowsDirectoryService : IDirectoryService, IDisposable
 {
+    internal const int IconsPerPinnedFolder = 12;
     private readonly PinnedDirectorySnapshots snapshots = new();
     private readonly CancellationTokenSource shutdown = new();
     private ImmutableArray<DockItem> configuredItems;
+    private int configuredIconPixels;
     private Task warmup = Task.CompletedTask;
 
-    internal Task WarmPinnedFolders(ImmutableArray<DockItem> items)
+    internal Task WarmPinnedFolders(ImmutableArray<DockItem> items, IShellIconService? icons = null, int iconPixels = 0)
     {
-        if (configuredItems == items)
+        if (configuredItems == items && configuredIconPixels == iconPixels)
             return warmup;
+        var iconSizeChanged = configuredIconPixels != iconPixels;
         configuredItems = items;
+        configuredIconPixels = iconPixels;
         var paths = items.Where(item => item.Kind == DockItemKind.Folder &&
                 item.Source.Kind == DockSourceKind.FileSystem && item.FolderOpenMode != FolderOpenMode.Explorer)
             .Select(item => ShellIdentity.FromDockItem(item).FileSystemPath)
             .OfType<string>()
             .Where(path => path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] == '\\')
             .Distinct(StringComparer.Ordinal)
-            .Take(PinnedDirectorySnapshots.MaximumFolders);
+            .Take(PinnedDirectorySnapshots.MaximumFolders).ToArray();
         var added = snapshots.SetPaths(paths);
-        if (added.Length != 0)
-            warmup = WarmAfterStartupAsync(warmup, added, shutdown.Token);
+        var pending = iconSizeChanged ? paths : added;
+        if (pending.Length != 0)
+            warmup = WarmAfterStartupAsync(warmup, pending, icons, iconPixels, shutdown.Token);
         return warmup;
     }
 
-    private async Task WarmAfterStartupAsync(Task prior, string[] paths, CancellationToken token)
+    private async Task WarmAfterStartupAsync(Task prior, string[] paths, IShellIconService? icons, int iconPixels,
+        CancellationToken token)
     {
         try
         {
@@ -49,8 +55,37 @@ public sealed class WindowsDirectoryService : IDirectoryService, IDisposable
                 await foreach (var _ in ReadAsync(new(ShellIdentity.FromPath(path), 0), warmOnly: true, token)
                     .ConfigureAwait(false)) { }
             }
+            if (icons is not null && iconPixels > 0)
+                await WarmIconsAsync(paths, icons, iconPixels, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private async Task WarmIconsAsync(string[] paths, IShellIconService icons, int iconPixels, CancellationToken token)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(3));
+        foreach (var path in paths)
+        {
+            if (budget.IsCancellationRequested)
+                break;
+            if (snapshots.Find(path)?.BeginRead()?.Cached is not { } cached)
+                continue;
+
+            var first = cached.Items.OrderBy(item => item.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(item => item.Source.StableId, StringComparer.Ordinal).Take(IconsPerPinnedFolder);
+            foreach (var item in first)
+            {
+                if (budget.IsCancellationRequested)
+                    return;
+                try
+                {
+                    await icons.GetIconAsync(new(item.Source, iconPixels, 0) { IsPrefetch = true }, budget.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (budget.IsCancellationRequested) { return; }
+            }
+        }
     }
 
     public void Dispose()

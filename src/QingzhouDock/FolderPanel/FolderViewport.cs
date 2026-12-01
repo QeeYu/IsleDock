@@ -57,6 +57,8 @@ internal sealed class FolderViewport : ScrollViewer
     internal int ContainerCount => active.Count;
     internal int VisibleCount => Math.Max(1, (int)Math.Floor(ViewportHeight / Math.Max(1, placement.RowHeight))) * Math.Max(1, placement.Columns);
 
+    internal static int IconPixels(double logicalSize, double scale) => Math.Max(16, (int)Math.Round(logicalSize * scale));
+
     internal void WarmUp()
     {
         // Measure a representative tile against the panel's resources before a real directory is opened.
@@ -77,6 +79,8 @@ internal sealed class FolderViewport : ScrollViewer
 
     internal void PauseIconPresentation(bool pause)
     {
+        if (pause)
+            FlushIcons();
         lock (iconGate)
         {
             iconPresentationPaused = pause;
@@ -425,7 +429,7 @@ internal sealed class FolderTile : Button
         double logicalSize, bool selected)
     {
         SetSelected(selected);
-        var size = Math.Max(16, (int)Math.Round(logicalSize * scale));
+        var size = FolderViewport.IconPixels(logicalSize, scale);
         if (Entry == entry && Label == displayLabel && generation == version && pixelSize == size && list == listMode && iconSize == logicalSize)
             return;
         Unbind();

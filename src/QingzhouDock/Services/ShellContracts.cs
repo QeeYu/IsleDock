@@ -44,7 +44,10 @@ public interface IDirectoryService
 }
 
 public sealed record ShellIconRequest(
-    ShellSourceIdentity Source, int PixelSize, long Generation, DockIcon? Override = null);
+    ShellSourceIdentity Source, int PixelSize, long Generation, DockIcon? Override = null)
+{
+    internal bool IsPrefetch { get; init; }
+}
 
 public enum ShellIconStatus { Loaded, Missing, Canceled, Unavailable, Failed }
 public sealed record ShellIconResult(
