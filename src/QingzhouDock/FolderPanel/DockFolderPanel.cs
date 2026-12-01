@@ -49,6 +49,8 @@ internal sealed class DockFolderPanel : IFolderPanel
     private double configuredIconSize;
     private double configuredItemSpacing;
     private double configuredDockGap;
+    private double configuredWidthPercent;
+    private double configuredMaxHeightPercent;
     private DockTheme? renderedTheme;
 
     internal DockFolderPanel(FolderPanelContext context, bool attachToDesktop = true, DockFolderPanel? parentPane = null)
@@ -113,6 +115,8 @@ internal sealed class DockFolderPanel : IFolderPanel
         configuredIconSize = layout.FolderPanelIconSize;
         configuredItemSpacing = layout.FolderPanelIconSpacing;
         configuredDockGap = layout.FolderPanelGap;
+        configuredWidthPercent = layout.FolderPanelWidthPercent;
+        configuredMaxHeightPercent = layout.FolderPanelMaxHeightPercent;
         var identity = rootIdentity ?? ShellIdentity.FromPath(directory);
         var level = new Level(identity, request.Item.DisplayName, request.Item.FolderOpenMode);
         path.Add(level);
@@ -154,7 +158,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             return false;
         }
         panel.SetHeld(false, UseDesktopLayer);
-        panel.PrepareOpening(frame, context.Configuration.Effective.Behavior.ReduceMotion, sidePane: parentPane is not null);
+        panel.PrepareOpening(frame, context.Configuration.Effective.Behavior, sidePane: parentPane is not null);
         panel.Show();
         if (!panel.ConfirmShownPosition(frame, raise: request.ExplicitClick))
         {
@@ -204,11 +208,22 @@ internal sealed class DockFolderPanel : IFolderPanel
     {
         if (current is not { } open || open.Generation != generation)
             return;
-        StopCurrent();
-        window!.Hide();
-        window.CancelOpening();
-        window.Viewport.Reset();
-        ReportState();
+        var parentRestoringFocus = parentPane?.restoringKeyboardFocus == true;
+        if (parentPane is not null)
+            parentPane.restoringKeyboardFocus = true;
+        try
+        {
+            // Hiding a focused side pane can return focus to its previous parent tile before selection is restored.
+            StopCurrent();
+            window!.HidePanel();
+            window.Viewport.Reset();
+            ReportState();
+        }
+        finally
+        {
+            if (parentPane is not null)
+                parentPane.restoringKeyboardFocus = parentRestoringFocus;
+        }
     }
 
     public void Dispose()
@@ -327,11 +342,14 @@ internal sealed class DockFolderPanel : IFolderPanel
         var layout = context.Configuration.Effective.Layout;
         ApplyTheme(panel, layout.Theme);
         var gapChanged = parentPane is null && configuredDockGap != layout.FolderPanelGap;
-        if (configuredIconSize == layout.FolderPanelIconSize && configuredItemSpacing == layout.FolderPanelIconSpacing && !gapChanged)
+        if (configuredIconSize == layout.FolderPanelIconSize && configuredItemSpacing == layout.FolderPanelIconSpacing &&
+            configuredWidthPercent == layout.FolderPanelWidthPercent && configuredMaxHeightPercent == layout.FolderPanelMaxHeightPercent && !gapChanged)
             return;
         configuredIconSize = layout.FolderPanelIconSize;
         configuredItemSpacing = layout.FolderPanelIconSpacing;
         configuredDockGap = layout.FolderPanelGap;
+        configuredWidthPercent = layout.FolderPanelWidthPercent;
+        configuredMaxHeightPercent = layout.FolderPanelMaxHeightPercent;
         if (deferredOpeningLayout)
             return;
         var scroll = panel.Viewport.ReadAnchor();
@@ -598,11 +616,16 @@ internal sealed class DockFolderPanel : IFolderPanel
         var calculated = FolderPanelPlacement.Calculate(request.Anchor, area, scale,
             level.HasPublishedItems ? level.Entries.Count : 0, level.IsList, configuredIconSize,
             sidePane: parentPane is not null, searchVisible: searchVisible, preferredSpacing: configuredItemSpacing,
-            statusVisible: panel.IsStatusVisible, dockGap: configuredDockGap);
+            statusVisible: panel.IsStatusVisible, dockGap: configuredDockGap,
+            widthPercent: configuredWidthPercent, maxHeightPercent: configuredMaxHeightPercent);
         var viewportChanged = placement is not { } previous || previous with { Bounds = calculated.Bounds } != calculated;
         var scroll = anchorOnly && viewportChanged ? panel.Viewport.ReadAnchor() : null;
         if (!anchorOnly || viewportChanged)
-            panel.Viewport.SetModel(level.Matches, level.Labels, calculated, level.IsList, readGeneration, level.Selection);
+        {
+            (double Width, double Height)? initialViewport = panel.HasOpened ? null :
+                calculated.InitialViewport(level.Matches.Count, searchVisible, panel.IsStatusVisible);
+            panel.Viewport.SetModel(level.Matches, level.Labels, calculated, level.IsList, readGeneration, level.Selection, initialViewport);
+        }
         if (placement != calculated)
         {
             if (panel.IsOpeningAnimated && placement is { } opening &&
@@ -943,13 +966,14 @@ internal sealed class DockFolderPanel : IFolderPanel
     {
         if (window is not { IsVisible: true } panel)
             return;
+        var wasRestoringFocus = restoringKeyboardFocus;
         restoringKeyboardFocus = true;
         try
         {
             panel.SetHeld(true, UseDesktopLayer);
             FocusSelection(ensureVisible: false);
         }
-        finally { restoringKeyboardFocus = false; }
+        finally { restoringKeyboardFocus = wasRestoringFocus; }
     }
 
     internal void Invoke(DirectoryEntry entry, bool keepOpen)

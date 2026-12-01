@@ -21,7 +21,9 @@ internal static class Program
     {
         try
         {
-            string baseDir = args.Length == 1 ? Path.GetFullPath(args[0]) : Path.GetTempPath();
+            bool controlsOnly = args.Contains("--controls");
+            string? output = args.FirstOrDefault(arg => arg != "--controls");
+            string baseDir = output is not null ? Path.GetFullPath(output) : Path.GetTempPath();
             string run = Path.Combine(baseDir, $"settings-{Guid.NewGuid():N}");
             Directory.CreateDirectory(run);
             var app = new Application
@@ -37,6 +39,11 @@ internal static class Program
 #pragma warning restore WPF0001
             SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
             using var modules = new AppModules();
+            if (controlsOnly)
+            {
+                CheckAnimationAndPanelSize(run, modules);
+                return 0;
+            }
             CheckAppearanceDefaults(run);
             CheckHotkeys(run);
             CheckManual(run, modules);
@@ -48,6 +55,44 @@ internal static class Program
             Console.Error.WriteLine(error);
             return 1;
         }
+    }
+
+    private static void CheckAnimationAndPanelSize(string run, AppModules modules)
+    {
+        var store = new ConfigurationStore(run);
+        File.WriteAllText(store.ConfigurationPath, """
+            {"schemaVersion":2,"items":[],"layout":{},"behavior":{}}
+            """);
+        var session = new ConfigurationSession(store, Wait(store.LoadAsync()));
+        using var surface = modules.CreateSettings!(new SettingsSurfaceContext(session, modules.Icons, _ => { }));
+        var window = (Window)surface;
+        surface.Show();
+        Go(window, "操作与快捷键");
+        var speed = SliderAt(window, "动画速度");
+        Check(session.InitialLoad.Status == ConfigurationLoadStatus.Loaded &&
+            speed is { Minimum: 50, Maximum: 200, Value: 100, IsEnabled: true },
+            "Old settings load with a 100% animation speed and full slider range");
+        speed.Value = 175;
+        var reducedMotion = Find<CheckBox>(window, check => Equals(check.Content, "减少动画"));
+        reducedMotion.IsChecked = true;
+        Check(session.Effective.Behavior is { AnimationSpeed: 175, ReduceMotion: true } && !speed.IsEnabled,
+            "The slider previews its value and reduced motion takes precedence");
+        reducedMotion.IsChecked = false;
+        Go(window, "文件夹面板");
+        var width = SliderAt(window, "面板宽度");
+        var height = SliderAt(window, "面板最大高度");
+        Check(width is { Minimum: 40, Maximum: 160, Value: 100 } &&
+            height is { Minimum: 25, Maximum: 85, Value: 55 }, "Old settings gain the original panel dimensions");
+        width.Value = 135;
+        height.Value = 70;
+        Check(session.Effective.Layout is { FolderPanelWidthPercent: 135, FolderPanelMaxHeightPercent: 70, FolderPanelIconSize: 32 },
+            "Width and height preview independently of the panel icon size");
+        Click(window, "保存设置");
+        WaitUntil(() => session.Committed.Behavior.AnimationSpeed == 175 && !Busy(window));
+        var saved = Wait(store.LoadAsync()).Configuration;
+        Check(saved.Behavior is { AnimationSpeed: 175, ReduceMotion: false } &&
+            saved.Layout is { FolderPanelWidthPercent: 135, FolderPanelMaxHeightPercent: 70 },
+            "Animation speed and panel dimensions survive saving and loading");
     }
 
     private static void CheckManual(string run, AppModules modules)

@@ -61,7 +61,8 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
             if (IsVisible && !draft.Behavior.ReduceMotion && SystemParameters.ClientAreaAnimation &&
                 Page.Content is FrameworkElement content)
             {
-                content.BeginAnimation(OpacityProperty, new DoubleAnimation(0.85, 1, TimeSpan.FromMilliseconds(120))
+                var duration = TimeSpan.FromMilliseconds(draft.Behavior.ScaleAnimationDuration(120));
+                content.BeginAnimation(OpacityProperty, new DoubleAnimation(0.85, 1, duration)
                 {
                     FillBehavior = FillBehavior.Stop,
                     EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }

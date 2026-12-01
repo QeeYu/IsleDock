@@ -49,6 +49,9 @@ internal static class DockWindows
 
     internal static bool IsControlPressed() => GetAsyncKeyState(0x11) < 0;
 
+    internal static bool WaitForCompositorFrame() => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) &&
+        DCompositionWaitForCompositorClock(0, 0, 40) == 0;
+
     internal static bool IsForegroundFullscreen(ScreenPixelRect display)
     {
         const int styleIndex = -16;
@@ -88,6 +91,9 @@ internal static class DockWindows
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect { internal int Left, Top, Right, Bottom; }
+
+    [DllImport("dcomp.dll", ExactSpelling = true)]
+    private static extern uint DCompositionWaitForCompositorClock(uint count, nint handles, uint timeoutInMs);
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
     private static extern nint GetWindowLongPtr(nint window, int index);

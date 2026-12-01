@@ -23,9 +23,17 @@ internal readonly record struct FolderPanelPlacement(
     private const double MinimumSideWidth = 150;
     private const double SideGap = 6;
 
+    internal (double Width, double Height) InitialViewport(int itemCount, bool searchVisible, bool statusVisible)
+    {
+        var height = Height - (searchVisible ? ChromeHeight : IdleChromeHeight) - (statusVisible ? StatusHeight : 0);
+        var scrolls = Math.Ceiling(itemCount / (double)Columns) * RowHeight > height;
+        return (Math.Max(1, Width - FrameThickness - (scrolls ? ScrollbarGutter : 0)), Math.Max(1, height));
+    }
+
     internal static FolderPanelPlacement Calculate(DockAnchor anchor, ScreenPixelRect workArea, double scale,
         int itemCount, bool list, double preferredIconSize = 32, bool sidePane = false, bool searchVisible = true,
-        double preferredSpacing = 8, bool statusVisible = false, double dockGap = DefaultDockGap)
+        double preferredSpacing = 8, bool statusVisible = false, double dockGap = DefaultDockGap,
+        double widthPercent = DockLayout.DefaultFolderPanelWidth, double maxHeightPercent = DockLayout.DefaultFolderPanelHeight)
     {
         var chromeHeight = (searchVisible ? ChromeHeight : IdleChromeHeight) + (statusVisible ? StatusHeight : 0);
         var anchorBounds = anchor.Bounds;
@@ -53,16 +61,20 @@ internal readonly record struct FolderPanelPlacement(
         }
         var configuredIconSize = double.IsFinite(preferredIconSize) ? Math.Clamp(preferredIconSize, 12, 96) : 32;
         var spacing = double.IsFinite(preferredSpacing) ? Math.Clamp(preferredSpacing, 0, 24) : 8;
+        var widthRatio = Math.Clamp(widthPercent, DockLayout.MinimumFolderPanelWidth, DockLayout.MaximumFolderPanelWidth) / 100;
+        var heightRatio = Math.Clamp(maxHeightPercent, DockLayout.MinimumFolderPanelHeight, DockLayout.MaximumFolderPanelHeight) / 100;
         var iconSize = Math.Min(Math.Max(12, workWidth - FrameThickness - ScrollbarGutter - 10), configuredIconSize);
         var gridCell = Math.Max(56, iconSize + 40) + spacing;
-        var columns = list ? 1 : Math.Clamp((int)((workWidth - FrameThickness - ScrollbarGutter) / gridCell), 1, 6);
+        var preferredColumns = (int)Math.Round(6 * widthRatio, MidpointRounding.AwayFromZero);
+        var columns = list ? 1 : Math.Clamp((int)((workWidth - FrameThickness - ScrollbarGutter) / gridCell), 1, preferredColumns);
         columns = Math.Min(columns, Math.Max(1, itemCount));
         var rowHeight = list ? Math.Max(34, iconSize + 10) + spacing : Math.Max(60, iconSize + 48) + spacing;
-        var heightLimit = Math.Min(workHeight, Math.Max(chromeHeight + rowHeight, Math.Floor(workHeight * 0.55)));
+        var heightLimit = Math.Min(workHeight, Math.Max(chromeHeight + rowHeight, Math.Floor(workHeight * heightRatio)));
         var rowCount = (int)Math.Ceiling(itemCount / (double)columns);
         var rowsPerScreen = Math.Max(1, (int)((heightLimit - chromeHeight) / rowHeight));
+        var listWidth = itemCount switch { <= 2 => 238, <= 4 => 296, _ => 418 };
         var width = Math.Min(workWidth, list && itemCount > 0
-            ? itemCount switch { <= 2 => 238, <= 4 => 296, _ => 418 }
+            ? Math.Max(154, listWidth * widthRatio)
             : Math.Max(itemCount == 0 ? 184 : 154,
                 FrameThickness + columns * gridCell + (rowCount > rowsPerScreen ? ScrollbarGutter : 0)));
         var height = Math.Min(workHeight, chromeHeight + (rowCount == 0 ? 54 : Math.Min(rowCount, rowsPerScreen) * rowHeight));
@@ -121,6 +133,29 @@ internal static class PanelNative
 
     internal static bool IsAtBounds(nint window, ScreenPixelRect bounds) =>
         GetWindowRect(window, out var rect) && bounds == new ScreenPixelRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
+
+    internal static bool ClearHiddenLayeredSurface(nint hwnd)
+    {
+        if (!GetWindowRect(hwnd, out var bounds) || bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top)
+            return false;
+
+        // WPF retains the last submitted image when a layered window is hidden. Replace it with a transparent layer.
+        var size = new NativeSize(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top);
+        if ((long)size.Width * size.Height > 2048L * 2048)
+            return false;
+        try
+        {
+            using var bitmap = new System.Drawing.Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using var source = System.Drawing.Graphics.FromImage(bitmap);
+            var dc = source.GetHdc();
+            try { return UpdateLayeredWindow(hwnd, 0, 0, in size, dc, new NativePoint(0, 0), 0, default, 0x02); }
+            finally { source.ReleaseHdc(dc); }
+        }
+        catch (Exception exception) when (exception is ArgumentException or ExternalException or OutOfMemoryException)
+        {
+            return false;
+        }
+    }
 
     internal static void DisableWindowTransitions(nint window)
     {
@@ -204,12 +239,23 @@ internal static class PanelNative
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct NativePoint(int X, int Y);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct NativeSize(int Width, int Height);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private readonly record struct NativeBlend(byte Operation, byte Flags, byte ConstantAlpha, byte AlphaFormat);
+
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint MonitorFromRect(ref NativeRect rect, uint flags);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetWindowRect(nint window, out NativeRect rect);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UpdateLayeredWindow(nint window, nint destinationDc, nint destination,
+        in NativeSize size, nint sourceDc, in NativePoint source, uint colorKey, in NativeBlend blend, uint flags);
 
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
     [return: MarshalAs(UnmanagedType.Bool)]

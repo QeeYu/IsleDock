@@ -10,10 +10,61 @@ using QingzhouDock.Services;
 
 namespace QingzhouDock.Shell;
 
-public sealed class WindowsDirectoryService : IDirectoryService
+public sealed class WindowsDirectoryService : IDirectoryService, IDisposable
 {
-    public async IAsyncEnumerable<DirectoryBatch> ReadAsync(
-        DirectoryRequest request, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    private readonly PinnedDirectorySnapshots snapshots = new();
+    private readonly CancellationTokenSource shutdown = new();
+    private ImmutableArray<DockItem> configuredItems;
+    private Task warmup = Task.CompletedTask;
+
+    internal Task WarmPinnedFolders(ImmutableArray<DockItem> items)
+    {
+        if (configuredItems == items)
+            return warmup;
+        configuredItems = items;
+        var paths = items.Where(item => item.Kind == DockItemKind.Folder &&
+                item.Source.Kind == DockSourceKind.FileSystem && item.FolderOpenMode != FolderOpenMode.Explorer)
+            .Select(item => ShellIdentity.FromDockItem(item).FileSystemPath)
+            .OfType<string>()
+            .Where(path => path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] == '\\')
+            .Distinct(StringComparer.Ordinal)
+            .Take(PinnedDirectorySnapshots.MaximumFolders);
+        var added = snapshots.SetPaths(paths);
+        if (added.Length != 0)
+            warmup = WarmAfterStartupAsync(warmup, added, shutdown.Token);
+        return warmup;
+    }
+
+    private async Task WarmAfterStartupAsync(Task prior, string[] paths, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(1500, token).ConfigureAwait(false);
+            await prior.ConfigureAwait(false);
+            foreach (var path in paths)
+            {
+                token.ThrowIfCancellationRequested();
+                if (snapshots.Find(path) is null)
+                    continue;
+                await foreach (var _ in ReadAsync(new(ShellIdentity.FromPath(path), 0), warmOnly: true, token)
+                    .ConfigureAwait(false)) { }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    public void Dispose()
+    {
+        shutdown.Cancel();
+        snapshots.Dispose();
+        shutdown.Dispose();
+    }
+
+    public IAsyncEnumerable<DirectoryBatch> ReadAsync(DirectoryRequest request, CancellationToken cancellationToken = default) =>
+        ReadAsync(request, warmOnly: false, cancellationToken);
+
+    private async IAsyncEnumerable<DirectoryBatch> ReadAsync(
+        DirectoryRequest request, bool warmOnly, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -22,7 +73,7 @@ public sealed class WindowsDirectoryService : IDirectoryService
             SingleReader = true,
             SingleWriter = true
         });
-        var producer = Task.Run(() => ReadDirectoryAsync(request, pipe.Writer, stop.Token));
+        var producer = Task.Run(() => ReadDirectoryAsync(request, pipe.Writer, warmOnly, stop.Token));
         try
         {
             await foreach (var batch in pipe.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
@@ -38,8 +89,8 @@ public sealed class WindowsDirectoryService : IDirectoryService
         }
     }
 
-    private static async Task ReadDirectoryAsync(
-        DirectoryRequest request, ChannelWriter<DirectoryBatch> output, CancellationToken cancellationToken)
+    private async Task ReadDirectoryAsync(
+        DirectoryRequest request, ChannelWriter<DirectoryBatch> output, bool warmOnly, CancellationToken cancellationToken)
     {
         string? identity = null;
         try
@@ -53,9 +104,36 @@ public sealed class WindowsDirectoryService : IDirectoryService
 
             cancellationToken.ThrowIfCancellationRequested();
             var directory = request.Directory.FileSystemPath;
+            var cache = snapshots.Find(directory);
+            var read = cache?.BeginRead();
+            if (warmOnly && (read is null || read.Value.Cached is not null))
+                return;
+
+            var batchSize = Math.Clamp(request.BatchSize, 1, 512);
+            if (read?.Cached is { } cached)
+            {
+                for (var offset = 0; offset < cached.Items.Length; offset += batchSize)
+                {
+                    var count = Math.Min(batchSize, cached.Items.Length - offset);
+                    var entriesAtOffset = offset == 0 && count == cached.Items.Length
+                        ? cached.Items : cached.Items.Slice(offset, count);
+                    await output.WriteAsync(new(request.Generation, DirectoryBatchStatus.Items, entriesAtOffset)
+                        { DirectoryIdentity = cached.Identity }, cancellationToken).ConfigureAwait(false);
+                }
+                await output.WriteAsync(new(request.Generation, DirectoryBatchStatus.Completed, [])
+                    { DirectoryIdentity = cached.Identity }, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             identity = ResolveDirectoryIdentity(directory);
             cancellationToken.ThrowIfCancellationRequested();
-            var batchSize = Math.Clamp(request.BatchSize, 1, 512);
+            var cacheable = read is not null && string.Equals(directory, identity, StringComparison.OrdinalIgnoreCase);
+            if (read is not null && identity is not null && !cacheable)
+                cache!.Dispose();
+            if (warmOnly && !cacheable)
+                return;
+            var collected = cacheable ? ImmutableArray.CreateBuilder<DirectoryEntry>() : null;
+            var collectedCharacters = 0;
             var entries = new FileSystemEnumerable<DirectoryEntry>(directory, CreateEntry, new EnumerationOptions
             {
                 AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
@@ -66,6 +144,26 @@ public sealed class WindowsDirectoryService : IDirectoryService
             foreach (var entry in entries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (collected is not null)
+                {
+                    collectedCharacters += entry.DisplayName.Length + entry.Source.StableId.Length +
+                        (entry.Source.FileSystemPath?.Length ?? 0);
+                    if (collected.Count < PinnedDirectorySnapshots.MaximumEntries &&
+                        collectedCharacters <= PinnedDirectorySnapshots.MaximumEntryCharacters)
+                    {
+                        collected.Add(entry);
+                    }
+                    else
+                    {
+                        // Keep large folders on demand and release their notification handle for this session.
+                        cache!.Dispose();
+                        if (warmOnly)
+                            return;
+                        collected = null;
+                    }
+                }
+                if (warmOnly)
+                    continue;
                 batch.Add(entry);
                 if (batch.Count < batchSize)
                     continue;
@@ -74,6 +172,11 @@ public sealed class WindowsDirectoryService : IDirectoryService
                     { DirectoryIdentity = identity }, cancellationToken).ConfigureAwait(false);
                 batch.Capacity = batchSize;
             }
+
+            if (collected is not null)
+                cache!.Remember(read!.Value, identity!, collected.ToImmutable());
+            if (warmOnly)
+                return;
 
             if (batch.Count > 0)
                 await output.WriteAsync(new(request.Generation, DirectoryBatchStatus.Items, batch.ToImmutable())

@@ -64,15 +64,13 @@ internal sealed partial class DockWindow : Window, IDockSurface
         noticeTimer = NewTimer(HideNotice);
         Bar.Padding = new Thickness(FramePadding);
 
-        Bar.MouseEnter += (_, _) => leave.Stop();
-        Bar.MouseLeave += (_, _) => { ClearPointerMotion(); ScheduleLeave(); };
-        Bar.PreviewMouseMove += (_, e) =>
+        Bar.MouseEnter += (_, e) =>
         {
-            if (DragGrip.IsMouseOver)
-                ClearPointerMotion();
-            else
-                UpdatePointerMotion(e.GetPosition(Slots));
+            leave.Stop();
+            TrackPointerMotion(e);
         };
+        Bar.MouseLeave += (_, _) => { ClearPointerMotion(); ScheduleLeave(); };
+        Bar.PreviewMouseMove += (_, e) => TrackPointerMotion(e);
         RegisterDockEditing();
         IsVisibleChanged += (_, _) =>
         {
@@ -98,6 +96,14 @@ internal sealed partial class DockWindow : Window, IDockSurface
         RebuildTiles();
         ApplyLayout();
         ApplyPalette();
+    }
+
+    private void TrackPointerMotion(MouseEventArgs e)
+    {
+        if (DragGrip.IsMouseOver)
+            ClearPointerMotion();
+        else
+            UpdatePointerMotion(e.GetPosition(Slots));
     }
 
     void IDockSurface.Show()

@@ -443,13 +443,23 @@ internal sealed partial class DockSettingsSurface
     {
         var page = PageHeader("操作与快捷键");
         void Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
-        AddSection(page, "鼠标与动画",
+        AddSection(page, "鼠标操作",
             ControlRow("新开应用窗口", Options("新开应用窗口", new[]
             {
                 new Option<DockNewWindowGesture>(DockNewWindowGesture.ControlClick, "Ctrl + 左键"),
                 new(DockNewWindowGesture.MiddleClick, "鼠标中键")
-            }, draft.Behavior.NewWindowGesture, value => Change(use => use with { NewWindowGesture = value }))),
-            Check("减少动画", draft.Behavior.ReduceMotion, value => Change(use => use with { ReduceMotion = value })));
+            }, draft.Behavior.NewWindowGesture, value => Change(use => use with { NewWindowGesture = value }))));
+
+        var animationSpeed = Range("动画速度", DockBehavior.MinimumAnimationSpeed, DockBehavior.MaximumAnimationSpeed,
+            draft.Behavior.AnimationSpeed, "%", value => Change(use => use with { AnimationSpeed = value }),
+            "适用于 Dock、文件夹展开和设置页面切换");
+        animationSpeed.IsEnabled = !draft.Behavior.ReduceMotion;
+        AddSection(page, "动画", animationSpeed,
+            Check("减少动画", draft.Behavior.ReduceMotion, value =>
+            {
+                Change(use => use with { ReduceMotion = value });
+                animationSpeed.IsEnabled = !draft.Behavior.ReduceMotion;
+            }));
 
         var hotkeys = Column();
         hotkeys.Margin = new Thickness(0, 0, 0, 12);
@@ -519,7 +529,16 @@ internal sealed partial class DockSettingsSurface
             if (Stage(draft with { Layout = apply(draft.Layout) })) UpdatePreview();
         }
         UpdatePreview();
-        AddSection(page, "大小与间距",
+        AddSection(page, "面板尺寸",
+            Range("面板宽度", DockLayout.MinimumFolderPanelWidth, DockLayout.MaximumFolderPanelWidth,
+                draft.Layout.FolderPanelWidthPercent, "%",
+                value => ChangeLayout(layout => layout with { FolderPanelWidthPercent = value }),
+                "调整网格最多能排几列，以及列表的宽度"),
+            Range("面板最大高度", DockLayout.MinimumFolderPanelHeight, DockLayout.MaximumFolderPanelHeight,
+                draft.Layout.FolderPanelMaxHeightPercent, "%",
+                value => ChangeLayout(layout => layout with { FolderPanelMaxHeightPercent = value }),
+                "按屏幕可用高度计算，条目少时自动收紧"));
+        AddSection(page, "图标与间距",
             Range("面板图标大小", 12, 96, draft.Layout.FolderPanelIconSize, "DIP",
                 value => ChangeLayout(layout => layout with { FolderPanelIconSize = value })),
             Range("面板图标间距", 0, 24, draft.Layout.FolderPanelIconSpacing, "DIP",

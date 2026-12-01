@@ -77,7 +77,18 @@ public sealed record DockLayout(
     double AnchorFraction = 0.5,
     double EdgeOffset = 4,
     bool PositionLocked = true,
-    double FolderPanelGap = 4);
+    double FolderPanelGap = 4)
+{
+    public const double MinimumFolderPanelWidth = 40;
+    public const double MaximumFolderPanelWidth = 160;
+    public const double MinimumFolderPanelHeight = 25;
+    public const double MaximumFolderPanelHeight = 85;
+    public const double DefaultFolderPanelWidth = 100;
+    public const double DefaultFolderPanelHeight = 55;
+
+    public double FolderPanelWidthPercent { get; init; } = DefaultFolderPanelWidth;
+    public double FolderPanelMaxHeightPercent { get; init; } = DefaultFolderPanelHeight;
+}
 
 public enum DockNewWindowGesture { ControlClick, MiddleClick }
 
@@ -91,4 +102,13 @@ public sealed record DockBehavior(
     bool StartWithWindows = false,
     DockHotkey? ShowDockHotkey = null,
     DockNewWindowGesture NewWindowGesture = DockNewWindowGesture.ControlClick,
-    bool AutoCloseHeldFoldersOnPointerLeave = false);
+    bool AutoCloseHeldFoldersOnPointerLeave = false)
+{
+    public const double MinimumAnimationSpeed = 50;
+    public const double MaximumAnimationSpeed = 200;
+
+    public double AnimationSpeed { get; init; } = 100;
+
+    internal double ScaleAnimationDuration(double milliseconds) =>
+        milliseconds * 100 / Math.Clamp(AnimationSpeed, MinimumAnimationSpeed, MaximumAnimationSpeed);
+}

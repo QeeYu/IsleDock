@@ -2,25 +2,31 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using QingzhouDock.Configuration;
 
 namespace QingzhouDock.Dock;
 
 internal sealed partial class DockWindow
 {
+    private const double InitialMotionStep = .008;
+    private static readonly TimeSpan FallbackFrameInterval = TimeSpan.FromMilliseconds(16);
     private int firstAnimatedSlot = -1;
     private int lastAnimatedSlot = -1;
     private double? pointerTarget;
     private double pointerPosition;
     private double pointerStrength;
-    private bool motionSubscribed;
-    private TimeSpan? lastMotionFrame;
+    private object? motionRun;
+    private long lastMotionFrame;
     private Grid? clickVisual;
-    private long clickStarted;
+    private long lastClickFrame;
+    private double clickElapsed;
     private double clickStartLift;
 
     private bool MotionEnabled => !effective.Behavior.ReduceMotion && SystemParameters.ClientAreaAnimation;
     private double MotionMagnification => Math.Clamp(effective.Layout.Magnification, 1, 2);
+    private double MotionSpeed => Math.Clamp(effective.Behavior.AnimationSpeed, DockBehavior.MinimumAnimationSpeed,
+        DockBehavior.MaximumAnimationSpeed) / 100;
 
     private static TransformGroup CreateMotionTransform()
     {
@@ -66,41 +72,71 @@ internal sealed partial class DockWindow
 
     private void StartMotionFrames()
     {
-        if (motionSubscribed)
+        if (motionRun is not null)
             return;
-        motionSubscribed = true;
-        CompositionTarget.Rendering += RenderMotionFrame;
+
+        var run = new object();
+        Volatile.Write(ref motionRun, run);
+        lastMotionFrame = Stopwatch.GetTimestamp();
+        // Put a small first step into the render already queued by the pointer input.
+        RenderMotionFrame(lastMotionFrame, InitialMotionStep);
+        _ = Task.Run(() => RunMotionFrames(run));
     }
 
-    private void StopMotionFrames()
+    private void StopMotionFrames() => Volatile.Write(ref motionRun, null);
+
+    private async Task RunMotionFrames(object run)
     {
-        if (!motionSubscribed)
-            return;
-        CompositionTarget.Rendering -= RenderMotionFrame;
-        motionSubscribed = false;
-        lastMotionFrame = null;
+        // Starting WPF's interlocked animation loop can stall the first few frames on a layered window.
+        // Pace this short run with the compositor clock and keep just one update queued on the UI thread.
+        try
+        {
+            while (ReferenceEquals(Volatile.Read(ref motionRun), run) && !Dispatcher.HasShutdownStarted)
+            {
+                long waitStarted = Stopwatch.GetTimestamp();
+                if (!DockWindows.WaitForCompositorFrame())
+                {
+                    TimeSpan remaining = FallbackFrameInterval - Stopwatch.GetElapsedTime(waitStarted);
+                    if (remaining > TimeSpan.Zero)
+                        await Task.Delay(remaining).ConfigureAwait(false);
+                }
+                if (!ReferenceEquals(Volatile.Read(ref motionRun), run))
+                    return;
+
+                await Dispatcher.InvokeAsync(() => AdvanceMotionFrame(run), DispatcherPriority.Input).Task.ConfigureAwait(false);
+            }
+        }
+        catch (TaskCanceledException) when (Dispatcher.HasShutdownStarted) { }
     }
 
-    private void RenderMotionFrame(object? sender, EventArgs args)
+    private void AdvanceMotionFrame(object run)
     {
-        // Coalesce mouse input into one visual update per rendered frame.
-        var time = ((RenderingEventArgs)args).RenderingTime;
-        if (lastMotionFrame == time)
+        if (motionRun != run)
             return;
-        double seconds = lastMotionFrame is { } last ? Math.Clamp((time - last).TotalSeconds, 0, .1) : 1d / 60;
-        lastMotionFrame = time;
+        long now = Stopwatch.GetTimestamp();
+        double seconds = Math.Min(Stopwatch.GetElapsedTime(lastMotionFrame, now).TotalSeconds, .1);
+        lastMotionFrame = now;
+        RenderMotionFrame(now, seconds);
+    }
+
+    private void RenderMotionFrame(long now, double seconds)
+    {
+        double speed = MotionSpeed;
+        seconds *= speed;
         double strengthTarget = pointerTarget.HasValue ? 1 : 0;
         double positionTarget = pointerTarget ?? pointerPosition;
+        double previousPosition = pointerPosition;
+        double previousStrength = pointerStrength;
         // Track pointer distance so icons of different widths respond at the same pace.
         pointerPosition = Approach(pointerPosition, positionTarget, 1 - Math.Exp(-seconds / .030), .12);
         pointerStrength = Approach(pointerStrength, strengthTarget, 1 - Math.Exp(-seconds / .035), .006);
         bool moving = pointerPosition != positionTarget || pointerStrength != strengthTarget;
 
-        if (pointerStrength > 0)
-            RenderPointerTransforms();
-        else
+        if (pointerStrength == 0)
             ResetPointerTransforms();
-        DrawClickMotion();
+        else if (pointerPosition != previousPosition || pointerStrength != previousStrength)
+            RenderPointerTransforms();
+        DrawClickMotion(now, speed);
         if (!moving && clickVisual is null)
             StopMotionFrames();
     }
@@ -175,23 +211,27 @@ internal sealed partial class DockWindow
         clickVisual = icon;
         var previous = ClickOffset(icon);
         clickStartLift = Math.Abs(previous.X + previous.Y);
-        clickStarted = Stopwatch.GetTimestamp();
+        lastClickFrame = Stopwatch.GetTimestamp();
+        double speed = MotionSpeed;
+        clickElapsed = InitialMotionStep * 1000 * speed;
+        DrawClickMotion(lastClickFrame, speed);
         StartMotionFrames();
     }
 
-    private void DrawClickMotion()
+    private void DrawClickMotion(long now, double speed)
     {
         if (clickVisual is not { } icon)
             return;
-        double elapsed = Stopwatch.GetElapsedTime(clickStarted).TotalMilliseconds;
-        if (elapsed >= 185)
+        clickElapsed += Stopwatch.GetElapsedTime(lastClickFrame, now).TotalMilliseconds * speed;
+        lastClickFrame = now;
+        if (clickElapsed >= 185)
         {
             ClearClickMotion();
             return;
         }
-        double phase = elapsed <= 62 ? elapsed / 62 : (185 - elapsed) / 123;
+        double phase = clickElapsed <= 62 ? clickElapsed / 62 : (185 - clickElapsed) / 123;
         double eased = (1 - Math.Cos(Math.PI * phase)) / 2;
-        double start = elapsed <= 62 ? clickStartLift : 0;
+        double start = clickElapsed <= 62 ? clickStartLift : 0;
         SetClickOffset(icon, Movement(0, start + (DockPointerMotion.ClickLift - start) * eased));
     }
 

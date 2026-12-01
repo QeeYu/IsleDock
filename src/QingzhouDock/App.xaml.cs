@@ -6,6 +6,7 @@ using QingzhouDock.Configuration;
 using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
 using QingzhouDock.Settings;
+using QingzhouDock.Shell;
 using Forms = System.Windows.Forms;
 
 namespace QingzhouDock;
@@ -59,6 +60,11 @@ public partial class App : Application
                 ?? new BootstrapDockSurface(ShowSettings);
             BuildTray();
             ShowDock();
+            if (modules.Directories is WindowsDirectoryService directories)
+            {
+                _ = directories.WarmPinnedFolders(configuration.Committed.Items);
+                configuration.EffectiveChanged += (_, _) => _ = directories.WarmPinnedFolders(configuration.Committed.Items);
+            }
             settingsRuntime = new WindowsSettingsRuntime(configuration, !string.IsNullOrWhiteSpace(profile),
                 itemId =>
                 {

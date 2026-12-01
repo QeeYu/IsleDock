@@ -24,8 +24,8 @@ internal sealed partial class FolderPanelWindow : Window
     private const string HoverColor = "FolderPanelHover";
     private const string PressColor = "FolderPanelPressed";
     private const string AccentColor = "FolderPanelAccent";
-    private static readonly TimeSpan OpeningDuration = TimeSpan.FromMilliseconds(210);
-    private static readonly TimeSpan SideOpeningDuration = TimeSpan.FromMilliseconds(170);
+    private const double OpeningMilliseconds = 210;
+    private const double SideOpeningMilliseconds = 170;
 
     private readonly Grid openingHost = new();
     private readonly Grid openingVisual = new();
@@ -54,6 +54,7 @@ internal sealed partial class FolderPanelWindow : Window
     private DispatcherOperation? pendingPresentation;
     private long openingVersion;
     private bool openingCloaked;
+    private bool retainedFrameNeedsClear;
     private bool attachedToDesktop;
     private bool heldOnDesktop;
 
@@ -111,24 +112,30 @@ internal sealed partial class FolderPanelWindow : Window
     internal string EmptyMessage => empty.Text;
     internal bool IsPointerOverBreadcrumbMenu => ancestorChoices.IsMouseOver;
     internal bool IsOpeningAnimated => openingClip is not null;
+    internal bool HasOpened { get; private set; }
     internal void FocusSearchEntry() => (IsSearchVisible ? (Control)Search : openSearch).Focus();
     internal nint Handle => new WindowInteropHelper(this).Handle;
 
     internal void WarmUp()
     {
         new WindowInteropHelper(this).EnsureHandle();
-        openingVisual.Measure(new Size(240, 140));
+        var size = new Size(240, 140);
+        openingVisual.Measure(size);
+        openingVisual.Arrange(new Rect(size));
+        Viewport.WarmUp();
     }
 
-    internal void PrepareOpening(FolderPanelPlacement placement, bool reduceMotion, bool sidePane)
+    internal void PrepareOpening(FolderPanelPlacement placement, DockBehavior behavior, bool sidePane)
     {
         CancelOpening();
-        // A reused layered HWND can show its previous pixels before WPF submits the new visual.
-        openingCloaked = PanelNative.SetWindowCloak(Handle, true);
-        if (reduceMotion || !SystemParameters.ClientAreaAnimation)
+        if (retainedFrameNeedsClear && !PanelNative.ClearHiddenLayeredSurface(Handle))
+            openingCloaked = PanelNative.SetWindowCloak(Handle, true);
+        retainedFrameNeedsClear = false;
+        HasOpened = true;
+        if (behavior.ReduceMotion || !SystemParameters.ClientAreaAnimation)
             return;
 
-        openingDuration = sidePane ? SideOpeningDuration : OpeningDuration;
+        openingDuration = TimeSpan.FromMilliseconds(behavior.ScaleAnimationDuration(sidePane ? SideOpeningMilliseconds : OpeningMilliseconds));
         var width = (placement.Bounds.Right - placement.Bounds.Left) / placement.Scale;
         var height = (placement.Bounds.Bottom - placement.Bounds.Top) / placement.Scale;
         fullOpeningRect = new Rect(0, 0, width, height);
@@ -147,14 +154,20 @@ internal sealed partial class FolderPanelWindow : Window
         offset = fromFarEdge ? offset : -offset;
         openingClip = new RectangleGeometry(firstRect);
         openingOffset = horizontal ? new TranslateTransform(offset, 0) : new TranslateTransform(0, offset);
+        Viewport.PauseIconPresentation(true);
+        // Move a cached panel while its opening clip changes. Keep the cache within WPF's software limits.
+        if (placement.Bounds.Right - placement.Bounds.Left <= 2048 && placement.Bounds.Bottom - placement.Bounds.Top <= 2048)
+            openingVisual.CacheMode = new BitmapCache();
         openingHost.Clip = openingClip;
         openingVisual.RenderTransform = openingOffset;
     }
 
     internal void RevealOpening()
     {
-        if (openingCloaked || openingClip is not null)
+        if (openingCloaked)
             CompositionTarget.Rendering += QueueOpeningPresentation;
+        else
+            StartOpeningAnimation();
     }
 
     private void QueueOpeningPresentation(object? sender, EventArgs e)
@@ -177,6 +190,11 @@ internal sealed partial class FolderPanelWindow : Window
             PanelNative.SetWindowCloak(Handle, false);
             openingCloaked = false;
         }
+        StartOpeningAnimation();
+    }
+
+    private void StartOpeningAnimation()
+    {
         if (openingClip is null || openingOffset is null)
             return;
 
@@ -194,6 +212,22 @@ internal sealed partial class FolderPanelWindow : Window
     private void OpeningCompleted(object? sender, EventArgs e) => StopOpeningAnimation();
 
     internal void DisableOpeningMotion() => StopOpeningAnimation();
+
+    internal void HidePanel()
+    {
+        var wasVisible = IsVisible;
+        Hide();
+        CancelOpening();
+        if (!wasVisible)
+            return;
+        retainedFrameNeedsClear = true;
+        var version = openingVersion;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (version == openingVersion && !IsVisible)
+                retainedFrameNeedsClear = !PanelNative.ClearHiddenLayeredSurface(Handle);
+        }));
+    }
 
     internal void CancelOpening()
     {
@@ -221,6 +255,8 @@ internal sealed partial class FolderPanelWindow : Window
         openingOffset = null;
         openingHost.Clip = null;
         openingVisual.RenderTransform = Transform.Identity;
+        openingVisual.CacheMode = null;
+        Viewport.PauseIconPresentation(false);
     }
 
     internal bool MoveTo(FolderPanelPlacement placement, bool attachToDesktop, bool raise = false)

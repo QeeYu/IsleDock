@@ -54,6 +54,11 @@ Directory.CreateDirectory(root);
 try
 {
     using var services = new AppModules();
+    if (args.Contains("--directory-cache"))
+    {
+        await CheckDirectoryCacheAsync((WindowsDirectoryService)services.Directories, root);
+        return;
+    }
     if (args.Contains("--application-windows"))
     {
         await CheckApplicationWindowsAsync(services.Launcher, root);
@@ -323,6 +328,60 @@ static async Task<bool> ServeFixturePageAsync(TcpListener listener, Cancellation
     {
         return false;
     }
+}
+
+static async Task CheckDirectoryCacheAsync(WindowsDirectoryService directories, string root)
+{
+    var first = Directory.CreateDirectory(Path.Combine(root, "Pinned")).FullName;
+    var hidden = Path.Combine(first, "Hide me.txt");
+    File.WriteAllText(hidden, "fixture");
+    for (int index = 0; index < 80; index++)
+        File.WriteAllText(Path.Combine(first, $"Item {index:00}.txt"), "fixture");
+
+    using (var snapshots = new PinnedDirectorySnapshots())
+    {
+        snapshots.SetPaths([first]);
+        var folder = snapshots.Find(first)!;
+        var seed = folder.BeginRead() ?? throw new InvalidOperationException("Could not watch the local fixture");
+        folder.Remember(seed, first, []);
+        Check(folder.BeginRead()?.Cached is not null, "A ready snapshot can be read without enumerating entries");
+        File.SetAttributes(hidden, FileAttributes.Hidden);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (folder.BeginRead()?.Cached is not null)
+            await Task.Delay(10, deadline.Token);
+        Check(true, "Changing an entry's visibility invalidates the directory snapshot");
+        File.SetAttributes(hidden, FileAttributes.Normal);
+    }
+
+    var item = new DockItem(Guid.NewGuid(), "Pinned", DockItemKind.Folder, new(DockSourceKind.FileSystem, first),
+        new(DockLaunchKind.ShellItem));
+    await directories.WarmPinnedFolders([item]);
+    async Task<string[]> ReadNames(long generation)
+    {
+        var listed = new List<string>();
+        int completed = 0;
+        await foreach (var batch in directories.ReadAsync(new(ShellIdentity.FromPath(first), generation, 7)))
+        {
+            if (batch.Generation != generation || batch.Entries.Length > 7 ||
+                !string.Equals(first, batch.DirectoryIdentity, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Snapshot failed to preserve the batch contract");
+            if (batch.Status == DirectoryBatchStatus.Completed)
+                completed++;
+            listed.AddRange(batch.Entries.Select(entry => entry.DisplayName));
+        }
+        if (completed != 1)
+            throw new InvalidOperationException("Snapshot failed to complete the directory read");
+        return listed.ToArray();
+    }
+    var original = await ReadNames(21);
+    Check(original.Length == 81 && original.Contains("Hide me.txt"), "Prefetched directory returns all visible entries in bounded batches");
+    File.Move(Path.Combine(first, "Item 01.txt"), Path.Combine(first, "Renamed.txt"));
+    File.Delete(Path.Combine(first, "Item 02.txt"));
+    File.WriteAllText(Path.Combine(first, "New.txt"), "fixture");
+    var refreshed = await ReadNames(22);
+    Check(refreshed.Length == 81 && refreshed.Contains("Renamed.txt") && refreshed.Contains("New.txt") &&
+        !refreshed.Contains("Item 01.txt") && !refreshed.Contains("Item 02.txt"),
+        "Reopening after rename, delete and create reads the current entries");
 }
 
 static async Task CheckDirectoriesAsync(IDirectoryService directories, Fixture fixture, bool requireJunction)

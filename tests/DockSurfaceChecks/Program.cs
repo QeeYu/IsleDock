@@ -51,7 +51,11 @@ internal static class Program
             DockItem tool = Item("Tool", DockItemKind.Folder);
             DockItem temp = Item("Temp", DockItemKind.Folder);
             DockItem appItem = Item(preview ? "结束独立演示" : "示例程序", DockItemKind.Shortcut);
-            var configuration = new DockConfiguration { Items = [tool, temp, appItem] };
+            var configuration = new DockConfiguration
+            {
+                Items = [tool, temp, appItem],
+                Behavior = new(SuppressInFullscreen: false)
+            };
             var session = new ConfigurationSession(new ConfigurationStore(Path.GetTempPath()),
                 new ConfigurationLoadResult(configuration, ConfigurationLoadStatus.Loaded));
             var context = new DockSurfaceContext(session, panel, calls, calls, () => { }, Console.WriteLine,
@@ -671,13 +675,17 @@ internal static class Program
 
         var update = typeof(DockWindow).GetMethod("UpdatePointerMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var clear = typeof(DockWindow).GetMethod("ClearPointerMotion", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var activeMotion = typeof(DockWindow).GetField("motionRun", BindingFlags.Instance | BindingFlags.NonPublic)!;
         TransformGroup Motion(Button button) => (TransformGroup)((FrameworkElement)button.Content).RenderTransform;
         Matrix State(Button button) => ((MatrixTransform)Motion(button).Children[0]).Matrix;
         Check(dock.TryGetAnchor(firstItem.Id, out DockAnchor? before), "motion test has a visible folder anchor");
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        Check(State(first).M11 > 1 && State(first).M11 < session.Effective.Layout.Magnification,
+            "first entry applies a partial hover transform before the next render");
         Pump(220);
         Check(State(first).M11 > State(next).M11 && State(first).OffsetY < 0 && State(next).OffsetX > 0,
             "hover lifts the centered icon and pushes its neighbor to the side");
+        Check(activeMotion.GetValue(window) is null, "settled hover stops frame updates while the pointer is stationary");
         Rect Bounds(FrameworkElement element) => element.TransformToAncestor(window)
             .TransformBounds(new Rect(new Size(element.ActualWidth, element.ActualHeight)));
         var icon = (FrameworkElement)first.Content;
@@ -695,8 +703,7 @@ internal static class Program
             "animated icons do not move the folder popup anchor");
         clear.Invoke(window, [true]);
         Pump(240);
-        var activeMotion = typeof(DockWindow).GetField("motionSubscribed", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        Check(State(first).IsIdentity && State(next).IsIdentity && activeMotion.GetValue(window) is false,
+        Check(State(first).IsIdentity && State(next).IsIdentity && activeMotion.GetValue(window) is null,
             "leaving eases the icons to rest and turns off frame updates");
         Check(icons.IconSizes.Count > 0 && icons.IconSizes.Min() >= 47,
             "icons are fetched once at their maximum animated size at 100% DPI or above");
@@ -706,15 +713,21 @@ internal static class Program
         double hoverScale = State(first).M11;
         pulse.Invoke(window, [first]);
         var pulseOffset = (TranslateTransform)Motion(first).Children[1];
-        Pump(65);
         Check(State(first).M11 == hoverScale && pulseOffset.Y < 0 && viewport.Contains(Bounds(icon)),
-            "click briefly lifts the icon within the drawable area and keeps the hover magnification");
-        Pump(155);
-        Check(State(first).M11 == hoverScale && pulseOffset.Y == 0, "the click settles into the existing hover position");
+            "the click immediately lifts the icon within the drawable area and keeps the hover magnification");
+        Check(WaitFor(() => pulseOffset.Y == 0 && activeMotion.GetValue(window) is null, 600) && State(first).M11 == hoverScale,
+            "the click settles into the existing hover position and stops frame updates");
         clear.Invoke(window, [false]);
 
         var edit = session.BeginEdit();
         var original = session.Effective;
+        session.Preview(edit, original with { Behavior = original.Behavior with { AnimationSpeed = 50 } });
+        update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        double slowEntry = State(first).M11;
+        clear.Invoke(window, [false]);
+        session.Preview(edit, original with { Behavior = original.Behavior with { AnimationSpeed = 200 } });
+        update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        Check(State(first).M11 > slowEntry && slowEntry > 1, "animation speed scales progress at initial hover");
         session.Preview(edit, original with { Layout = original.Layout with { Magnification = 1.65 } });
         Pump();
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
@@ -723,7 +736,7 @@ internal static class Program
         session.Preview(edit, original with { Layout = original.Layout with { Magnification = 1 } });
         Pump();
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
-        Check(State(first).IsIdentity && activeMotion.GetValue(window) is false, "100 percent disables idle hover rendering");
+        Check(State(first).IsIdentity && activeMotion.GetValue(window) is null, "100 percent disables idle hover rendering");
         session.CancelPreview(edit);
         Pump();
     }

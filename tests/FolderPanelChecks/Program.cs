@@ -28,6 +28,11 @@ internal static class Program
             File.WriteAllText(marker, "launched");
             return 0;
         }
+        if (arguments is ["--panel-size"])
+        {
+            CheckPanelSize();
+            return 0;
+        }
 
         var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         application.Startup += async (_, _) =>
@@ -56,6 +61,30 @@ internal static class Program
             }
         };
         return application.Run();
+    }
+
+    private static void CheckPanelSize()
+    {
+        var work = new ScreenPixelRect(0, 0, 1920, 1040);
+        var anchor = new DockAnchor(Guid.Empty, new(940, 980, 980, 1020), DockEdge.Bottom);
+        var normal = FolderPanelPlacement.Calculate(anchor, work, 1, 150, list: false);
+        var narrow = FolderPanelPlacement.Calculate(anchor, work, 1, 150, list: false, widthPercent: 50);
+        var wide = FolderPanelPlacement.Calculate(anchor, work, 1, 150, list: false, widthPercent: 150);
+        Require(narrow.Columns == 3 && normal.Columns == 6 && wide.Columns == 9 && narrow.Width < normal.Width &&
+            normal.Width < wide.Width && narrow.IconSize == wide.IconSize, "Grid width changes the column limit independently of icon size");
+        var shortList = FolderPanelPlacement.Calculate(anchor, work, 1, 150, list: true, widthPercent: 50, maxHeightPercent: 25);
+        var tallList = FolderPanelPlacement.Calculate(anchor, work, 1, 150, list: true, widthPercent: 150, maxHeightPercent: 85);
+        Require(shortList.Columns == 1 && tallList.Columns == 1 && shortList.Width < tallList.Width &&
+            shortList.Height < tallList.Height && tallList.Height <= work.Bottom * .85,
+            "List width and maximum height change independently");
+        var sideAnchor = anchor with { Bounds = normal.Bounds };
+        var side = FolderPanelPlacement.Calculate(sideAnchor, work, 1, 150, list: false, sidePane: true,
+            widthPercent: 160, maxHeightPercent: 85);
+        var shortGrid = FolderPanelPlacement.Calculate(sideAnchor, work, 1, 2, list: false, sidePane: true,
+            widthPercent: 160, maxHeightPercent: 85);
+        Require(side.Bounds.Left >= work.Left && side.Bounds.Right <= work.Right && side.Bounds.Top >= work.Top &&
+            side.Bounds.Bottom <= work.Bottom && shortGrid.Columns == 2 && shortGrid.Height < side.Height,
+            "A side panel fits on screen and stays compact with few entries");
     }
 
     private static async Task CheckAsync(string fixture, string? demo, bool desktop, string? render, bool fileActions, bool opening,

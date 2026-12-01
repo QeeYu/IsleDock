@@ -18,14 +18,19 @@ internal sealed class FolderViewport : ScrollViewer
     private readonly Dictionary<int, FolderTile> active = new();
     private readonly Stack<FolderTile> pool = new();
     private readonly IShellIconService icons;
+    private readonly object iconGate = new();
+    private readonly Dictionary<FolderTile, Action> pendingIcons = new();
     private IReadOnlyList<DirectoryEntry> entries = [];
     private IReadOnlyDictionary<string, FolderEntryLabel> labels = FolderEntryLabels.Empty;
     private FolderPanelPlacement placement;
     private long generation;
     private bool isList;
     private bool renderingPaused;
+    private bool iconPresentationPaused;
+    private bool iconFlushQueued;
     private string? selection;
     private (FolderTile Tile, DirectoryEntry Entry, long Generation)? pressed;
+    private (int First, int PastLast, double Width)? renderedRows;
 
     internal FolderViewport(IShellIconService icons)
     {
@@ -52,6 +57,16 @@ internal sealed class FolderViewport : ScrollViewer
     internal int ContainerCount => active.Count;
     internal int VisibleCount => Math.Max(1, (int)Math.Floor(ViewportHeight / Math.Max(1, placement.RowHeight))) * Math.Max(1, placement.Columns);
 
+    internal void WarmUp()
+    {
+        // Measure a representative tile against the panel's resources before a real directory is opened.
+        var tile = CreateTile();
+        canvas.Children.Add(tile);
+        tile.WarmUp();
+        canvas.Children.Remove(tile);
+        pool.Push(tile);
+    }
+
     internal void PauseRendering() => renderingPaused = true;
 
     internal void ResumeRendering()
@@ -60,8 +75,51 @@ internal sealed class FolderViewport : ScrollViewer
         RenderRows();
     }
 
+    internal void PauseIconPresentation(bool pause)
+    {
+        lock (iconGate)
+        {
+            iconPresentationPaused = pause;
+            ScheduleIconFlush();
+        }
+    }
+
+    private void QueueIconUpdate(FolderTile tile, CancellationToken cancellation, Action apply)
+    {
+        lock (iconGate)
+        {
+            if (cancellation.IsCancellationRequested)
+                return;
+            pendingIcons[tile] = apply;
+            ScheduleIconFlush();
+        }
+    }
+
+    private void ScheduleIconFlush()
+    {
+        if (iconPresentationPaused || iconFlushQueued || pendingIcons.Count == 0)
+            return;
+        iconFlushQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(FlushIcons));
+    }
+
+    private void FlushIcons()
+    {
+        Action[] updates;
+        lock (iconGate)
+        {
+            iconFlushQueued = false;
+            if (iconPresentationPaused || pendingIcons.Count == 0)
+                return;
+            updates = pendingIcons.Values.ToArray();
+            pendingIcons.Clear();
+        }
+        foreach (var apply in updates)
+            apply();
+    }
+
     internal void SetModel(IReadOnlyList<DirectoryEntry> items, IReadOnlyDictionary<string, FolderEntryLabel> displayLabels,
-        FolderPanelPlacement layout, bool list, long version, string? selectedId)
+        FolderPanelPlacement layout, bool list, long version, string? selectedId, (double Width, double Height)? initialViewport = null)
     {
         entries = items;
         labels = displayLabels;
@@ -69,9 +127,13 @@ internal sealed class FolderViewport : ScrollViewer
         generation = version;
         isList = list;
         selection = selectedId;
+        renderedRows = null;
         if (layout.Columns > 0)
             canvas.Height = Math.Ceiling(items.Count / (double)layout.Columns) * layout.RowHeight;
-        RenderRows();
+        if (initialViewport is { } size)
+            RenderRows(size.Width, size.Height, 0);
+        else
+            RenderRows();
     }
 
     internal void Reset()
@@ -81,6 +143,9 @@ internal sealed class FolderViewport : ScrollViewer
         labels = FolderEntryLabels.Empty;
         foreach (var position in active.Keys.ToArray())
             Recycle(position);
+        renderedRows = null;
+        lock (iconGate)
+            pendingIcons.Clear();
         IconsRequested = 0;
         PeakContainerCount = 0;
         canvas.Height = 0;
@@ -156,20 +221,26 @@ internal sealed class FolderViewport : ScrollViewer
         return false;
     }
 
-    private void RenderRows()
+    private void RenderRows() => RenderRows(ViewportWidth, ViewportHeight, VerticalOffset);
+
+    private void RenderRows(double viewportWidth, double viewportHeight, double viewportOffset)
     {
-        if (renderingPaused || pressed is not null || placement.Columns < 1 || placement.RowHeight <= 0 || ViewportHeight <= 0)
+        if (renderingPaused || pressed is not null || placement.Columns < 1 || placement.RowHeight <= 0 || viewportHeight <= 0)
             return;
         var needsReadySignal = active.Count == 0;
-        var visibleTopRow = Math.Max(0, (int)Math.Floor(VerticalOffset / placement.RowHeight));
-        var visibleEndRow = (int)Math.Ceiling((VerticalOffset + ViewportHeight) / placement.RowHeight);
+        var visibleTopRow = Math.Max(0, (int)Math.Floor(viewportOffset / placement.RowHeight));
+        var visibleEndRow = (int)Math.Ceiling((viewportOffset + viewportHeight) / placement.RowHeight);
         var first = Math.Max(0, visibleTopRow - 1) * placement.Columns;
         var pastLast = Math.Min(entries.Count, (visibleEndRow + 1) * placement.Columns);
+        var rows = (first, pastLast, viewportWidth);
+        if (renderedRows == rows)
+            return;
+        renderedRows = rows;
         ReconcileRows(first, pastLast);
 
-        var width = isList ? Math.Max(1, ViewportWidth) : Math.Min(placement.TileWidth,
-            Math.Max(1, ViewportWidth / placement.Columns));
-        var padding = isList ? 0 : Math.Max(0, (ViewportWidth - width * placement.Columns) / 2);
+        var width = isList ? Math.Max(1, viewportWidth) : Math.Min(placement.TileWidth,
+            Math.Max(1, viewportWidth / placement.Columns));
+        var padding = isList ? 0 : Math.Max(0, (viewportWidth - width * placement.Columns) / 2);
         var horizontalGap = isList ? 0 : Math.Min(placement.ItemSpacing, Math.Max(0, width - 1));
         var verticalGap = Math.Min(placement.ItemSpacing, Math.Max(0, placement.RowHeight - 1));
         for (var index = first; index < pastLast; index++)
@@ -221,7 +292,7 @@ internal sealed class FolderViewport : ScrollViewer
 
     private FolderTile CreateTile()
     {
-        var tile = new FolderTile(icons, () => IconsRequested++);
+        var tile = new FolderTile(icons, () => IconsRequested++, QueueIconUpdate);
         tile.GotKeyboardFocus += (_, _) =>
         {
             if (tile.Entry is { } item)
@@ -293,6 +364,7 @@ internal sealed class FolderTile : Button
 {
     private readonly IShellIconService icons;
     private readonly Action reportRequest;
+    private readonly Action<FolderTile, CancellationToken, Action> queueIconUpdate;
     private readonly Image icon = new() { Stretch = Stretch.Uniform };
     private readonly TextBlock placeholder = new() { FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
         HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
@@ -311,10 +383,11 @@ internal sealed class FolderTile : Button
     private bool? list;
     private bool selected;
 
-    internal FolderTile(IShellIconService icons, Action reportRequest)
+    internal FolderTile(IShellIconService icons, Action reportRequest, Action<FolderTile, CancellationToken, Action> queueIconUpdate)
     {
         this.icons = icons;
         this.reportRequest = reportRequest;
+        this.queueIconUpdate = queueIconUpdate;
         Content = content;
         ClickMode = ClickMode.Release;
         Background = Brushes.Transparent;
@@ -336,6 +409,17 @@ internal sealed class FolderTile : Button
 
     internal DirectoryEntry? Entry { get; private set; }
     internal FolderEntryLabel Label => new(label.Text, extension.Visibility == Visibility.Visible ? extension.Text : null);
+
+    internal void WarmUp()
+    {
+        LayoutTile(false, 32);
+        placeholder.Text = "\uE8B7";
+        label.Text = "文件夹";
+        var size = new Size(72, 80);
+        Measure(size);
+        Arrange(new Rect(size));
+    }
+
 
     internal void Bind(DirectoryEntry entry, FolderEntryLabel displayLabel, bool listMode, long version, double scale,
         double logicalSize, bool selected)
@@ -379,7 +463,7 @@ internal sealed class FolderTile : Button
         iconCancellation = null;
         Entry = null;
         icon.Source = null;
-        placeholder.Visibility = Visibility.Visible;
+        placeholder.Opacity = 1;
     }
 
     private void LayoutTile(bool listMode, double logicalSize)
@@ -427,21 +511,29 @@ internal sealed class FolderTile : Button
     {
         try
         {
-            var result = await icons.GetIconAsync(new(entry.Source, size, version), token).ConfigureAwait(false);
-            if (result is not { Status: ShellIconStatus.Loaded, Image: { } image })
-                return;
-            // A burst of ready icons must not preempt the panel's layout and animation frames.
-            await Dispatcher.InvokeAsync(() =>
+            var pending = icons.GetIconAsync(new(entry.Source, size, version), token);
+            if (pending.IsCompletedSuccessfully)
             {
-                if (!token.IsCancellationRequested && Entry == entry && generation == result.Generation &&
-                    result.StableId == entry.Source.StableId)
-                {
-                    icon.Source = image;
-                    placeholder.Visibility = Visibility.Collapsed;
-                }
-            }, DispatcherPriority.Background, token).Task.ConfigureAwait(false);
+                PresentIcon(entry, pending.Result, token);
+                return;
+            }
+
+            var result = await pending.ConfigureAwait(false);
+            if (result is not { Status: ShellIconStatus.Loaded, Image: not null })
+                return;
+            queueIconUpdate(this, token, () => PresentIcon(entry, result, token));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception exception) { System.Diagnostics.Debug.WriteLine(exception); }
+    }
+
+    private void PresentIcon(DirectoryEntry entry, ShellIconResult result, CancellationToken token)
+    {
+        if (!token.IsCancellationRequested && Entry == entry && generation == result.Generation &&
+            result.StableId == entry.Source.StableId && result is { Status: ShellIconStatus.Loaded, Image: { } image })
+        {
+            icon.Source = image;
+            placeholder.Opacity = 0;
+        }
     }
 }
