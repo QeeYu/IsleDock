@@ -156,7 +156,8 @@ internal sealed partial class FolderPanelWindow : Window
     private void QueueOpeningPresentation(object? sender, EventArgs e)
     {
         CompositionTarget.Rendering -= QueueOpeningPresentation;
-        pendingPresentation = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(PresentOpening));
+        // The first frame is rendered at Render priority. Present it before background icon and input work.
+        pendingPresentation = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(PresentOpening));
     }
 
     private void PresentOpening()

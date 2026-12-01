@@ -16,8 +16,7 @@ using QingzhouDock.Services;
 namespace QingzhouDock.Dock;
 
 internal sealed record DockMenuItem(string Title, Action? Click = null, bool Enabled = true,
-    IReadOnlyList<DockMenuItem>? Children = null, bool Checked = false,
-    Action? Prepare = null, bool CloseBeforeClick = true);
+    IReadOnlyList<DockMenuItem>? Children = null, bool Checked = false);
 
 // This independent window owns focus only while the menu is in use. A WPF
 // ContextMenu would put the Explorer-hosted Dock into mouse capture and menu mode.
@@ -175,11 +174,6 @@ internal sealed class DockMenuWindow : Window
             Padding = new(7, 0, 7, 0), FocusVisualStyle = null, FontFamily = FontFamily, FontSize = FontSize
         };
         AutomationProperties.SetName(button, item.Title);
-        if (item.Prepare is { } prepare)
-        {
-            button.MouseEnter += (_, _) => prepare();
-            button.GotKeyboardFocus += (_, _) => prepare();
-        }
         button.MouseEnter += (_, _) =>
         {
             if (!rows.Children.Contains(button))
@@ -203,8 +197,7 @@ internal sealed class DockMenuWindow : Window
                 OpenSubmenu(button, children, focus: true);
                 return;
             }
-            if (item.CloseBeforeClick)
-                Dismiss();
+            Dismiss();
             item.Click?.Invoke();
         };
         return button;

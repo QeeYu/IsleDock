@@ -15,7 +15,6 @@ internal sealed partial class DockWindow
 {
     private const double GripSize = 18;
     private DockMenuWindow? dockMenu;
-    private bool nativeDockMenuOpen;
     private PositionDrag? positionDrag;
     private (double AnchorFraction, double EdgeOffset)? positionDraft;
     private WindowsShellFileActions? dropFileActions;
@@ -139,12 +138,11 @@ internal sealed partial class DockWindow
         StopDockHover(animate: true);
         CloseFolder();
         var items = new List<DockMenuItem?>();
-        var commands = context.Commands;
-        var identity = tile is null ? null : Identity(tile.Item);
-        IShellMenuPreparation? preparedMoreOptions = null;
-        if (tile is not null && identity is not null)
+        if (tile is not null)
         {
             DockItem item = tile.Item;
+            var identity = Identity(item);
+            var commands = context.Commands;
             items.Add(new("打开", async () => await OnTileClick(tile, explicitClick: true)));
             items.Add(new("打开文件所在位置", async () =>
             {
@@ -184,26 +182,12 @@ internal sealed partial class DockWindow
                 Layout = configuration.Layout with { PositionLocked = !configuration.Layout.PositionLocked }
             })));
         items.Add(new(App.String("TraySettings"), context.ShowSettings));
-        if (identity is not null)
-        {
-            items.Add(null);
-            bool canShowMore = commands?.CanShowMoreOptions(identity) == true;
-            items.Add(new("显示更多选项", async () =>
-            {
-                var preparation = preparedMoreOptions;
-                preparedMoreOptions = null;
-                await ShowMoreDockOptions(commands!, identity, position, preparation);
-            }, canShowMore, Prepare: canShowMore ? () => preparedMoreOptions ??= commands!.PrepareMoreOptions(identity) : null,
-                CloseBeforeClick: false));
-        }
         bool dark = effective.Layout.Theme == DockTheme.Dark ||
             effective.Layout.Theme == DockTheme.System && SystemPrefersDark();
         var menu = new DockMenuWindow(items, FontFamily, FontSize, dark, effective.Behavior.ReduceMotion);
         dockMenu = menu;
         menu.Closed += (_, _) =>
         {
-            preparedMoreOptions?.Dispose();
-            preparedMoreOptions = null;
             if (!ReferenceEquals(dockMenu, menu))
                 return;
             dockMenu = null;
@@ -217,42 +201,6 @@ internal sealed partial class DockWindow
         var menu = dockMenu;
         dockMenu = null;
         menu?.Close();
-    }
-
-    private async Task ShowMoreDockOptions(IDockShellCommands commands, ShellSourceIdentity identity, ScreenPixelPoint position,
-        IShellMenuPreparation? preparation)
-    {
-        using var prepared = preparation;
-        if (disposed || nativeWindow == 0)
-            return;
-
-        nativeDockMenuOpen = true;
-        CloseDockMenu();
-        CancellationToken cancellationToken = lifetime.Token;
-        long generation = ++nextLaunchGeneration;
-        try
-        {
-            // Finish the WPF menu action before activating the native menu owner.
-            await Dispatcher.Yield(DispatcherPriority.Background);
-            if (disposed || nativeWindow == 0)
-                return;
-            var request = new ShellMenuRequest(nativeWindow, identity, position, generation);
-            var result = await (prepared?.ShowAsync(request, cancellationToken) ?? commands.ShowMoreOptionsAsync(request, cancellationToken));
-            if (!disposed && result.Generation == generation && result.Status is ShellMenuStatus.Unavailable or ShellMenuStatus.Failed)
-                context.Notify("无法显示 Windows 右键菜单。");
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-        catch (Exception error)
-        {
-            System.Diagnostics.Debug.WriteLine(error);
-            if (!disposed)
-                context.Notify("无法显示 Windows 右键菜单。");
-        }
-        finally
-        {
-            nativeDockMenuOpen = false;
-            RefreshAfterDockMenu();
-        }
     }
 
     private void RefreshAfterDockMenu()

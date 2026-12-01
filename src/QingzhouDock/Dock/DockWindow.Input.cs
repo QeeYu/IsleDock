@@ -11,7 +11,7 @@ namespace QingzhouDock.Dock;
 
 internal sealed partial class DockWindow
 {
-    private bool MenuOpen => dockMenu is { IsOpen: true } || nativeDockMenuOpen || folderRequest is { } request &&
+    private bool MenuOpen => dockMenu is { IsOpen: true } || folderRequest is { } request &&
         context.FolderPanel.State is { IsOpen: true, IsMenuOpen: true } state && state.Generation == request.Generation;
 
     private bool PointerInPanel => folderRequest is { } request &&

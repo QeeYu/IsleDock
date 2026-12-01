@@ -660,7 +660,8 @@ internal sealed class DockFolderPanel : IFolderPanel
     {
         try
         {
-            await foreach (var batch in context.Directories.ReadAsync(new(level.Directory, generation), token))
+            // Slots are published only at the end, so larger batches reduce dispatcher traffic while reading names.
+            await foreach (var batch in context.Directories.ReadAsync(new(level.Directory, generation, BatchSize: 512), token))
             {
                 if (token.IsCancellationRequested || current is null || CurrentLevel != level || generation != readGeneration)
                     return;
@@ -690,7 +691,7 @@ internal sealed class DockFolderPanel : IFolderPanel
                 if (batch.Status == DirectoryBatchStatus.Items)
                 {
                     ApplyBatch(level, batch.Entries);
-                    if (Stopwatch.GetElapsedTime(level.LastProgressUpdate).TotalMilliseconds >= 50)
+                    if (visibleProgressGeneration == generation && Stopwatch.GetElapsedTime(level.LastProgressUpdate).TotalMilliseconds >= 50)
                     {
                         PresentLevel(level);
                         level.LastProgressUpdate = Stopwatch.GetTimestamp();
@@ -759,9 +760,10 @@ internal sealed class DockFolderPanel : IFolderPanel
             level.ModeDetermined = true;
             level.IsList = level.Entries.Count(entry => entry.Kind == DockItemKind.Document) > level.Entries.Count / 2;
         }
-        level.Entries.Sort(static (left, right) =>
+        var names = StringComparer.CurrentCultureIgnoreCase;
+        level.Entries.Sort((left, right) =>
         {
-            var name = StringComparer.CurrentCultureIgnoreCase.Compare(left.DisplayName, right.DisplayName);
+            var name = names.Compare(left.DisplayName, right.DisplayName);
             return name != 0 ? name : StringComparer.Ordinal.Compare(left.Source.StableId, right.Source.StableId);
         });
         // The service can deliver unsorted batches. Assign visible slots once the complete order is known.
@@ -884,7 +886,11 @@ internal sealed class DockFolderPanel : IFolderPanel
     private static void RebuildFilter(Level level)
     {
         level.Matches.Clear();
-        if (level.HasPublishedItems)
+        if (!level.HasPublishedItems)
+            return;
+        if (level.Filter.Length == 0)
+            level.Matches.AddRange(level.Entries);
+        else
             level.Matches.AddRange(level.Entries.Where(entry => Matches(entry, level.Filter)));
     }
 
