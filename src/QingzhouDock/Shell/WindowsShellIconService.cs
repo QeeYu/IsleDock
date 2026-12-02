@@ -82,10 +82,14 @@ public sealed class WindowsShellIconService : IShellIconService, IDisposable
             if (request.Source.FileSystemPath is { } sourcePath)
             {
                 var attributes = File.GetAttributes(sourcePath);
-                if ((attributes & FileAttributes.Directory) == 0 &&
-                    Path.GetExtension(sourcePath).ToLowerInvariant() is ".lnk" or ".url" &&
-                    ExtractShortcutIcon(sourcePath, pixels) is { } shortcutIcon)
-                    return shortcutIcon;
+                if ((attributes & FileAttributes.Directory) == 0)
+                {
+                    var extension = Path.GetExtension(sourcePath).ToLowerInvariant();
+                    if (extension == ".exe" && ExtractResourceIcon(sourcePath, 0, pixels) is { } executableIcon)
+                        return executableIcon;
+                    if (extension is ".lnk" or ".url" && ExtractShortcutIcon(sourcePath, pixels) is { } shortcutIcon)
+                        return shortcutIcon;
+                }
             }
             if (!request.Source.AbsolutePidl.IsEmpty)
             {
@@ -148,20 +152,7 @@ public sealed class WindowsShellIconService : IShellIconService, IDisposable
         var path = Environment.ExpandEnvironmentVariables(icon.Path);
         var extension = Path.GetExtension(path).ToLowerInvariant();
         if (icon.ResourceIndex is not null || extension is ".ico" or ".exe" or ".dll" or ".icl" or ".cpl")
-        {
-            nint nativeIcon = 0;
-            try
-            {
-                Marshal.ThrowExceptionForHR(SHDefExtractIconW(path, icon.ResourceIndex ?? 0, 0, out nativeIcon, 0, (uint)pixels));
-                return nativeIcon == 0 ? null : Freeze(Imaging.CreateBitmapSourceFromHIcon(
-                    nativeIcon, Int32Rect.Empty, BitmapSizeOptions.FromWidthAndHeight(pixels, pixels)));
-            }
-            finally
-            {
-                if (nativeIcon != 0)
-                    _ = DestroyIcon(nativeIcon);
-            }
-        }
+            return ExtractResourceIcon(path, icon.ResourceIndex ?? 0, pixels);
 
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         var frame = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0];
@@ -176,6 +167,22 @@ public sealed class WindowsShellIconService : IShellIconService, IDisposable
             image.DecodePixelHeight = pixels;
         image.EndInit();
         return Freeze(image);
+    }
+
+    private static BitmapSource? ExtractResourceIcon(string path, int index, int pixels)
+    {
+        nint icon = 0;
+        try
+        {
+            int result = SHDefExtractIconW(path, index, 0, out icon, 0, (uint)pixels);
+            return result < 0 || icon == 0 ? null : Freeze(Imaging.CreateBitmapSourceFromHIcon(
+                icon, Int32Rect.Empty, BitmapSizeOptions.FromWidthAndHeight(pixels, pixels)));
+        }
+        finally
+        {
+            if (icon != 0)
+                _ = DestroyIcon(icon);
+        }
     }
 
     private static BitmapSource Freeze(BitmapSource image)

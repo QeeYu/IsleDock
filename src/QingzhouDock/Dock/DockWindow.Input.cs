@@ -484,8 +484,15 @@ internal sealed partial class DockWindow
         try
         {
             ShellSourceIdentity identity = Identity(tile.Item);
-            ShellIconResult result = await context.Icons.GetIconAsync(
-                new ShellIconRequest(identity, pixels, generation, tile.Item.Icon), cancellationToken).ConfigureAwait(false);
+            var request = new ShellIconRequest(identity, pixels, generation, tile.Item.Icon);
+            ShellIconResult result = await context.Icons.GetIconAsync(request, cancellationToken).ConfigureAwait(false);
+            if (result.Status is ShellIconStatus.Failed or ShellIconStatus.Unavailable)
+            {
+                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+                if (generation != tile.IconGeneration)
+                    return;
+                result = await context.Icons.GetIconAsync(request, cancellationToken).ConfigureAwait(false);
+            }
             if (result.Generation != generation || result.StableId != identity.StableId ||
                 result is not { Status: ShellIconStatus.Loaded, Image: { } image })
                 return;
