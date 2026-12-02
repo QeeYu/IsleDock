@@ -1,6 +1,6 @@
 param(
     [string] $OutputDirectory = (Join-Path $PSScriptRoot '../artifacts/releases'),
-    [string] $Version = '0.1.0-preview.16'
+    [string] $Version = '0.2.0'
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid release version.' }
@@ -12,7 +12,7 @@ $project = Join-Path $root 'src/QingzhouDock/QingzhouDock.csproj'
 dotnet publish $project -c Release -r win-x64 --self-contained true -o $stage --artifacts-path (Join-Path $job 'build') "-p:Version=$Version" -p:DebugType=None -p:DebugSymbols=false
 if ($LASTEXITCODE) { throw "Publish failed ($LASTEXITCODE)." }
 
-$deps = Get-Content -Raw -LiteralPath (Join-Path $stage 'QingzhouDock.deps.json') | ConvertFrom-Json
+$deps = Get-Content -Raw -LiteralPath (Join-Path $stage 'IsleDock.deps.json') | ConvertFrom-Json
 $licenseDir = [IO.Directory]::CreateDirectory((Join-Path $stage 'licenses')).FullName
 $assetFile = Get-ChildItem (Join-Path $job 'build') -Recurse -File -Filter 'project.assets.json' | Select-Object -First 1
 $packageFolders = (Get-Content -Raw -LiteralPath $assetFile.FullName | ConvertFrom-Json).packageFolders.PSObject.Properties.Name
@@ -29,10 +29,11 @@ foreach ($runtime in @('Microsoft.NETCore.App.Runtime.win-x64', 'Microsoft.Windo
 foreach ($name in @('README.md', 'LICENSE', 'THIRD-PARTY.md')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $stage
 }
-foreach ($required in @('QingzhouDock.exe','hostfxr.dll','hostpolicy.dll','coreclr.dll','PresentationFramework.dll')) {
+Copy-Item -LiteralPath (Join-Path $root 'src/QingzhouDock/Resources/IsleDock.svg') -Destination $stage
+foreach ($required in @('IsleDock.exe','hostfxr.dll','hostpolicy.dll','coreclr.dll','PresentationFramework.dll')) {
     if (!(Test-Path -LiteralPath (Join-Path $stage $required))) { throw "Missing $required." }
 }
-$zip = Join-Path $out "QingzhouDock-$Version-win-x64.zip"
+$zip = Join-Path $out "IsleDock-$Version-win-x64.zip"
 if (Test-Path -LiteralPath $zip) { throw "Output already exists: $zip" }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)

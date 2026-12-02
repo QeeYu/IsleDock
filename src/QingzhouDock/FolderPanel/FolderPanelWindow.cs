@@ -60,7 +60,7 @@ internal sealed partial class FolderPanelWindow : Window
 
     internal FolderPanelWindow(IShellIconService icons)
     {
-        Title = "轻舟 Dock 文件夹";
+        Title = "泊屿 Dock 文件夹";
         WindowStyle = WindowStyle.None;
         WindowStartupLocation = WindowStartupLocation.Manual;
         ResizeMode = ResizeMode.NoResize;

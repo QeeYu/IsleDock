@@ -38,7 +38,7 @@ internal sealed class DockMenuWindow : Window
 
     internal DockMenuWindow(IReadOnlyList<DockMenuItem?> items, FontFamily font, double fontSize, bool dark, bool reduceMotion)
     {
-        Title = "轻舟 Dock";
+        Title = "泊屿 Dock";
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;

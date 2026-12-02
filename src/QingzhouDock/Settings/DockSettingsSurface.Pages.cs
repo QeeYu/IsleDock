@@ -606,7 +606,7 @@ internal sealed partial class DockSettingsSurface
         void Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
         var windows = Column();
         windows.Margin = new Thickness(0, 0, 0, 12);
-        var login = Check("登录 Windows 时启动轻舟 Dock", startupEdited ? draft.Behavior.StartWithWindows : startup.Enabled == true, value =>
+        var login = Check("登录 Windows 时启动泊屿 Dock", startupEdited ? draft.Behavior.StartWithWindows : startup.Enabled == true, value =>
         {
             startupEdited = value != startup.Enabled;
             Change(use => use with { StartWithWindows = startupEdited ? value : edit.Configuration.Behavior.StartWithWindows });

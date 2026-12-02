@@ -79,7 +79,7 @@ internal static class Program
             ShutdownMode = ShutdownMode.OnExplicitShutdown,
             Resources = new ResourceDictionary
             {
-                Source = new Uri("/QingzhouDock;component/Resources/Strings.zh-CN.xaml", UriKind.Relative)
+                Source = new Uri("/IsleDock;component/Resources/Strings.zh-CN.xaml", UriKind.Relative)
             }
         };
 #pragma warning disable WPF0001 // Match the production Fluent startup theme.
@@ -118,7 +118,7 @@ internal static class Program
         using var dock = modules.CreateDock!(new(session, panel, modules.Launcher, modules.Icons, () => { }, _ => { }));
         dock.Show();
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-        var dockWindow = application.Windows.Cast<Window>().Single(window => window.Title == "轻舟 Dock" && window.IsVisible);
+        var dockWindow = application.Windows.Cast<Window>().Single(window => window.Title == "泊屿 Dock" && window.IsVisible);
         var button = Visuals(dockWindow).OfType<Button>().Single(tile => AutomationProperties.GetName(tile) == "Tool");
 
         int warmups = label == "hot" ? 2 : 0;
@@ -143,7 +143,7 @@ internal static class Program
             bool Ready()
             {
                 folderWindow ??= application.Windows.Cast<Window>()
-                    .FirstOrDefault(window => window.Title == "轻舟 Dock 文件夹");
+                    .FirstOrDefault(window => window.Title == "泊屿 Dock 文件夹");
                 return folderWindow is { IsVisible: true, IsArrangeValid: true } &&
                     Visuals(folderWindow).OfType<Button>().Count(tile => tile.IsVisible && tile.IsEnabled &&
                         tile.ActualWidth > 0 && tile.ActualHeight > 0 &&

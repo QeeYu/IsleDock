@@ -33,7 +33,7 @@ internal static class Program
                 ShutdownMode = ShutdownMode.OnExplicitShutdown,
                 Resources = new ResourceDictionary
                 {
-                    Source = new Uri("/QingzhouDock;component/Resources/Strings.zh-CN.xaml", UriKind.Relative)
+                    Source = new Uri("/IsleDock;component/Resources/Strings.zh-CN.xaml", UriKind.Relative)
                 }
             };
             SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
@@ -298,7 +298,7 @@ internal static class Program
         Pump(150);
         Check(panel.State is { IsOpen: true, Activity: DockFolderActivity.Preview }, "integrated preview opens");
         Check(GetForegroundWindow() == foreground, "integrated preview preserves foreground");
-        Window panelWindow = app.Windows.Cast<Window>().Single(window => window.Title == "轻舟 Dock 文件夹");
+        Window panelWindow = app.Windows.Cast<Window>().Single(window => window.Title == "泊屿 Dock 文件夹");
         Check(WaitFor(() => ContainsEntry(panelWindow, "示例工具说明")), "integrated preview displays Shell directory contents");
         Capture(panelWindow, Path.Combine(evidence, "folder-preview.png"));
 
@@ -341,9 +341,9 @@ internal static class Program
         if (child is not null)
         {
             Click(child);
-            Check(WaitFor(() => app.Windows.Cast<Window>().Any(window => window.Title == "轻舟 Dock 子文件夹" && window.IsVisible)),
+            Check(WaitFor(() => app.Windows.Cast<Window>().Any(window => window.Title == "泊屿 Dock 子文件夹" && window.IsVisible)),
                 "integrated file button opens the side pane");
-            var side = app.Windows.Cast<Window>().Single(window => window.Title == "轻舟 Dock 子文件夹");
+            var side = app.Windows.Cast<Window>().Single(window => window.Title == "泊屿 Dock 子文件夹");
             Check(panelWindow.IsVisible && DesktopWindowLayer.IsAttached(Handle(panelWindow)) &&
                 DesktopWindowLayer.IsAttached(Handle(side)), "both folder panes stay on the Explorer desktop");
             Capture(side, Path.Combine(evidence, "folder-side.png"));
@@ -478,7 +478,7 @@ internal static class Program
         var dockPoint = Center(anchor!.Bounds);
         Click(Tile(window, tool.DisplayName));
         Pump();
-        var folder = app.Windows.Cast<Window>().Single(item => item.Title == "轻舟 Dock 文件夹");
+        var folder = app.Windows.Cast<Window>().Single(item => item.Title == "泊屿 Dock 文件夹");
         var panelHandle = Handle(folder);
         Check(panel.State.IsOpen && DesktopWindowLayer.IsAttached(panelHandle) &&
             DesktopWindowLayer.IsAttached(dockHandle), "Folder and Dock use the Explorer desktop layer");
@@ -534,7 +534,7 @@ internal static class Program
         Pump();
         Check(window.IsVisible && DesktopWindowLayer.IsAttached(dockHandle), "Dock show restores the desktop child");
         Check(DestroyWindow(dockHandle), "Desktop lifecycle test destroys only the test Dock handle");
-        Check(WaitFor(() => app.Windows.Cast<Window>().Any(item => item.Title == "轻舟 Dock" && item.IsVisible &&
+        Check(WaitFor(() => app.Windows.Cast<Window>().Any(item => item.Title == "泊屿 Dock" && item.IsVisible &&
             Handle(item) != dockHandle && DesktopWindowLayer.IsAttached(Handle(item)))),
             "Loss of the native Dock window rebuilds it on the desktop");
         return 0;
@@ -612,7 +612,7 @@ internal static class Program
     }
 
     private static Window AppDockWindow(Application app) =>
-        app.Windows.Cast<Window>().Single(window => window.Title == "轻舟 Dock");
+        app.Windows.Cast<Window>().Single(window => window.Title == "泊屿 Dock");
 
     private static Window NewCover(string title, NativePoint point)
     {

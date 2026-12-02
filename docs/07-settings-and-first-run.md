@@ -16,7 +16,7 @@
 ```powershell
 dotnet build .\src\QingzhouDock -c Release -m:1 -p:UseSharedCompilation=false
 dotnet run --project .\tests\SettingsChecks -c Release -- .\local\settings-checks
-dotnet run --project .\tests\ConfigurationChecks -c Release -- --smoke-app .\src\QingzhouDock\bin\Release\net10.0-windows\QingzhouDock.exe
+dotnet run --project .\tests\ConfigurationChecks -c Release -- --smoke-app .\src\QingzhouDock\bin\Release\net10.0-windows\IsleDock.exe
 ```
 
 Windows 11 Pro 26H2 `26300.9974`、.NET SDK `10.0.203`。设置检查覆盖空白添加、排序、解除固定、两套主题下的真实项目图标渲染、两种图标大小、0% 不透明度和间距的暂存及撤销、存盘重读、备份还原和保存失败。`ConfigurationChecks --smoke-app` 使用独立配置验证正式主程序的首次设置和保存、关闭设置不退出、重复实例退出以及恢复页面和修复保存。

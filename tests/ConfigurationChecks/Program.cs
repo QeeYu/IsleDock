@@ -187,7 +187,7 @@ static AutomationElement? FindSettings(Process process) => process.HasExited ? n
     AutomationElement.RootElement.FindFirst(TreeScope.Children,
         new AndCondition(
             new PropertyCondition(AutomationElement.ProcessIdProperty, process.Id),
-            new PropertyCondition(AutomationElement.NameProperty, "轻舟 Dock 设置"),
+            new PropertyCondition(AutomationElement.NameProperty, "泊屿 Dock 设置"),
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false)));
 
 static async Task StopAsync(Process process)

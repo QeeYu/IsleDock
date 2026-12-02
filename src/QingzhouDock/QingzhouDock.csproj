@@ -5,12 +5,16 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon>Resources/QingzhouDock.ico</ApplicationIcon>
+    <ApplicationIcon>Resources/IsleDock.ico</ApplicationIcon>
+    <AssemblyName>IsleDock</AssemblyName>
+    <RootNamespace>QingzhouDock</RootNamespace>
+    <AssemblyTitle>泊屿 Dock</AssemblyTitle>
+    <Product>IsleDock</Product>
     <PlatformTarget>x64</PlatformTarget>
     <Nullable>enable</Nullable>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
   </PropertyGroup>
   <ItemGroup>
-    <Resource Include="Resources/QingzhouDock.ico" />
+    <Resource Include="Resources/IsleDock.ico" />
   </ItemGroup>
 </Project>

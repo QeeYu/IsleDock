@@ -1,45 +1,65 @@
-# 轻舟 Dock
+<p align="center">
+  <img src="src/QingzhouDock/Resources/IsleDock.svg" width="84" height="84" alt="泊屿 Dock 图标"/>
+</p>
 
-轻舟 Dock 是 Windows 11 x64 上的桌面启动栏。把常用应用、快捷方式和目录放在桌面边缘，点文件夹就能浏览其中的工具和文档。初次启动时，系统位置和下载目录组成一条透明 Dock。
+<h1 align="center">泊屿 Dock</h1>
+<p align="center">IsleDock · Windows 11 桌面启动栏</p>
+<p align="center">
+  <a href="https://github.com/QeeYu/IsleDock/releases/latest/download/IsleDock-0.2.0-win-x64.zip"><strong>下载 Windows x64 版</strong></a>
+  · <a href="#安装与升级">安装与升级</a>
+  · <a href="https://github.com/QeeYu/IsleDock/releases/latest">版本说明与 SHA-256</a>
+</p>
 
-## 下载试用
+把常用应用、项目目录和回收站停靠在桌面边缘。按 <kbd>Win</kbd> + <kbd>D</kbd> 回到桌面就能使用，文件夹可以直接在 Dock 旁展开。
 
-1. 到 [GitHub Releases](https://github.com/QeeYu/QingzhouDock/releases) 下载名称含 `win-x64` 的 ZIP。
-2. 将整个 ZIP 解压到准备长期使用的文件夹，双击 `QingzhouDock.exe`。运行所需的 .NET 已包含在内。
-3. 按 Win+D 到桌面查看。把应用、快捷方式或目录直接拖到 Dock 即可固定。在「固定项目」也可以添加和编辑。托盘小帆船的「显示并定位桌面栏」会提示 Dock 所在的屏幕和边缘。
+<p align="center">
+  <img src="docs/media/dock-demo.gif" width="860" alt="鼠标扫过泊屿 Dock 图标时连续放大，单击创作工作台后展开带文件图标的文件夹面板"/>
+</p>
 
-「Dock 外观」可调整图标大小、间距、背景不透明度和 100%–200% 的悬停放大比例。设为 100% 可关闭悬停放大。放大中心随鼠标位置移动，相邻图标会让位。「位置与显示」可解锁并移动 Dock，调整沿边位置、离边距离与显示规则。「文件夹面板」可调整顶层清单和子清单的宽度、最大高度、图标及面板间距。将文件拖到 Dock 的回收站图标可移入系统回收站。
+## 安装与升级
 
-在「固定项目」选择一项，取消「跟随 Dock 默认大小」即可单独调整该图标。重新勾选后恢复跟随全局大小。
+1. 从 [最新发布页](https://github.com/QeeYu/IsleDock/releases/latest) 下载 `IsleDock-0.2.0-win-x64.zip`。适用系统为 **Windows 11 x64**，运行库已包含在压缩包中。
+2. 将整个 ZIP 解压到一个长期使用的目录，例如 `D:\Apps\IsleDock`。双击 `IsleDock.exe`，回到桌面即可使用。
+3. 在系统托盘中右键泊屿图标可打开「设置」或退出。也可以右键桌面上的 Dock 进入设置。
 
-在「操作与快捷键」可把动画速度调到 50%–200%，默认 100%。此设置用于 Dock 的悬停和点击、文件夹展开及设置页面切换。「减少动画」优先于速度设置。
+从轻舟 Dock 升级时，先从托盘退出旧版，再打开新目录里的 `IsleDock.exe`。已有固定项目、自定义图标和布局会随原有配置读取。如果已开启登录启动，在「启动与备份」点「更新启动位置」并保存。
 
-单击 Dock 应用图标可启动应用、最小化当前应用窗口，或恢复已识别的原窗口。应用和快捷方式可按可执行文件路径或 Windows 应用标识匹配。默认使用 Ctrl + 单击请求新开窗口，也可在「操作与快捷键」改为鼠标中键。应用支持的启动参数可以在项目详情填写。单实例、仅在托盘运行以及由应用自身管理的窗口遵循其自身行为。
+如需核对下载，使用 PowerShell 运行下方命令，将输出与发布页的 `.sha256` 文件比对。
 
-## 浏览文件夹
+```powershell
+Get-FileHash .\IsleDock-0.2.0-win-x64.zip -Algorithm SHA256
+```
 
-- 文件夹面板从靠近图标的一侧展开。鼠标停在顶层文件夹上可在桌面层预览，单击同一个图标会接管当前预览，让它在普通窗口上方保持打开。再次单击该图标可收起。「文件夹面板」设置可关闭悬停预览，也可让单击打开的面板在鼠标移开后延时收起。
-- 可按当前层文件名筛选。单击文件按系统关联打开，Ctrl + 单击可连续启动多个工具。
-- 启动后逐个预读少量已固定的本地文件夹，只把文件名和路径等列表信息保存在内存。目录变化后，下次打开时重新读取。
-- 面板默认隐藏文件扩展名。再次点击已展开的文件夹，或点击它所在清单的空白区域，可收起下级清单。点击 Dock 和文件夹面板之外的位置会收起整组清单和菜单。
-- 搜索可用 Ctrl+F 或直接键入。子目录优先在空间较多的一侧打开，左右空间都不足时在原面板内进入。返回上层时恢复原有选择和滚动位置。
-- Dock 和子清单右键可打开项目、定位实际文件，或对支持的程序请求管理员权限。Dock 上的文件夹也可以单次在资源管理器中打开。子清单内可剪切、复制、移入回收站、查看属性，并通过「显示更多选项」打开 Windows 原生扩展菜单。
+## 日常使用
 
-配置位于 `%LOCALAPPDATA%\QingzhouDock`。在「启动与备份」可以恢复上一份有效配置或关闭登录启动。退出可使用托盘菜单，移除程序时可以保留配置。
+| 操作 | 用法 |
+| --- | --- |
+| 固定应用或文件夹 | 将 EXE、快捷方式、文件或目录拖到 Dock 的空位。也可以在「固定项目」里添加、排序和更换图标。 |
+| 查看文件夹 | 单击文件夹可展开子清单。面板内可以筛选条目、进入子目录或在资源管理器中打开。也可把文件拖到 Dock 上的文件夹。 |
+| 恢复应用 | 普通单击可以在打开、最小化与恢复之间切换。微信和 QQ 收进托盘后，也可单击唤醒已有窗口。 |
+| 另开窗口 | 默认按住 <kbd>Ctrl</kbd> 单击。可在「操作与快捷键」改为鼠标中键。 |
+| 处理文件 | 将文件拖到 Dock 上的回收站可回收。文件夹面板内的条目支持右键操作。 |
+| 调整停靠 | 在「位置与显示」选择屏幕、边缘和偏移。可解锁 Dock 后拖动来微调摆放。 |
 
-## 从源码构建
+## 外观与交互
 
-在 Windows x64 安装带 Windows Desktop 工作负载支持的 .NET 10 SDK。在项目根目录执行：
+「外观」里可调图标大小、间距、透明度和悬停放大。「操作与快捷键」里可调动画速度，也可以减少动画。「固定项目」可给单个图标设定尺寸，「文件夹面板」则提供面板大小、距离及鼠标移开后的关闭时间。
+
+<p align="center">
+  <img src="docs/media/settings.png" width="900" alt="泊屿 Dock 设置界面，左侧分类导航，右侧为外观、图标尺寸和面板样式控件"/>
+</p>
+
+## 配置与源码
+
+配置存放在 `%LOCALAPPDATA%\QingzhouDock`，可以在「启动与备份」恢复上一份有效配置。移除程序时，可先关闭登录启动、退出 Dock，再删除解压目录。
+
+从源码构建需要 .NET 10 SDK。
 
 ```powershell
 dotnet build QingzhouDock.slnx -c Release
 dotnet run --project src/QingzhouDock -c Release
 ```
 
-生成与发行页同结构的自包含 ZIP、运行时许可和 SHA-256 校验文件：
+应用图标以 [SVG 源稿](src/QingzhouDock/Resources/IsleDock.svg) 为准。运行 [图标生成脚本](tools/Update-AppIcon.ps1) 可重新生成 Windows 使用的多尺寸图标。
 
-```powershell
-pwsh -File tools/Publish-Trial.ps1
-```
-
-分模块测试入口在 `tests/`，交互及 Shell 验证记录在 `docs/`。源码及原创帆船图标采用 [MIT 许可证](LICENSE)。运行时分发信息见[第三方声明](THIRD-PARTY.md)。
+[MIT 许可证](LICENSE) · [第三方许可](THIRD-PARTY.md) · [反馈问题](https://github.com/QeeYu/IsleDock/issues)

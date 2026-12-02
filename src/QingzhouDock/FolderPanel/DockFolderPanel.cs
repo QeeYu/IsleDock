@@ -268,7 +268,7 @@ internal sealed class DockFolderPanel : IFolderPanel
     {
         var panel = new FolderPanelWindow(context.Icons);
         if (parentPane is not null)
-            panel.Title = "轻舟 Dock 子文件夹";
+            panel.Title = "泊屿 Dock 子文件夹";
         panel.MouseEnter += (_, _) => ReportState();
         panel.MouseLeave += (_, _) => ReportState();
         panel.Closing += (_, e) =>

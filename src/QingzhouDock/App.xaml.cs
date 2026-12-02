@@ -129,7 +129,7 @@ public partial class App : Application
 
     private void BuildTray()
     {
-        using (var stream = GetResourceStream(new Uri("Resources/QingzhouDock.ico", UriKind.Relative)).Stream)
+        using (var stream = GetResourceStream(new Uri("Resources/IsleDock.ico", UriKind.Relative)).Stream)
         using (var source = new System.Drawing.Icon(stream, 32, 32))
             trayIcon = (System.Drawing.Icon)source.Clone();
         tray = new Forms.NotifyIcon

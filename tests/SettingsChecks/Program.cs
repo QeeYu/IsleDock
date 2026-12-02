@@ -31,7 +31,7 @@ internal static class Program
                 ShutdownMode = ShutdownMode.OnExplicitShutdown,
                 Resources = new ResourceDictionary
                 {
-                    Source = new Uri("/QingzhouDock;component/Resources/Strings.zh-CN.xaml", UriKind.Relative)
+                    Source = new Uri("/IsleDock;component/Resources/Strings.zh-CN.xaml", UriKind.Relative)
                 }
             };
 #pragma warning disable WPF0001
@@ -252,7 +252,7 @@ internal static class Program
         Capture(window, Path.Combine(run, "04-commands-light.png"));
         Go(window, "启动与备份");
         Capture(window, Path.Combine(run, "05-system-light.png"));
-        Find<CheckBox>(window, check => Equals(check.Content, "登录 Windows 时启动轻舟 Dock")).IsChecked = true;
+        Find<CheckBox>(window, check => Equals(check.Content, "登录 Windows 时启动泊屿 Dock")).IsChecked = true;
         Check(!startup.Enabled && session.Effective.Behavior.StartWithWindows, "startup option stages without writing OS state");
         using (var locked = new FileStream(store.ConfigurationPath, FileMode.Open, FileAccess.Read, FileShare.None))
         {

@@ -15,7 +15,7 @@ dotnet run --project .\tests\ConfigurationChecks -c Release --no-build
 可选的正式窗口检查需要可交互桌面，覆盖首次设置和重复启动：
 
 ```powershell
-dotnet run --project .\tests\ConfigurationChecks -c Release --no-build -- --smoke-app .\src\QingzhouDock\bin\Release\net10.0-windows\QingzhouDock.exe
+dotnet run --project .\tests\ConfigurationChecks -c Release --no-build -- --smoke-app .\src\QingzhouDock\bin\Release\net10.0-windows\IsleDock.exe
 ```
 
 默认配置目录为 `%LOCALAPPDATA%\QingzhouDock`。需要手动试验时，可以在启动应用的 PowerShell 中设置 `QINGZHOU_DOCK_PROFILE_DIRECTORY` 指向一个独立空目录。可将 `fixtures/02/config.v2.json` 复制进去并命名为 `config.json`。该示例共有十个固定项，五个目录对应的 20／27／7／2／15 个合成名称位于 `directory-samples.json`。目录中的路径是示例值，文件打开测试使用 04 的实际合成文件。

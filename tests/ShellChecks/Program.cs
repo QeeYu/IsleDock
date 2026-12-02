@@ -144,7 +144,7 @@ static string CopyFixtureExecutable(string directory, string executableName = "S
 {
     Directory.CreateDirectory(directory);
     foreach (var name in new[] { "ShellChecks.exe", "ShellChecks.dll", "ShellChecks.deps.json",
-        "ShellChecks.runtimeconfig.json", "QingzhouDock.dll" })
+        "ShellChecks.runtimeconfig.json", "IsleDock.dll" })
         File.Copy(Path.Combine(AppContext.BaseDirectory, name), Path.Combine(directory,
             name == "ShellChecks.exe" ? executableName : name));
     return Path.Combine(directory, executableName);

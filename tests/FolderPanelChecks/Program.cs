@@ -864,8 +864,8 @@ internal static class Program
             await UntilAsync(() => panel.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 2 });
             var root = WindowsPanel();
             await UntilAsync(() => Application.Current.Windows.OfType<FolderPanelWindow>()
-                .Any(window => window.Title == "轻舟 Dock 子文件夹" && window.Handle != 0));
-            var child = Application.Current.Windows.OfType<FolderPanelWindow>().Single(window => window.Title == "轻舟 Dock 子文件夹");
+                .Any(window => window.Title == "泊屿 Dock 子文件夹" && window.Handle != 0));
+            var child = Application.Current.Windows.OfType<FolderPanelWindow>().Single(window => window.Title == "泊屿 Dock 子文件夹");
             Require(child.Handle != 0 && !child.IsVisible, "the side window is prepared on idle while the parent stays visible");
             var firstTile = await WaitForInputTileAsync(root, 0);
             var secondTile = await WaitForInputTileAsync(root, 1);
@@ -1370,7 +1370,7 @@ internal static class Program
     private static DirectoryEntry Entry(string source, DockItemKind kind) => new(ShellIdentity.FromPath(source), Path.GetFileName(source), kind, new(DockLaunchKind.ShellItem));
 
     private static FolderPanelWindow WindowsPanel(bool child = false) => Application.Current.Windows.OfType<FolderPanelWindow>()
-        .Single(window => window.IsVisible && window.Title == (child ? "轻舟 Dock 子文件夹" : "轻舟 Dock 文件夹"));
+        .Single(window => window.IsVisible && window.Title == (child ? "泊屿 Dock 子文件夹" : "泊屿 Dock 文件夹"));
 
     private static Popup FileMenuPopup(FolderPanelWindow window) =>
         ((Grid)window.Viewport.Parent).Children.OfType<Popup>().Single();

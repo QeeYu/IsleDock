@@ -27,7 +27,7 @@
 ```powershell
 dotnet build .\tests\ReleaseChecks -c Release -m:1 -p:UseSharedCompilation=false
 & .\tests\ReleaseChecks\bin\Release\net10.0-windows\ReleaseChecks.exe
-& .\tests\ReleaseChecks\Measure-Idle.ps1 -App .\src\QingzhouDock\bin\Release\net10.0-windows\QingzhouDock.exe
+& .\tests\ReleaseChecks\Measure-Idle.ps1 -App .\src\QingzhouDock\bin\Release\net10.0-windows\IsleDock.exe
 ```
 
 桌面测试进程使用生产项目的 Windows DPI 清单，运行于有 Explorer 桌面宿主的交互会话。[配置验收](02-engine-and-configuration.md) [Shell 复测](04-windows-shell.md) [Dock 回归](05-dock-surface.md) [面板回归](06-folder-panel.md)

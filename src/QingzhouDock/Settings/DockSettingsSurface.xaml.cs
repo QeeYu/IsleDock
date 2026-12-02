@@ -35,7 +35,7 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
     internal DockSettingsSurface(SettingsSurfaceContext context, Func<string, bool>? confirm = null)
     {
         this.context = context;
-        this.confirm = confirm ?? (message => MessageBox.Show(this, message, "轻舟 Dock 设置", MessageBoxButton.OKCancel,
+        this.confirm = confirm ?? (message => MessageBox.Show(this, message, "泊屿 Dock 设置", MessageBoxButton.OKCancel,
             MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK);
         edit = context.Configuration.BeginEdit();
         draft = edit.Configuration;
