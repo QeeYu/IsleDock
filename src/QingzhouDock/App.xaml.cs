@@ -100,6 +100,15 @@ public partial class App : Application
                         Notify("暂时无法唤出该固定项目。");
                 }, Notify);
 
+            if (!hasProfileOverride && configuration.Committed.Behavior.StartTaskbarEngineWithDock && TranslucentTaskbar.Installed.Available)
+            {
+                try { TranslucentTaskbar.StartInstalled(); }
+                catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception))
+                {
+                    Notify("无法随泊屿 Dock 启动 TranslucentTB。");
+                }
+            }
+
             if (e.Args.Contains("--settings", StringComparer.OrdinalIgnoreCase) ||
                 configuration.InitialLoad.Status is ConfigurationLoadStatus.RecoveredBackup or ConfigurationLoadStatus.RecoveredDefaults)
                 ShowSettings();
@@ -159,6 +168,7 @@ public partial class App : Application
         var dark = effective.Layout.Theme == DockTheme.Dark || effective.Layout.Theme == DockTheme.System && DockWindow.SystemPrefersDark();
         var menu = new DockMenuWindow([
             new(String("TraySettings"), ShowSettings, Icon: "\uE713"),
+            new("任务栏外观", () => OpenSettings(null, taskbar: true), Icon: "\uE7F4"),
             new(String("TrayShow"), LocateDock, Icon: "\uE80F"),
             null,
             new(String("TrayExit"), () => Dispatcher.BeginInvoke(RequestExit), Icon: "\uE8BB")],
@@ -219,14 +229,15 @@ public partial class App : Application
 
     private void ShowSettings() => OpenSettings(null);
 
-    private void OpenSettings(Guid? itemId)
+    private void OpenSettings(Guid? itemId, bool taskbar = false)
     {
         if (configuration is null || modules is null)
             return;
 
         settings ??= modules.CreateSettings?.Invoke(new SettingsSurfaceContext(
             configuration, modules.Icons, Notify, settingsRuntime)) ?? new BootstrapSettingsSurface(configuration);
-        if (itemId is { } item) settings.ShowItem(item);
+        if (taskbar) settings.ShowTaskbar();
+        else if (itemId is { } item) settings.ShowItem(item);
         else settings.Show();
     }
 

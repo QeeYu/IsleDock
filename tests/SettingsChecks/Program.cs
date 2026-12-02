@@ -1,6 +1,7 @@
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -22,7 +23,8 @@ internal static class Program
         try
         {
             bool controlsOnly = args.Contains("--controls");
-            string? output = args.FirstOrDefault(arg => arg != "--controls");
+            bool taskbarOnly = args.Contains("--taskbar");
+            string? output = args.FirstOrDefault(arg => arg is not ("--controls" or "--taskbar"));
             string baseDir = output is not null ? Path.GetFullPath(output) : Path.GetTempPath();
             string run = Path.Combine(baseDir, $"settings-{Guid.NewGuid():N}");
             Directory.CreateDirectory(run);
@@ -39,6 +41,11 @@ internal static class Program
 #pragma warning restore WPF0001
             SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
             using var modules = new AppModules();
+            if (taskbarOnly)
+            {
+                CheckTaskbar(run, modules);
+                return 0;
+            }
             if (controlsOnly)
             {
                 CheckAnimationAndPanelSize(run, modules);
@@ -46,6 +53,7 @@ internal static class Program
             }
             CheckAppearanceDefaults(run);
             CheckHotkeys(run);
+            CheckTaskbar(run, modules);
             CheckManual(run, modules);
             Console.WriteLine($"Local test evidence: {run}");
             return 0;
@@ -55,6 +63,58 @@ internal static class Program
             Console.Error.WriteLine(error);
             return 1;
         }
+    }
+
+    private static void CheckTaskbar(string run, AppModules modules)
+    {
+        string path = Path.Combine(run, "settings.json");
+        File.WriteAllText(path, """
+            // Sample for the native engine's configuration format.
+            {"desktop_appearance":{"accent":"clear","color":"#12345670"},
+             "maximized_window_appearance":{"enabled":true,"rules":{"process_name":{"test.exe":{"accent":"blur","inactive":{"accent":"normal"}}}}},
+             "ignored_windows":{"window_title":["Test title"]},"verbosity":"warn","future_member":true,}
+            """);
+        var bridge = new TranslucentTaskbar(path);
+        var original = bridge.Read();
+        var session = new ConfigurationSession(new ConfigurationStore(Path.Combine(run, "taskbar-dock")),
+            new(DockConfiguration.Empty, ConfigurationLoadStatus.Loaded));
+        using ISettingsSurface surface = new DockSettingsSurface(new(session, modules.Icons, _ => { }), _ => true, bridge);
+        var window = (Window)surface;
+        surface.ShowTaskbar();
+        Pump(70);
+        var scenarios = ComboAt(window, "生效场景");
+        var effects = ComboAt(window, "效果");
+        Check(scenarios.Items.Count == 7 && effects.Items.Count == 5 && effects.SelectedIndex == 2 &&
+            SliderAt(window, "模糊半径").Maximum == 750, "TranslucentTB provides seven scenarios and five native effects");
+        scenarios.SelectedIndex = 2;
+        Pump(30);
+        Check(Button(window, "编辑此场景的窗口规则…") is not null, "Per-window rules can be edited in the maximized scenario");
+        scenarios.SelectedIndex = 0;
+        Pump(30);
+        ComboAt(window, "效果").SelectedIndex = 3;
+        SliderAt(window, "模糊半径").Value = 27;
+        SliderAt(window, "色调不透明度").Value = 50;
+        Click(window, "应用任务栏设置");
+        var applied = bridge.Read();
+        var desktop = applied.Document["desktop_appearance"]!;
+        Check(desktop["accent"]!.GetValue<string>() == "blur" && desktop["blur_radius"]!.GetValue<double>() == 27 &&
+            desktop["color"]!.GetValue<string>() == "#12345680", "Scene effects, blur and tint reach the engine's configuration format");
+        Check(JsonNode.DeepEquals(applied.Document["maximized_window_appearance"], original.Document["maximized_window_appearance"]) &&
+            JsonNode.DeepEquals(applied.Document["ignored_windows"], original.Document["ignored_windows"]) &&
+            applied.Document["future_member"]!.GetValue<bool>() && JsonNode.DeepEquals(bridge.ReadBackup(), original.Document),
+            "Saving preserves rules, unknown fields and the original backup");
+        Click(window, "恢复 Windows 外观");
+        Click(window, "应用任务栏设置");
+        var plain = bridge.Read().Document;
+        Check(TranslucentTaskbar.Modes.All(mode => plain[mode.Key]!["accent"]!.GetValue<string>() == "normal") &&
+            plain["maximized_window_appearance"]!["enabled"]!.GetValue<bool>() == false &&
+            JsonNode.DeepEquals(plain["maximized_window_appearance"]!["rules"], original.Document["maximized_window_appearance"]!["rules"]),
+            "Windows appearance disables dynamic overrides while preserving existing rules");
+        bool rejected = false;
+        try { bridge.Save(applied, applied.Document); }
+        catch (InvalidOperationException) { rejected = true; }
+        Check(rejected, "An external engine configuration change prevents an outdated save");
+        Console.WriteLine($"Local taskbar test evidence: {run}");
     }
 
     private static void CheckAnimationAndPanelSize(string run, AppModules modules)
@@ -117,7 +177,7 @@ internal static class Program
         var navigation = (ListBox)window.FindName("Navigation")!;
         var navigationRows = navigation.Items.OfType<ListBoxItem>().ToArray();
         Check(navigationRows.Where(row => row.IsEnabled).Select(AutomationProperties.GetName).SequenceEqual(
-            ["外观", "位置与显示", "固定项目", "文件夹面板", "操作与快捷键", "启动与备份"]) &&
+            ["外观", "位置与显示", "固定项目", "文件夹面板", "操作与快捷键", "任务栏外观", "启动与备份"]) &&
             navigationRows.Where(row => !row.IsEnabled).Select(row => ((TextBlock)row.Content).Text).SequenceEqual(["Dock", "操作", "系统"]) &&
             AutomationProperties.GetName((ListBoxItem)navigation.SelectedItem) == "外观", "navigation opens appearance and groups related settings");
         WaitUntil(() => Children(window).OfType<Image>().Count(image => image.Source is not null) >= 4);

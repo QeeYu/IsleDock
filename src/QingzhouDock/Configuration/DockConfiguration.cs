@@ -111,6 +111,7 @@ public sealed record DockBehavior(
 
     public double AnimationSpeed { get; init; } = 100;
     public bool HoverSwitchHeldFolders { get; init; } = true;
+    public bool StartTaskbarEngineWithDock { get; init; }
 
     internal double ScaleAnimationDuration(double milliseconds) =>
         milliseconds * 100 / Math.Clamp(AnimationSpeed, MinimumAnimationSpeed, MaximumAnimationSpeed);

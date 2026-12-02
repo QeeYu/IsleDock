@@ -30,11 +30,12 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
     private FrameworkElement? itemDetails;
     private Action? refreshPreview;
 
-    private enum SettingsPage { Appearance, Display, Folders, Commands, Items, System }
+    private enum SettingsPage { Appearance, Display, Folders, Commands, Items, Taskbar, System }
 
-    internal DockSettingsSurface(SettingsSurfaceContext context, Func<string, bool>? confirm = null)
+    internal DockSettingsSurface(SettingsSurfaceContext context, Func<string, bool>? confirm = null, TranslucentTaskbar? taskbar = null)
     {
         this.context = context;
+        this.taskbar = taskbar ?? TranslucentTaskbar.Installed;
         this.confirm = confirm ?? (message => MessageBox.Show(this, message, "泊屿 Dock 设置", MessageBoxButton.OKCancel,
             MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK);
         edit = context.Configuration.BeginEdit();
@@ -49,7 +50,8 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
         AddNavigationGroup("操作",
             (SettingsPage.Folders, "文件夹面板", "\uE8B7"),
             (SettingsPage.Commands, "操作与快捷键", "\uE765"));
-        AddNavigationGroup("系统", (SettingsPage.System, "启动与备份", "\uE895"));
+        AddNavigationGroup("系统", (SettingsPage.Taskbar, "任务栏外观", "\uE7F4"),
+            (SettingsPage.System, "启动与备份", "\uE895"));
         Navigation.SelectedItem = Navigation.Items.OfType<ListBoxItem>().First(item => item.Tag is SettingsPage.Appearance);
         Navigation.SelectionChanged += (_, _) =>
         {
@@ -259,6 +261,7 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
             SettingsPage.Display => BuildDisplay(),
             SettingsPage.Folders => BuildFolderSettings(),
             SettingsPage.Commands => BuildCommands(),
+            SettingsPage.Taskbar => BuildTaskbar(),
             SettingsPage.System => BuildSystem(),
             _ => BuildItems()
         };
@@ -275,10 +278,11 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
             return;
 
         ApplyPendingTextEdits();
-        if (HasUnsavedChanges && !Confirm("关闭设置会放弃未保存的更改。仍要关闭吗？"))
+        if ((HasUnsavedChanges || HasUnsavedTaskbarChanges) && !Confirm("关闭设置会放弃未保存的更改。仍要关闭吗？"))
             return;
         Reset(null);
         Hide();
+        ResetTaskbarDraft();
     }
 
     public bool TryCloseForExit()
