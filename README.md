@@ -13,7 +13,7 @@
 把常用应用、项目目录和回收站停靠在桌面边缘。按 <kbd>Win</kbd> + <kbd>D</kbd> 回到桌面就能使用，文件夹可以直接在 Dock 旁展开。
 
 <p align="center">
-  <img src="docs/media/dock-demo.gif" width="860" alt="鼠标扫过泊屿 Dock 图标时连续放大，单击创作工作台后展开带文件图标的文件夹面板"/>
+  <img src="docs/media/dock-demo-warm.gif" width="860" alt="鼠标扫过泊屿 Dock 图标时连续放大，单击创作工作台后展开已预热的文件夹面板"/>
 </p>
 
 ## 安装与升级
