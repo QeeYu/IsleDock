@@ -167,9 +167,24 @@ static async Task CheckApplicationWindowsAsync(IShellLaunchService launcher, str
         await Dispatch(ordinaryRequest);
         await WaitUntil(() => !NativeCheck.Minimized(main), "ordinary executable restores the same window");
 
+        await HideToTray(main);
+        using (var freshLauncher = new WindowsShellLaunchService())
+        {
+            await Dispatch(ordinaryRequest, freshLauncher);
+            await WaitUntil(() => NativeCheck.Visible(main), "a first click reopens the existing tray-hidden window");
+        }
+
+        await HideToTray(main);
+        await Dispatch(ordinaryRequest);
+        await WaitUntil(() => NativeCheck.Visible(main), "the remembered window reopens again from the tray");
+        Check(Directory.GetFiles(root, "ordinary.*.hwnd").Length == 1,
+            "Tray restores reuse the process and window without launching another instance");
+
+        await HideToTray(main);
         await Dispatch(ordinaryRequest with { Mode = ShellLaunchMode.NewWindow });
         var second = await ReadWindow("ordinary", main);
-        Check(second != main && NativeCheck.Exists(main), "New-window mode launches another ordinary executable window");
+        Check(second != main && NativeCheck.Exists(main) && !NativeCheck.Visible(main),
+            "New-window mode launches another ordinary executable window while the original remains hidden");
 
         await Dispatch(starterRequest);
         var launchedChild = await ReadWindow("child");
@@ -204,11 +219,18 @@ static async Task CheckApplicationWindowsAsync(IShellLaunchService launcher, str
         }, Mode: ShellLaunchMode.ToggleApplication);
     }
 
-    async Task Dispatch(LaunchRequest request)
+    async Task Dispatch(LaunchRequest request, IShellLaunchService? launchService = null)
     {
-        var result = await launcher.LaunchAsync(request).WaitAsync(TimeSpan.FromSeconds(8));
+        var result = await (launchService ?? launcher).LaunchAsync(request).WaitAsync(TimeSpan.FromSeconds(8));
         if (result.Status != ShellLaunchStatus.Dispatched)
             throw new InvalidOperationException($"Window action failed for {request.Source.StableId}: {result}");
+    }
+
+    async Task HideToTray(nint window)
+    {
+        Check(NativeCheck.HideToTray(window), "fixture starts hiding its window");
+        await WaitUntil(() => NativeCheck.Exists(window) && !NativeCheck.Visible(window),
+            "fixture hides its window while leaving it alive");
     }
 
     async Task<nint> ReadWindow(string name, nint previous = 0)
@@ -689,9 +711,12 @@ sealed class RecordingIcons(IShellIconService inner) : IShellIconService
 
 static class NativeCheck
 {
+    private const int Hide = 0;
     internal static nint Foreground => GetForegroundWindow();
     internal static bool Minimized(nint window) => IsIconic(window);
+    internal static bool Visible(nint window) => IsWindowVisible(window);
     internal static bool Exists(nint window) => IsWindow(window);
+    internal static bool HideToTray(nint window) => ShowWindowAsync(window, Hide);
     internal static void CloseWindow(nint window) => _ = PostMessageW(window, 0x0010, 0, 0);
     internal static uint WindowProcess(nint window)
     {
@@ -755,6 +780,14 @@ static class NativeCheck
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsIconic(nint window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(nint window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindowAsync(nint window, int command);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

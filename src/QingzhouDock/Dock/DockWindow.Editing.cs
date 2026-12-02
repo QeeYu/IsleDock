@@ -20,7 +20,7 @@ internal sealed partial class DockWindow
     private WindowsShellFileActions? dropFileActions;
 
     private bool EditingDock => positionDrag is not null || draggedItemId is not null ||
-        DropMarker.Visibility == Visibility.Visible;
+        DropMarker.Visibility == Visibility.Visible || DropBadge.Visibility == Visibility.Visible;
 
     private void RegisterDockEditing()
     {
@@ -36,7 +36,7 @@ internal sealed partial class DockWindow
         Bar.PreviewDragOver += DragOverDock;
         Bar.PreviewDragLeave += (_, _) =>
         {
-            EndFolderDrop();
+            ResetFileDrop();
             ClearDropMarker();
         };
         Bar.PreviewDrop += DropOnDock;
@@ -46,7 +46,7 @@ internal sealed partial class DockWindow
     {
         CancelPositionDrag();
         CloseDockMenu();
-        EndFolderDrop();
+        ResetFileDrop();
         dropFileActions?.Dispose();
     }
 

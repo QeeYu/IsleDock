@@ -658,7 +658,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         previous.Viewport.Reset();
     }
 
-    private bool Reposition(bool anchorOnly = false)
+    private bool Reposition(bool anchorOnly = false, bool keepFrame = false)
     {
         if (current is not { } request || CurrentLevel is not { } level)
             return false;
@@ -671,7 +671,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             panel.SetSearchVisible(searchVisible);
             PresentLevel(level, refreshPlacement: false);
         }
-        var calculated = FolderPanelPlacement.Calculate(request.Anchor, area, scale,
+        var calculated = keepFrame && placement is { } retained ? retained : FolderPanelPlacement.Calculate(request.Anchor, area, scale,
             level.HasPublishedItems ? level.Entries.Count : 0, level.IsList, configuredIconSize,
             sidePane: parentPane is not null, searchVisible: searchVisible, preferredSpacing: configuredItemSpacing,
             statusVisible: panel.IsStatusVisible, dockGap: configuredDockGap,
@@ -682,7 +682,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         {
             (double Width, double Height)? initialViewport = panel.HasOpened ? null :
                 calculated.InitialViewport(level.Matches.Count, searchVisible, panel.IsStatusVisible);
-            panel.Viewport.SetModel(level.Matches, level.Labels, calculated, level.IsList, readGeneration, level.Selection, initialViewport);
+            panel.Viewport.SetModel(level.Matches, level.Labels, calculated, level.IsList, level.ViewGeneration, level.Selection, initialViewport);
         }
         if (placement != calculated)
         {
@@ -704,22 +704,27 @@ internal sealed class DockFolderPanel : IFolderPanel
         return true;
     }
 
-    private void StartRead(Level level)
+    private void StartRead(Level level, bool preserveView = false)
     {
         StopRead();
         var cancellation = new CancellationTokenSource();
         reading = cancellation;
         var generation = ++readGeneration;
-        level.Status = DirectoryBatchStatus.Items;
-        level.Started = Stopwatch.GetTimestamp();
-        level.LastProgressUpdate = level.Started;
-        level.FirstItemMs = null;
-        level.CompleteMs = null;
-        PresentLevel(level);
-        // During a switch, keep the previous visual until the new contents or final status are ready.
-        if (!deferredOpeningLayout || !window!.IsVisible)
-            _ = ShowProgressAfterDelayAsync(level, generation, cancellation.Token);
-        _ = ReadAsync(level, generation, cancellation.Token);
+        level.Prepared = null;
+        if (!preserveView)
+        {
+            level.ViewGeneration = generation;
+            level.Status = DirectoryBatchStatus.Items;
+            level.Started = Stopwatch.GetTimestamp();
+            level.LastProgressUpdate = level.Started;
+            level.FirstItemMs = null;
+            level.CompleteMs = null;
+            PresentLevel(level);
+            // During a switch, keep the previous visual until the new contents or final status are ready.
+            if (!deferredOpeningLayout || !window!.IsVisible)
+                _ = ShowProgressAfterDelayAsync(level, generation, cancellation.Token);
+        }
+        _ = ReadAsync(level, generation, preserveView, cancellation.Token);
     }
 
     private async Task ShowProgressAfterDelayAsync(Level level, long generation, CancellationToken token)
@@ -743,12 +748,15 @@ internal sealed class DockFolderPanel : IFolderPanel
         reading = null;
     }
 
-    private async Task ReadAsync(Level level, long generation, CancellationToken token)
+    private async Task ReadAsync(Level level, long generation, bool preserveView, CancellationToken token)
     {
+        var entries = preserveView ? new List<DirectoryEntry>() : level.Entries;
+        var identities = preserveView ? new HashSet<string>(StringComparer.Ordinal) : level.Identities;
         try
         {
             // Slots are published only at the end, so larger batches reduce dispatcher traffic while reading names.
-            await foreach (var batch in context.Directories.ReadAsync(new(level.Directory, generation, BatchSize: 512), token))
+            var request = new DirectoryRequest(level.Directory, generation, BatchSize: 512) { BypassCache = preserveView };
+            await foreach (var batch in context.Directories.ReadAsync(request, token))
             {
                 if (token.IsCancellationRequested || current is null || CurrentLevel != level || generation != readGeneration)
                     return;
@@ -777,8 +785,10 @@ internal sealed class DockFolderPanel : IFolderPanel
 
                 if (batch.Status == DirectoryBatchStatus.Items)
                 {
-                    ApplyBatch(level, batch.Entries);
-                    if (visibleProgressGeneration == generation && Stopwatch.GetElapsedTime(level.LastProgressUpdate).TotalMilliseconds >= 50)
+                    foreach (var entry in batch.Entries)
+                        if (identities.Add(entry.Source.StableId))
+                            entries.Add(entry);
+                    if (!preserveView && visibleProgressGeneration == generation && Stopwatch.GetElapsedTime(level.LastProgressUpdate).TotalMilliseconds >= 50)
                     {
                         PresentLevel(level);
                         level.LastProgressUpdate = Stopwatch.GetTimestamp();
@@ -787,15 +797,16 @@ internal sealed class DockFolderPanel : IFolderPanel
                     continue;
                 }
 
-                level.CompleteMs = Stopwatch.GetElapsedTime(level.Started).TotalMilliseconds;
-                if (level.Entries.Count > 0)
+                if (!preserveView)
+                    level.CompleteMs = Stopwatch.GetElapsedTime(level.Started).TotalMilliseconds;
+                if (entries.Count > 0 || preserveView)
                 {
-                    var entries = level.Entries.ToArray();
-                    var prepared = await Task.Run(() => PrepareEntries(entries), token);
+                    var sorted = entries.ToArray();
+                    var prepared = await Task.Run(() => PrepareEntries(sorted), token);
                     if (token.IsCancellationRequested || CurrentLevel != level || generation != readGeneration)
                         return;
                     level.Status = batch.Status;
-                    level.Prepared = prepared;
+                    level.Prepared = prepared with { KeepFrame = preserveView };
                     SettlePendingSort();
                 }
                 else
@@ -806,7 +817,7 @@ internal sealed class DockFolderPanel : IFolderPanel
                 return;
             }
 
-            if (!token.IsCancellationRequested && CurrentLevel == level && level.Status == DirectoryBatchStatus.Items)
+            if (!preserveView && !token.IsCancellationRequested && CurrentLevel == level && level.Status == DirectoryBatchStatus.Items)
             {
                 level.Status = DirectoryBatchStatus.Failed;
                 PresentLevel(level);
@@ -816,20 +827,11 @@ internal sealed class DockFolderPanel : IFolderPanel
         catch (Exception exception)
         {
             Debug.WriteLine(exception);
-            if (!token.IsCancellationRequested && CurrentLevel == level)
+            if (!preserveView && !token.IsCancellationRequested && CurrentLevel == level)
             {
                 level.Status = DirectoryBatchStatus.Failed;
                 PresentLevel(level);
             }
-        }
-    }
-
-    private void ApplyBatch(Level level, IReadOnlyList<DirectoryEntry> entries)
-    {
-        foreach (var entry in entries)
-        {
-            if (level.Identities.Add(entry.Source.StableId))
-                level.Entries.Add(entry);
         }
     }
 
@@ -855,11 +857,17 @@ internal sealed class DockFolderPanel : IFolderPanel
         // The service can deliver unsorted batches. Assign visible slots once the complete order is known.
         level.Entries.Clear();
         level.Entries.AddRange(prepared.Entries);
+        if (prepared.KeepFrame)
+        {
+            level.Identities.Clear();
+            level.Identities.UnionWith(prepared.Entries.Select(entry => entry.Source.StableId));
+            level.Notice = null;
+        }
         level.HasPublishedItems = true;
         level.Labels = prepared.Labels;
         RebuildFilter(level);
         var initialLayout = CommitOpeningLayout(level);
-        if (!Reposition())
+        if (!Reposition(keepFrame: prepared.KeepFrame))
             return;
         RestoreScroll(level, initialLayout ? level.Scroll : anchor);
         if (!ShowOpening())
@@ -1340,7 +1348,6 @@ internal sealed class DockFolderPanel : IFolderPanel
                 break;
             case ShellFileActionStatus.Recycled:
                 ReloadAfterCommand(selected.Level);
-                ShowNavigationNotice($"已将 {entry.DisplayName} 移到回收站。");
                 break;
             case ShellFileActionStatus.Missing:
                 ShowNavigationNotice("此项目已不存在。请刷新文件夹。");
@@ -1363,7 +1370,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         level.AwaitingScrollRestore = true;
         level.RestoreFocusAfterRead = true;
         level.PreviousSelectionIndex = Math.Max(0, Find(level, level.Selection));
-        Retry();
+        StartRead(level, preserveView: true);
     }
 
     private void CancelMenu()
@@ -1595,6 +1602,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         public bool AwaitingScrollRestore { get; set; }
         public bool RestoreFocusAfterRead { get; set; }
         public int PreviousSelectionIndex { get; set; }
+        public long ViewGeneration { get; set; }
         public long Started { get; set; }
         public long LastProgressUpdate { get; set; }
         public double? FirstItemMs { get; set; }
@@ -1613,7 +1621,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         }
     }
 
-    private sealed record PreparedEntries(DirectoryEntry[] Entries, IReadOnlyDictionary<string, FolderEntryLabel> Labels);
+    private sealed record PreparedEntries(DirectoryEntry[] Entries, IReadOnlyDictionary<string, FolderEntryLabel> Labels, bool KeepFrame = false);
 
     private sealed class MenuSession(long generation, long panelGeneration, Level level, bool isExtended) : IDisposable
     {

@@ -39,7 +39,7 @@ internal readonly record struct FolderPanelPlacement(
         var anchorBounds = anchor.Bounds;
         var workWidth = Math.Max(1, (workArea.Right - workArea.Left) / scale);
         var workHeight = Math.Max(1, (workArea.Bottom - workArea.Top) / scale);
-        var gap = PixelGap(sidePane ? SideGap : double.IsFinite(dockGap) ? Math.Clamp(dockGap, 0, 24) : DefaultDockGap, scale);
+        var gap = PixelGap(sidePane ? SideGap : double.IsFinite(dockGap) ? Math.Clamp(dockGap, 0, DockLayout.MaximumFolderPanelGap) : DefaultDockGap, scale);
         var edge = anchor.Edge;
         if (sidePane)
         {

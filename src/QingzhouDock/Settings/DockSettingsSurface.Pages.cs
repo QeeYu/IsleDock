@@ -106,6 +106,7 @@ internal sealed partial class DockSettingsSurface
         var detail = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         void Select()
         {
+            ApplyPendingTextEdits(discardInvalid: true);
             var row = list.SelectedItem as ListBoxItem;
             DockItem? tagged = row?.Tag as DockItem;
             DockItem? item = tagged is null ? null : draft.Items.FirstOrDefault(item => item.Id == tagged.Id);
@@ -126,7 +127,6 @@ internal sealed partial class DockSettingsSurface
 
     private FrameworkElement BuildItemDetail(DockItem item, Action<string> rename)
     {
-        int revision = pageRevision;
         var detail = Column();
         var heading = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
         var commands = new WrapPanel();
@@ -149,26 +149,40 @@ internal sealed partial class DockSettingsSurface
         detail.Children.Add(Divider());
 
         var name = Input("显示名称", item.DisplayName);
-        name.LostKeyboardFocus += (_, _) =>
+        TrackTextEdit(name, () =>
         {
-            if (revision != pageRevision || IndexOf(item.Id) < 0) return;
-            if (string.IsNullOrWhiteSpace(name.Text)) { name.Text = Find(item.Id).DisplayName; ShowStatus("显示名称不能为空。"); return; }
-            ChangeItem(item.Id, old => old with { DisplayName = name.Text.Trim() });
-            rename(name.Text.Trim());
-        };
+            string value = name.Text.Trim();
+            if (value.Length == 0)
+            {
+                ShowStatus("显示名称不能为空。");
+                return false;
+            }
+            if (!ChangeItem(item.Id, old => old with { DisplayName = value }))
+                return false;
+            name.Text = value;
+            rename(value);
+            return true;
+        });
         detail.Children.Add(Field("显示名称", name));
 
         var target = Input("源文件或网址", item.Source.Path ?? item.DisplayName);
         target.ToolTip = target.Text;
         target.IsReadOnly = item.Source.Kind == DockSourceKind.KnownLocation;
-        target.LostKeyboardFocus += (_, _) =>
+        TrackTextEdit(target, () =>
         {
-            if (revision != pageRevision || IndexOf(item.Id) < 0 || target.IsReadOnly) return;
-            DockItem old = Find(item.Id);
-            if (TryUpdateSource(old, target.Text, out DockItem updated)) ChangeItem(item.Id, _ => updated);
-            else { target.Text = old.Source.Path; ShowStatus("请填写完整的本地路径或有效网址。"); }
+            if (IndexOf(item.Id) < 0 || target.IsReadOnly)
+                return false;
+            if (!TryUpdateSource(Find(item.Id), target.Text, out DockItem updated))
+            {
+                ShowStatus("请填写完整的本地路径或有效网址。");
+                return false;
+            }
+            if (!ChangeItem(item.Id, _ => updated))
+                return false;
+            target.Text = updated.Source.Path;
             target.ToolTip = target.Text;
-        };
+            return true;
+        });
         detail.Children.Add(Field("源文件或网址", target));
 
         if (item.Kind == DockItemKind.Folder)
@@ -184,12 +198,14 @@ internal sealed partial class DockSettingsSurface
         {
             var arguments = Input("新开窗口参数", item.Launch.NewWindowArguments ?? "");
             arguments.ToolTip = "可选。支持命令行的应用可填写新开窗口参数，例如 --new-window。";
-            arguments.LostKeyboardFocus += (_, _) =>
+            TrackTextEdit(arguments, () =>
             {
-                if (revision != pageRevision || IndexOf(item.Id) < 0) return;
                 string? value = string.IsNullOrWhiteSpace(arguments.Text) ? null : arguments.Text.Trim();
-                ChangeItem(item.Id, old => old with { Launch = old.Launch with { NewWindowArguments = value } });
-            };
+                if (!ChangeItem(item.Id, old => old with { Launch = old.Launch with { NewWindowArguments = value } }))
+                    return false;
+                arguments.Text = value ?? "";
+                return true;
+            });
             detail.Children.Add(Field("新开窗口参数", arguments));
         }
 
@@ -357,7 +373,7 @@ internal sealed partial class DockSettingsSurface
         string magnificationHint = draft.Behavior.ReduceMotion ? "减少动画已开启，Dock 暂停悬停放大" : "100% 为原大小";
         var magnification = Range("悬停放大", 100, 200, Math.Min(draft.Layout.Magnification * 100, 200), "%",
             value => Change(layout => layout with { Magnification = value / 100 }), magnificationHint);
-        AddSection(page, "图标",
+        AddSection(page, "图标与悬停",
             Range("Dock 图标大小", 12, Math.Max(96, Math.Ceiling(draft.Layout.IconSize)), draft.Layout.IconSize, "DIP",
                 value => Change(layout => layout with { IconSize = value })),
             magnification,
@@ -431,7 +447,7 @@ internal sealed partial class DockSettingsSurface
                 value => ChangeLayout(layout => layout with { PositionLocked = value })),
             Check("避开 Windows 任务栏保留区域", draft.Layout.RespectWorkArea,
                 value => ChangeLayout(layout => layout with { RespectWorkArea = value })));
-        AddSection(page, "显示时机",
+        AddSection(page, "显示规则",
             Check("指针离开后自动隐藏", draft.Behavior.AutoHide == DockAutoHide.WhenPointerLeaves,
                 value => ChangeBehavior(use => use with { AutoHide = value ? DockAutoHide.WhenPointerLeaves : DockAutoHide.Never })),
             Check("全屏应用占用时暂停边缘显示", draft.Behavior.SuppressInFullscreen,
@@ -442,7 +458,7 @@ internal sealed partial class DockSettingsSurface
     private StackPanel BuildCommands()
     {
         var page = PageHeader("操作与快捷键");
-        void Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
+        bool Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
         AddSection(page, "鼠标操作",
             ControlRow("新开应用窗口", Options("新开应用窗口", new[]
             {
@@ -542,22 +558,31 @@ internal sealed partial class DockSettingsSurface
             Range("面板图标大小", 12, 96, draft.Layout.FolderPanelIconSize, "DIP",
                 value => ChangeLayout(layout => layout with { FolderPanelIconSize = value })),
             Range("面板图标间距", 0, 24, draft.Layout.FolderPanelIconSpacing, "DIP",
-                value => ChangeLayout(layout => layout with { FolderPanelIconSpacing = value })),
-            Range("面板与 Dock 的距离", 0, 24, draft.Layout.FolderPanelGap, "DIP",
-                value => ChangeLayout(layout => layout with { FolderPanelGap = value })));
+                value => ChangeLayout(layout => layout with { FolderPanelIconSpacing = value })));
+        AddSection(page, "展开位置",
+            Range("面板与 Dock 的距离", 0, DockLayout.MaximumFolderPanelGap, draft.Layout.FolderPanelGap, "DIP",
+                value => ChangeLayout(layout => layout with { FolderPanelGap = value })),
+            Check("给放大的 Dock 图标留出空间", draft.Layout.FolderPanelAvoidMagnifiedDock,
+                value => ChangeLayout(layout => layout with { FolderPanelAvoidMagnifiedDock = value })));
 
         void Change(Func<DockBehavior, DockBehavior> apply) => Stage(draft with { Behavior = apply(draft.Behavior) });
-        var openDelay = Range("悬停预览等待", 0, Math.Max(1200, draft.Behavior.FolderHoverDelayMs), draft.Behavior.FolderHoverDelayMs, "ms",
+        var openDelay = Range("悬停打开或切换的等待时间", 0, Math.Max(1200, draft.Behavior.FolderHoverDelayMs), draft.Behavior.FolderHoverDelayMs, "ms",
             value => Change(use => use with { FolderHoverDelayMs = (int)value }));
         var closeDelay = Range("移开后关闭等待", 0, Math.Max(5000, draft.Behavior.FolderLeaveDelayMs), draft.Behavior.FolderLeaveDelayMs, "ms",
             value => Change(use => use with { FolderLeaveDelayMs = (int)value }));
-        openDelay.IsEnabled = draft.Behavior.HoverFolderPreview;
+        void UpdateOpenDelay() => openDelay.IsEnabled = draft.Behavior.HoverFolderPreview || draft.Behavior.HoverSwitchHeldFolders;
+        UpdateOpenDelay();
         closeDelay.IsEnabled = draft.Behavior.AutoCloseHeldFoldersOnPointerLeave;
-        AddSection(page, "预览与收起",
+        AddSection(page, "悬停与关闭",
             Check("悬停预览顶层文件夹", draft.Behavior.HoverFolderPreview, value =>
             {
                 Change(use => use with { HoverFolderPreview = value });
-                openDelay.IsEnabled = draft.Behavior.HoverFolderPreview;
+                UpdateOpenDelay();
+            }),
+            Check("点击打开后可悬停切换文件夹", draft.Behavior.HoverSwitchHeldFolders, value =>
+            {
+                Change(use => use with { HoverSwitchHeldFolders = value });
+                UpdateOpenDelay();
             }),
             openDelay,
             Check("指针移开后关闭点击打开的面板", draft.Behavior.AutoCloseHeldFoldersOnPointerLeave, value =>
@@ -605,9 +630,8 @@ internal sealed partial class DockSettingsSurface
         return page;
     }
 
-    private StackPanel HotkeyField(string label, DockHotkey? keys, Action<DockHotkey?> changed)
+    private StackPanel HotkeyField(string label, DockHotkey? keys, Func<DockHotkey?, bool> changed)
     {
-        int revision = pageRevision;
         var stack = Column();
         var title = Text(label);
         title.Margin = new Thickness(0, 9, 0, 0);
@@ -615,30 +639,34 @@ internal sealed partial class DockSettingsSurface
         var row = new DockPanel();
         var box = Input(label, HotkeyText.Format(keys));
         box.Margin = new Thickness(0, 4, 8, 7);
-        var clear = ActionButton("清除", () => { box.Text = ""; changed(null); });
+        const string example = "例 Ctrl+Alt+F8。仅保存后注册。";
+        var hint = Text(example, 12, muted: true);
+        var clear = ActionButton("清除", () =>
+        {
+            box.Text = "";
+            ApplyPendingTextEdits();
+            hint.Text = example;
+        });
         clear.MinHeight = 32;
         clear.VerticalAlignment = VerticalAlignment.Center;
         clear.Margin = new Thickness(0, 4, 0, 7);
         DockPanel.SetDock(clear, System.Windows.Controls.Dock.Right);
         row.Children.Add(clear);
         row.Children.Add(box);
-        var hint = Text("例 Ctrl+Alt+F8。仅保存后注册。", 12, muted: true);
-        box.LostKeyboardFocus += (_, _) =>
+        TrackTextEdit(box, () =>
         {
-            if (revision != pageRevision) return;
-            if (HotkeyText.TryParse(box.Text, out DockHotkey? value))
+            if (!HotkeyText.TryParse(box.Text, out DockHotkey? value))
             {
-                changed(value);
-                keys = value;
-                hint.Text = "例 Ctrl+Alt+F8。仅保存后注册。";
-            }
-            else
-            {
-                box.Text = HotkeyText.Format(keys);
                 hint.Text = "无法识别所填组合。请换键或清除。";
                 ShowStatus(hint.Text);
+                return false;
             }
-        };
+            if (!changed(value))
+                return false;
+            box.Text = HotkeyText.Format(value);
+            hint.Text = example;
+            return true;
+        });
         stack.Children.Add(row);
         stack.Children.Add(hint);
         return stack;
@@ -768,15 +796,15 @@ internal sealed partial class DockSettingsSurface
     private int IndexOf(Guid id) => Array.FindIndex(draft.Items.ToArray(), item => item.Id == id);
     private DockItem Find(Guid id) => draft.Items.First(item => item.Id == id);
 
-    private void ChangeItem(Guid id, Func<DockItem, DockItem> apply)
+    private bool ChangeItem(Guid id, Func<DockItem, DockItem> apply)
     {
         int index = IndexOf(id);
-        if (index >= 0)
-        {
-            DockItem previous = draft.Items[index];
-            DockItem updated = apply(previous);
-            if (updated != previous) Stage(draft with { Items = draft.Items.SetItem(index, updated) });
-        }
+        if (index < 0)
+            return false;
+
+        DockItem previous = draft.Items[index];
+        DockItem updated = apply(previous);
+        return updated == previous || Stage(draft with { Items = draft.Items.SetItem(index, updated) });
     }
 
     private void MutateItems(System.Collections.Immutable.ImmutableArray<DockItem> items)

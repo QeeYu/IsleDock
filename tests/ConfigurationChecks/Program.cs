@@ -125,6 +125,7 @@ static async Task CheckApplicationAsync(string appPath, string root)
 {
     var profile = Path.Combine(root, "application");
     var start = new ProcessStartInfo(appPath) { UseShellExecute = false };
+    start.ArgumentList.Add("--isolated-profile");
     start.ArgumentList.Add("--settings");
     start.Environment["QINGZHOU_DOCK_PROFILE_DIRECTORY"] = profile;
     using var first = Process.Start(start)!;

@@ -104,14 +104,22 @@ internal static class Program
         var session = new ConfigurationSession(store, Wait(store.LoadAsync()));
         var startup = new MemoryStartup();
         using var runtime = new WindowsSettingsRuntime(session, isolated: true, _ => { }, _ => { }, startup);
-        using var surface = modules.CreateSettings!(new SettingsSurfaceContext(session, modules.Icons, _ => { }, runtime));
+        var confirmations = new List<string>();
+        bool acceptConfirmation = false;
+        using ISettingsSurface surface = new DockSettingsSurface(new SettingsSurfaceContext(session, modules.Icons, _ => { }, runtime), message =>
+        {
+            confirmations.Add(message);
+            return acceptConfirmation;
+        });
         var window = (Window)surface;
         surface.Show();
         Pump(60);
         var navigation = (ListBox)window.FindName("Navigation")!;
-        Check(navigation.Items.OfType<ListBoxItem>().Select(AutomationProperties.GetName).SequenceEqual(
-            ["Dock 外观", "位置与显示", "文件夹面板", "操作与快捷键", "固定项目", "启动与备份"]) &&
-            AutomationProperties.GetName((ListBoxItem)navigation.SelectedItem) == "Dock 外观", "navigation opens appearance and groups related settings");
+        var navigationRows = navigation.Items.OfType<ListBoxItem>().ToArray();
+        Check(navigationRows.Where(row => row.IsEnabled).Select(AutomationProperties.GetName).SequenceEqual(
+            ["外观", "位置与显示", "固定项目", "文件夹面板", "操作与快捷键", "启动与备份"]) &&
+            navigationRows.Where(row => !row.IsEnabled).Select(row => ((TextBlock)row.Content).Text).SequenceEqual(["Dock", "操作", "系统"]) &&
+            AutomationProperties.GetName((ListBoxItem)navigation.SelectedItem) == "外观", "navigation opens appearance and groups related settings");
         WaitUntil(() => Children(window).OfType<Image>().Count(image => image.Source is not null) >= 4);
         Capture(window, Path.Combine(run, "01-dock-light.png"));
         Go(window, "固定项目");
@@ -120,7 +128,7 @@ internal static class Program
         Check(session.Effective.Items.Select(item => item.Kind).SequenceEqual([DockItemKind.Folder, DockItemKind.Document]), "manual files and folder enter draft in order");
         WaitUntil(() => Children(window).OfType<Image>().Any(image => image.Source is not null));
         Capture(window, Path.Combine(run, "02-items-light.png"));
-        Go(window, "Dock 外观");
+        Go(window, "外观");
         ComboAt(window, "主题").SelectedIndex = 2;
         surface.ShowItem(session.Effective.Items[0].Id);
         Pump(55);
@@ -134,7 +142,7 @@ internal static class Program
             "ShowItem can switch items while the fixed-items page is open");
         WaitUntil(() => Children(window).OfType<Image>().Any(image => image.Source is not null));
         Capture(window, Path.Combine(run, "02-items-dark.png"));
-        Go(window, "Dock 外观");
+        Go(window, "外观");
         ComboAt(window, "主题").SelectedIndex = 0;
         Go(window, "固定项目");
         Click(window, "上移");
@@ -143,10 +151,24 @@ internal static class Program
         Check(File.Exists(document) && session.Effective.Items.Length == 1, "unpin leaves the source untouched");
         Click(window, "保存设置");
         WaitUntil(() => session.Committed.Items.Length == 1 && !Busy(window));
+        var name = Find<TextBox>(window, box => AutomationProperties.GetName(box) == "显示名称");
+        name.Text = "只修改名称";
+        Check(Button(window, "保存设置")?.IsEnabled == true && session.Effective.Items[0].DisplayName != name.Text,
+            "editing only a text field enables save before focus changes");
+        Click(window, "保存设置");
+        WaitUntil(() => session.Committed.Items[0].DisplayName == "只修改名称" && !Busy(window));
+        Check(Wait(store.LoadAsync()).Configuration.Items[0].DisplayName == "只修改名称",
+            "saving commits the text field without a prior focus change");
+        name = Find<TextBox>(window, box => AutomationProperties.GetName(box) == "显示名称");
+        name.Text = "仍未保存的名称";
+        Check(!((DockSettingsSurface)surface).TryCloseForExit() && name.Text == "仍未保存的名称" &&
+            session.Effective.Items[0].DisplayName == name.Text && confirmations[^1].Contains("未保存"),
+            "exiting applies pending text to the draft and keeps it on cancellation");
+        Click(window, "撤销更改");
         Check(Wait(new ConfigurationStore(Path.GetDirectoryName(store.ConfigurationPath)!).LoadAsync()).Configuration.Items[0].Source.Path == folder,
             "manual save reopens with the same source");
 
-        Go(window, "Dock 外观");
+        Go(window, "外观");
         _ = Find<Border>(window, border => AutomationProperties.GetName(border) == "Dock 外观预览");
         Check(Children(window).OfType<Border>().All(border => AutomationProperties.GetName(border) != "文件夹面板外观预览"),
             "the appearance page shows only the Dock preview");
@@ -178,7 +200,7 @@ internal static class Program
         Check(sampleTiles.Length == 3 && sampleTiles.All(tile => tile.Width > initialTileWidth && tile.Margin.Left > initialTileGap),
             "the folder samples update size and spacing in place");
         Capture(window, Path.Combine(run, "03-folder-dark.png"));
-        Go(window, "Dock 外观");
+        Go(window, "外观");
         Check(session.Effective.Layout is { Theme: DockTheme.Dark, IconSize: 61, IconSpacing: 16, EdgeOffset: 0,
                 FolderPanelIconSize: 58, FolderPanelIconSpacing: 13, FolderPanelGap: 2, BackgroundOpacity: 0, Magnification: 1.6 },
             "appearance stages dark theme, both sizes, spacing, and zero opacity");
@@ -246,11 +268,19 @@ internal static class Program
         Check(runtime.ReadStartup().Enabled == true && new StartupRegistration(isolated: true).Read().Enabled is null,
             "startup reports actual backend state and protects an isolated profile");
 
-        Go(window, "Dock 外观");
+        Go(window, "外观");
         SliderAt(window, "悬停放大").Value = 172;
         Click(window, "保存设置");
         WaitUntil(() => session.Committed.Layout.Magnification == 1.72 && !Busy(window));
+        SliderAt(window, "悬停放大").Value = 177;
+        window.Close();
+        Check(window.IsVisible && session.Effective.Layout.Magnification == 1.77 && confirmations[^1].Contains("未保存"),
+            "canceling settings close keeps the window and draft");
         Go(window, "启动与备份");
+        Click(window, "恢复上一份备份");
+        Check(session.Committed.Layout.Magnification == 1.72 && session.Effective.Layout.Magnification == 1.77 &&
+            confirmations[^1].Contains("未保存"), "canceling backup restore leaves saved settings and the draft intact");
+        acceptConfirmation = true;
         Click(window, "恢复上一份备份");
         WaitUntil(() => session.Committed.Layout.Magnification == 1.6 && !Busy(window));
         Check(Status(window).Contains("已恢复") && Wait(store.LoadAsync()).Configuration.Layout.Magnification == 1.6,
@@ -258,8 +288,9 @@ internal static class Program
 
         window.Width = window.MinWidth;
         window.Height = window.MinHeight;
-        Go(window, "Dock 外观");
+        Go(window, "外观");
         Capture(window, Path.Combine(run, "06-dock-compact.png"));
+        Check(((DockSettingsSurface)surface).TryCloseForExit() && !window.IsVisible, "clean settings allow the app to exit");
     }
 
     private static void CheckAppearanceDefaults(string run)

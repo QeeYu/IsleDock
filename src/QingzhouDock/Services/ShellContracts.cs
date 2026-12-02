@@ -24,7 +24,10 @@ public interface IShellLaunchService
     Task<LaunchResult> LaunchAsync(LaunchRequest request, CancellationToken cancellationToken = default);
 }
 
-public sealed record DirectoryRequest(ShellSourceIdentity Directory, long Generation, int BatchSize = 64);
+public sealed record DirectoryRequest(ShellSourceIdentity Directory, long Generation, int BatchSize = 64)
+{
+    internal bool BypassCache { get; init; }
+}
 
 public sealed record DirectoryEntry(
     ShellSourceIdentity Source, string DisplayName, DockItemKind Kind, DockLaunchTarget Launch);

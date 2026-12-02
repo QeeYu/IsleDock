@@ -10,13 +10,14 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using QingzhouDock.FolderPanel;
 using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
 
 namespace QingzhouDock.Dock;
 
 internal sealed record DockMenuItem(string Title, Action? Click = null, bool Enabled = true,
-    IReadOnlyList<DockMenuItem>? Children = null, bool Checked = false);
+    IReadOnlyList<DockMenuItem>? Children = null, bool Checked = false, string? Icon = null);
 
 // This independent window owns focus only while the menu is in use. A WPF
 // ContextMenu would put the Explorer-hosted Dock into mouse capture and menu mode.
@@ -108,12 +109,17 @@ internal sealed class DockMenuWindow : Window
 
         // A click on the desktop, taskbar, or another Dock slot may leave the menu active.
         // The hook queues work only. Window bounds are checked after it returns.
-        outsideClick = new WindowsMouseDownWatch(p => Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        void DismissAt(ScreenPixelPoint p)
         {
-            if (IsOpen && !ContainsPoint(handle, p) &&
-                !(submenu.Child is { } child && PresentationSource.FromVisual(child) is HwndSource popup && ContainsPoint(popup.Handle, p)))
+            if (!IsOpen)
+                return;
+            var target = PanelNative.HitWindow(p);
+            if (!PanelNative.IsInputFor(target, handle) &&
+                !(submenu.Child is { } child && PresentationSource.FromVisual(child) is HwndSource popup &&
+                    PanelNative.IsInputFor(target, popup.Handle)))
                 Dismiss();
-        }));
+        }
+        outsideClick = new WindowsMouseDownWatch(p => Dispatcher.BeginInvoke(DispatcherPriority.Input, () => DismissAt(p)));
         if (!IsActive)
             _ = Activate();
     }
@@ -159,6 +165,9 @@ internal sealed class DockMenuWindow : Window
         label.Children.Add(title);
         if (item.Checked)
             label.Children.Add(new TextBlock { Text = "✓", VerticalAlignment = VerticalAlignment.Center });
+        else if (item.Icon is { } icon)
+            label.Children.Add(new TextBlock { Text = icon, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
         if (item.Children is not null)
         {
             var chevron = new TextBlock { Text = "›", HorizontalAlignment = HorizontalAlignment.Right,
@@ -271,9 +280,6 @@ internal sealed class DockMenuWindow : Window
         }
     }
 
-    private static bool ContainsPoint(nint handle, ScreenPixelPoint point) => GetWindowRect(handle, out var rect) &&
-        point.X >= rect.Left && point.X < rect.Right && point.Y >= rect.Top && point.Y < rect.Bottom;
-
     private void Dismiss()
     {
         if (IsOpen)
@@ -290,9 +296,4 @@ internal sealed class DockMenuWindow : Window
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool SetWindowPos(nint window, nint insertAfter, int x, int y, int width, int height, uint flags);
 
-    [DllImport("user32.dll", ExactSpelling = true)]
-    private static extern bool GetWindowRect(nint window, out NativeRect bounds);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct NativeRect(int Left, int Top, int Right, int Bottom);
 }

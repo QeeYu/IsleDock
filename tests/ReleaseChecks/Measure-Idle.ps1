@@ -40,6 +40,7 @@ $profile = [IO.Path]::GetFullPath((Join-Path $tempRoot ('QingzhouDock-Idle-' + [
 $start = [Diagnostics.ProcessStartInfo]::new($appPath)
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
+[void]$start.ArgumentList.Add('--isolated-profile')
 $start.Environment['QINGZHOU_DOCK_PROFILE_DIRECTORY'] = $profile
 $process = [Diagnostics.Process]::Start($start)
 $gpuClass = 'Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine'

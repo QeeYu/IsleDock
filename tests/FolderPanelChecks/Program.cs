@@ -146,7 +146,11 @@ internal static class Program
             await VerifyPendingClickAsync(context, fixture, anchor, attachToDesktop: false);
             await VerifyInPlaceSwitchAsync(context, fixture, anchor);
             await VerifyStableSlotsAsync(context, fixture, anchor);
-            await VerifyOpeningAnimationAsync(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, 1);
+            generation = await VerifyOpeningAnimationAsync(configuration, panel, Fixture(fixture, "opening", 1, ".txt"), anchor, 1);
+            var gap = Request(Fixture(fixture, "adjust-gap", 2, ".txt"), FolderOpenMode.Grid, anchor, ++generation);
+            panel.Open(gap);
+            await UntilAsync(() => panel.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 2 });
+            await VerifyDockGapAsync(configuration, panel, gap, scale);
             return;
         }
 
@@ -546,10 +550,11 @@ internal static class Program
         var original = panel.Bounds!.Value;
         var before = panel.Observe();
         var edit = configuration.BeginEdit();
-        var layout = edit.Configuration.Layout with { FolderPanelGap = 20 };
+        const int configuredGap = 80;
+        var layout = edit.Configuration.Layout with { FolderPanelGap = configuredGap };
         Require(configuration.Preview(edit, edit.Configuration with { Layout = layout }) == SettingsChangeStatus.Applied,
             "folder gap preview applies");
-        await UntilAsync(() => panel.Bounds?.Bottom == request.Anchor.Bounds.Top - (int)Math.Round(20 * scale));
+        await UntilAsync(() => panel.Bounds?.Bottom == request.Anchor.Bounds.Top - (int)Math.Round(configuredGap * scale));
         Require(panel.Observe().Selection == before.Selection && panel.Observe().ScrollAnchor == before.ScrollAnchor,
             "changing only the panel gap preserves selection and scroll position");
         Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "folder gap preview is reversible");
@@ -1235,9 +1240,21 @@ internal static class Program
         else Console.WriteLine("Clipboard checks skipped because Windows already has clipboard contents.");
 
         await panel.OpenMenuAsync(entry, menuPoint);
-        await panel.RunFileCommandAsync(FolderFileCommand.Recycle);
-        await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed && panel.Observe().Count == 0);
+        var originalBounds = panel.Bounds!.Value;
+        var changedFrame = false;
+        void RecordFrame(object? sender, EventArgs args) => changedFrame |= !window.IsVisible || window.IsOpeningAnimated ||
+            !PanelNative.IsAtBounds(window.Handle, originalBounds);
+        await UntilAsync(() => !window.IsOpeningAnimated);
+        CompositionTarget.Rendering += RecordFrame;
+        try
+        {
+            await panel.RunFileCommandAsync(FolderFileCommand.Recycle);
+            await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed && panel.Observe().Count == 0);
+        }
+        finally { CompositionTarget.Rendering -= RecordFrame; }
         Require(!File.Exists(shortcut) && File.Exists(target), "Recycle removes only the source shortcut and refreshes the panel");
+        Require(!changedFrame && window.IsVisible && panel.Bounds == originalBounds && window.EmptyMessage == "此文件夹为空",
+            "deleting the final entry keeps the visible HWND and bounds while committing the empty state");
         Console.WriteLine("Real Shell Recycle and source refresh: PASS.");
     }
 

@@ -23,7 +23,10 @@ internal sealed partial class DockSettingsSurface
 
     private async Task RestoreAsync()
     {
-        if (busy) return;
+        if (busy || confirmationOpen || !Confirm(HasUnsavedChanges
+            ? "恢复上一份备份会放弃未保存的更改。仍要恢复吗？"
+            : "要恢复上一份备份吗？当前保存的设置将成为下一份备份。"))
+            return;
         SetBusy(true, "正在恢复备份…");
         SettingsChangeStatus result = await context.Configuration.RestoreBackupAsync(edit);
         SetBusy(false, null);

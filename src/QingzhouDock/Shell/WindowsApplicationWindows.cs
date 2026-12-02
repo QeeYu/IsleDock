@@ -11,7 +11,11 @@ internal sealed class WindowsApplicationWindows
     private const int AppWindow = 0x00040000;
     private const int NoActivate = 0x08000000;
     private const int Caption = 0x00C00000;
+    private const int ChildWindow = 0x40000000;
     private const uint RootOwner = 3;
+    private const uint Owner = 4;
+    private const int Cloaked = 14;
+    private const int Show = 5;
     private const int Minimize = 6;
     private const int Restore = 9;
     private readonly Dictionary<string, Window> lastWindows = new(StringComparer.OrdinalIgnoreCase);
@@ -77,24 +81,32 @@ internal sealed class WindowsApplicationWindows
         var processes = new Dictionary<uint, WindowsApplicationProcesses.Details>();
         var buffer = new StringBuilder(32768);
         var foreground = GetForegroundWindow();
-        var active = Match(foreground) ?? Match(GetAncestor(foreground, RootOwner));
+        var active = MatchVisible(foreground) ?? MatchVisible(GetAncestor(foreground, RootOwner));
         if (active is { } current && GetForegroundWindow() == foreground && !IsIconic(current.Handle))
         {
             Remember(sourceId, current);
             return ShowWindowAsync(current.Handle, Minimize);
         }
 
-        // A cached HWND is only preferred after checking its process again.
-        Window? selected = null;
-        if (lastWindows.TryGetValue(sourceId, out var last) && Match(last.Handle) == last)
-            selected = last;
+        Window? remembered = lastWindows.TryGetValue(sourceId, out var last) &&
+            Match(last.Handle, IsWindowVisible(last.Handle), remembered: true) == last ? last : null;
+        Window? selected = remembered is { } previous && IsWindowVisible(previous.Handle) ? previous : null;
         if (selected is null)
         {
             Window? minimized = null;
+            Window? hidden = null;
+            bool multipleHidden = false;
             _ = EnumWindows((handle, _) =>
             {
-                if (Match(handle) is not { } candidate)
+                bool visible = IsWindowVisible(handle);
+                if (Match(handle, visible) is not { } candidate)
                     return true;
+                if (!visible)
+                {
+                    multipleHidden |= hidden is not null;
+                    hidden ??= candidate;
+                    return true;
+                }
                 if (IsIconic(handle))
                 {
                     minimized ??= candidate;
@@ -104,18 +116,23 @@ internal sealed class WindowsApplicationWindows
                 selected = candidate;
                 return false;
             }, 0);
-            selected ??= minimized;
+            selected ??= minimized ?? remembered ?? (multipleHidden ? null : hidden);
         }
 
-        if (selected is not { } window || Match(window.Handle) != window)
+        if (selected is not { } window)
+            return false;
+        var destination = window.Handle;
+        bool destinationVisible = IsWindowVisible(destination);
+        if (Match(destination, destinationVisible, remembered: window == remembered) != window)
             return false;
 
         Remember(sourceId, window);
-        var destination = window.Handle;
         if (IsIconic(destination))
             _ = ShowWindowAsync(destination, Restore);
+        else if (!destinationVisible)
+            _ = ShowWindowAsync(destination, Show);
         else if (GetLastActivePopup(destination) is var popup && popup != destination &&
-            ProcessId(popup) == window.ProcessId && IsVisibleOnCurrentDesktop(popup) &&
+            ProcessId(popup) == window.ProcessId && IsWindowVisible(popup) && IsOnCurrentDesktop(popup) &&
             (GetWindowLongPtr(popup, ExtendedStyleIndex) & NoActivate) == 0)
             destination = popup;
 
@@ -127,15 +144,27 @@ internal sealed class WindowsApplicationWindows
 
         return true;
 
-        Window? Match(nint handle)
+        Window? MatchVisible(nint handle) => IsWindowVisible(handle) ? Match(handle, visible: true) : null;
+
+        Window? Match(nint handle, bool visible, bool remembered = false)
         {
-            if (!IsVisibleOnCurrentDesktop(handle))
+            if (!IsOnCurrentDesktop(handle))
                 return null;
 
             nint styles = GetWindowLongPtr(handle, ExtendedStyleIndex);
-            if ((styles & (ToolWindow | NoActivate)) != 0 ||
-                ((styles & AppWindow) == 0 && (GetWindow(handle, 4) != 0 ||
-                    (GetWindowTextLengthW(handle) == 0 && (GetWindowLongPtr(handle, StyleIndex) & Caption) != Caption))))
+            nint style = GetWindowLongPtr(handle, StyleIndex);
+            if ((styles & (ToolWindow | NoActivate)) != 0 || (style & ChildWindow) != 0)
+                return null;
+
+            bool appWindow = (styles & AppWindow) != 0;
+            bool caption = (style & Caption) == Caption;
+            if (visible && !appWindow && (GetWindow(handle, Owner) != 0 ||
+                (GetWindowTextLengthW(handle) == 0 && !caption)))
+                return null;
+
+            // Unfamiliar hidden windows need stronger evidence that they represent the application's UI.
+            if (!visible && !remembered && ((!appWindow && !caption) || GetWindow(handle, Owner) != 0 ||
+                GetWindowTextLengthW(handle) == 0))
                 return null;
 
             uint process = ProcessId(handle);
@@ -202,8 +231,8 @@ internal sealed class WindowsApplicationWindows
         lastWindows[sourceId] = window;
     }
 
-    private static bool IsVisibleOnCurrentDesktop(nint window) => window != 0 && IsWindowVisible(window) &&
-        (DwmGetWindowAttribute(window, 14, out uint cloaked, sizeof(uint)) != 0 || cloaked == 0);
+    private static bool IsOnCurrentDesktop(nint window) => window != 0 &&
+        (DwmGetWindowAttribute(window, Cloaked, out uint cloaked, sizeof(uint)) != 0 || cloaked == 0);
 
     private static uint ProcessId(nint window)
     {

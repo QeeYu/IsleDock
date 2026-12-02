@@ -1,8 +1,7 @@
 using System.Diagnostics;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using QingzhouDock.Configuration;
+using QingzhouDock.Dock;
 using QingzhouDock.FolderPanel;
 using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
@@ -17,7 +16,7 @@ public partial class App : Application
     private SingleInstance? instance;
     private Forms.NotifyIcon? tray;
     private System.Drawing.Icon? trayIcon;
-    private ContextMenu? trayMenu;
+    private DockMenuWindow? trayMenu;
     private IDockSurface? dock;
     private IFolderPanel? folderPanel;
     private ISettingsSurface? settings;
@@ -32,10 +31,12 @@ public partial class App : Application
         try
         {
             var profile = Environment.GetEnvironmentVariable("QINGZHOU_DOCK_PROFILE_DIRECTORY");
-            var profileDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(
-                string.IsNullOrWhiteSpace(profile) ? ConfigurationStore.DefaultDirectory : profile));
-
-            instance = new SingleInstance(profileDirectory);
+            var defaultProfile = Path.TrimEndingDirectorySeparator(Path.GetFullPath(ConfigurationStore.DefaultDirectory));
+            var hasProfileOverride = !string.IsNullOrWhiteSpace(profile);
+            var profileDirectory = hasProfileOverride ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(profile!)) : defaultProfile;
+            var isolated = hasProfileOverride && e.Args.Contains("--isolated-profile", StringComparer.OrdinalIgnoreCase) &&
+                !StringComparer.OrdinalIgnoreCase.Equals(profileDirectory, defaultProfile);
+            instance = new SingleInstance(profileDirectory, defaultProfile, isolated);
             if (!instance.TryAcquire())
             {
                 instance.NotifyPrimary();
@@ -128,17 +129,6 @@ public partial class App : Application
 
     private void BuildTray()
     {
-        trayMenu = new ContextMenu
-        {
-            Placement = PlacementMode.MousePoint,
-            StaysOpen = false,
-            FontFamily = new System.Windows.Media.FontFamily("Segoe UI Variable, Microsoft YaHei UI, Segoe UI"),
-            MinWidth = 172
-        };
-        AddTrayItem("TrayShow", "\uE80F", LocateDock);
-        AddTrayItem("TraySettings", "\uE713", ShowSettings);
-        trayMenu.Items.Add(new Separator());
-        AddTrayItem("TrayExit", "\uE8BB", () => Dispatcher.BeginInvoke(() => Shutdown()));
         using (var stream = GetResourceStream(new Uri("Resources/QingzhouDock.ico", UriKind.Relative)).Stream)
         using (var source = new System.Drawing.Icon(stream, 32, 32))
             trayIcon = (System.Drawing.Icon)source.Clone();
@@ -150,36 +140,51 @@ public partial class App : Application
         };
         tray.MouseClick += (_, args) =>
         {
-            if (args.Button == Forms.MouseButtons.Right)
-                Dispatcher.BeginInvoke(() => { if (trayMenu is not null) trayMenu.IsOpen = true; });
+            if (args.Button == Forms.MouseButtons.Right && PanelNative.CursorPosition() is { } cursor)
+                Dispatcher.BeginInvoke(() => ShowTrayMenu(cursor));
         };
-        tray.DoubleClick += (_, _) => LocateDock();
+        tray.MouseDoubleClick += (_, args) =>
+        {
+            if (args.Button == Forms.MouseButtons.Left)
+                LocateDock();
+        };
     }
 
-    private void AddTrayItem(string label, string icon, Action invoke)
+    private void ShowTrayMenu(ScreenPixelPoint cursor)
     {
-        var item = new MenuItem
-        {
-            Header = String(label),
-            MinHeight = 32,
-            Icon = new TextBlock
-            {
-                FontFamily = new System.Windows.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
-                Text = icon
-            }
-        };
-        item.Click += (_, _) => invoke();
-        trayMenu?.Items.Add(item);
+        if (configuration is null)
+            return;
+        trayMenu?.Close();
+        var effective = configuration.Effective;
+        var dark = effective.Layout.Theme == DockTheme.Dark || effective.Layout.Theme == DockTheme.System && DockWindow.SystemPrefersDark();
+        var menu = new DockMenuWindow([
+            new(String("TraySettings"), ShowSettings, Icon: "\uE713"),
+            new(String("TrayShow"), LocateDock, Icon: "\uE80F"),
+            null,
+            new(String("TrayExit"), () => Dispatcher.BeginInvoke(RequestExit), Icon: "\uE8BB")],
+            new System.Windows.Media.FontFamily("Segoe UI Variable, Microsoft YaHei UI, Segoe UI"), 13,
+            dark, effective.Behavior.ReduceMotion);
+        trayMenu = menu;
+        menu.Closed += (_, _) => { if (ReferenceEquals(trayMenu, menu)) trayMenu = null; };
+        var (area, scale) = PanelNative.GetMonitor(new(Guid.Empty,
+            new(cursor.X, cursor.Y, cursor.X + 1, cursor.Y + 1), DockEdge.Bottom), 0);
+        menu.ShowAt(cursor, area, (uint)Math.Round(scale * 96));
     }
 
     private void ShowDock() => dock?.Show();
+
+    private void RequestExit()
+    {
+        if (settings?.TryCloseForExit() != false)
+            Shutdown();
+    }
 
     private void LocateDock()
     {
         ShowDock();
         if (dock?.CurrentBounds is not { } placement || configuration is null)
         {
-            Notify("桌面栏当前无法显示。请退出全屏，再试一次。");
+            Notify("桌面栏暂时无法显示。回到桌面后可重试。");
             return;
         }
 
@@ -232,7 +237,7 @@ public partial class App : Application
     {
         tray?.Dispose();
         trayIcon?.Dispose();
-        if (trayMenu is not null) trayMenu.IsOpen = false;
+        trayMenu?.Close();
         settings?.Dispose();
         settingsRuntime?.Dispose();
         dock?.Dispose();

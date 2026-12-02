@@ -133,7 +133,9 @@ internal sealed partial class DockWindow : Window, IDockSurface
         if (visible.Right <= visible.Left || visible.Bottom <= visible.Top)
             return false;
 
-        var plate = ScreenBounds(Backplate);
+        // Reserve the drawable lift band at rest so the panel never has to track a moving icon.
+        var plate = effective.Layout.FolderPanelAvoidMagnifiedDock && MotionEnabled && MotionMagnification > 1
+            ? ScreenBounds(this) : ScreenBounds(Backplate);
         visible = effective.Layout.Edge switch
         {
             DockEdge.Top => visible with { Bottom = plate.Bottom },
@@ -433,6 +435,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
             Resources["DockForeground"] = SystemColors.WindowTextBrush;
             Resources["DockBorder"] = SystemColors.WindowTextBrush;
             Resources["DockFocus"] = SystemColors.HighlightBrush;
+            Resources["DockBadgeGlyph"] = SystemColors.WindowBrush;
             EdgeSensor.Background = SystemColors.WindowTextBrush;
             return;
         }
@@ -445,6 +448,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
         Resources["DockForeground"] = Brush(dark ? 0xFFFFFF : 0x1B1B1B);
         Resources["DockBorder"] = Brush(dark ? 0x484848 : 0xD6D6D6, opacity);
         Resources["DockFocus"] = SystemColors.AccentColorBrush;
+        Resources["DockBadgeGlyph"] = Brush(dark ? 0x1B1B1B : 0xFFFFFF);
         EdgeSensor.Background = new SolidColorBrush(Color.FromArgb(24, 174, 181, 192));
     }
 
@@ -455,7 +459,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
         return brush;
     }
 
-    private static bool SystemPrefersDark()
+    internal static bool SystemPrefersDark()
     {
         const string personalization = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
         try

@@ -2,9 +2,9 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=System.Runtime">
     <sys:String x:Key="AppName">轻舟 Dock</sys:String>
-    <sys:String x:Key="TraySettings">设置</sys:String>
-    <sys:String x:Key="TrayShow">显示并定位桌面栏</sys:String>
-    <sys:String x:Key="TrayExit">退出</sys:String>
+    <sys:String x:Key="TraySettings">打开设置</sys:String>
+    <sys:String x:Key="TrayShow">定位 Dock</sys:String>
+    <sys:String x:Key="TrayExit">退出轻舟 Dock</sys:String>
     <sys:String x:Key="DockEmpty">还没有固定项目</sys:String>
     <sys:String x:Key="SettingsTitle">轻舟 Dock 设置</sys:String>
     <sys:String x:Key="SettingsBaseline">配置保存在当前 Windows 用户的本地应用数据目录。</sys:String>

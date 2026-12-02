@@ -18,7 +18,7 @@ public static class ConfigurationValidation
             double.IsFinite(layout.BackgroundOpacity) && layout.BackgroundOpacity is >= 0 and <= 1 &&
             double.IsFinite(layout.FolderPanelIconSize) && layout.FolderPanelIconSize is >= 12 and <= 96 &&
             layout.FolderPanelIconSpacing is >= 0 and <= 24 && layout.AnchorFraction is >= 0 and <= 1 &&
-            layout.EdgeOffset is >= 0 and <= 200 && layout.FolderPanelGap is >= 0 and <= 24 &&
+            layout.EdgeOffset is >= 0 and <= 200 && layout.FolderPanelGap is >= 0 and <= DockLayout.MaximumFolderPanelGap &&
             layout.FolderPanelWidthPercent is >= DockLayout.MinimumFolderPanelWidth and <= DockLayout.MaximumFolderPanelWidth &&
             layout.FolderPanelMaxHeightPercent is >= DockLayout.MinimumFolderPanelHeight and <= DockLayout.MaximumFolderPanelHeight &&
             Enum.IsDefined(behavior.NewWindowGesture) &&

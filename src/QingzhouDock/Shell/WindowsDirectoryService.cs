@@ -145,7 +145,7 @@ public sealed class WindowsDirectoryService : IDirectoryService, IDisposable
                 return;
 
             var batchSize = Math.Clamp(request.BatchSize, 1, 512);
-            if (read?.Cached is { } cached)
+            if (!request.BypassCache && read?.Cached is { } cached)
             {
                 for (var offset = 0; offset < cached.Items.Length; offset += batchSize)
                 {

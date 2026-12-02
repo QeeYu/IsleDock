@@ -98,6 +98,22 @@ internal static class Program
             Click(tempTile);
             Check(panel.Request is null, "second click closes held root");
 
+            var hoverFolder = typeof(DockWindow).GetMethod("OpenHoveredFolder", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            ShowFolder(window, tool, DockFolderActivity.Held, explicitClick: true);
+            var heldGeneration = panel.Request!.Generation;
+            hoverFolder.Invoke(window, [temp]);
+            Check(panel.Request is { Activity: DockFolderActivity.Held, ExplicitClick: true } hovered && hovered.Item == temp &&
+                hovered.Generation > heldGeneration, "hover switches the held folder and preserves its click-open state");
+            var hoverEdit = session.BeginEdit();
+            var hoverConfig = session.Effective;
+            session.Preview(hoverEdit, hoverConfig with { Behavior = hoverConfig.Behavior with { HoverSwitchHeldFolders = false } });
+            hoverFolder.Invoke(window, [tool]);
+            Check(panel.Request?.Item == temp, "the held hover setting can keep the clicked folder fixed");
+            session.CancelPreview(hoverEdit);
+            ShowFolder(window, temp, DockFolderActivity.Preview);
+            Click(tempTile);
+            Click(tempTile);
+
             // Enter through the same production path as the completed hover timer without injecting mouse input.
             PreviewFolder(window, tool);
             Check(panel.Request is { Activity: DockFolderActivity.Preview, ExplicitClick: false }, "preview never requests click focus");
@@ -206,6 +222,8 @@ internal static class Program
             var window = AppDockWindow(app);
             var tile = Tile(window, folder.DisplayName);
             var marker = (Border)window.FindName("DropMarker");
+            var badge = (Border)window.FindName("DropBadge");
+            var badgeGlyph = (TextBlock)window.FindName("DropBadgeGlyph");
             var constructor = typeof(DragEventArgs).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
                 [typeof(IDataObject), typeof(DragDropKeyStates), typeof(DragDropEffects), typeof(DependencyObject), typeof(Point)], null)!;
 
@@ -231,18 +249,19 @@ internal static class Program
             {
                 var copy = new DataObject(nativeCopy);
                 Check(Raise(DragDrop.PreviewDragOverEvent, copy, DragDropKeyStates.ControlKey | DragDropKeyStates.LeftMouseButton) == DragDropEffects.Copy &&
-                    marker.IsVisible && marker.BorderThickness.Left == 2, "Ctrl shows copy feedback and highlights the destination tile");
+                    badge.IsVisible && badgeGlyph.Text == "\uE710" && !marker.IsVisible, "Ctrl shows a copy badge with no surrounding frame");
                 Raise(DragDrop.PreviewDropEvent, copy, DragDropKeyStates.ControlKey);
                 var copiedTo = Path.Combine(destination, "copy.txt");
                 Check(WaitFor(() => File.Exists(copiedTo)) && File.Exists(copied) && File.ReadAllText(copiedTo) == "copy contents",
                     "Windows copies a native Shell drop and preserves the original");
             }
             finally { Marshal.ReleaseComObject(nativeCopy); }
-            Check(!marker.IsVisible, "the drag highlight clears after dropping");
+            Check(!badge.IsVisible, "the drag badge clears after dropping");
 
             Check(Raise(DragDrop.PreviewDragOverEvent, move, DragDropKeyStates.LeftMouseButton) == DragDropEffects.Move,
                 "same-volume drop defaults to move");
-            Raise(DragDrop.PreviewDropEvent, move, DragDropKeyStates.None);
+            Check(Raise(DragDrop.PreviewDropEvent, move, DragDropKeyStates.None) != DragDropEffects.Move && !badge.IsVisible,
+                "drop returns to the UI without asking the drag source to delete anything");
             Check(WaitFor(() => !File.Exists(moved) && !Directory.Exists(movedFolder)) &&
                 File.ReadAllText(Path.Combine(destination, "move.txt")) == "move contents" &&
                 File.ReadAllText(Path.Combine(destination, "move-folder", "child.txt")) == "child contents",
@@ -768,6 +787,8 @@ internal static class Program
         var viewport = Bounds((FrameworkElement)window.FindName("Viewport"));
         Check(frame.Height <= icon.ActualHeight + 11 && Bounds(icon).Top < frame.Top && viewport.Contains(Bounds(icon)),
             "a compact visible frame allows the lifted icon to draw completely above it");
+        Check(before!.Bounds.Top <= (int)Math.Round(icon.PointToScreen(new Point()).Y),
+            "the stationary folder anchor leaves room for the maximally lifted icon");
         var midpoint = (VisualTreeHelper.GetOffset(first).X + VisualTreeHelper.GetOffset(next).X + first.ActualWidth) / 2;
         update.Invoke(window, [new Point(midpoint, first.ActualHeight / 2)]);
         Check(State(first).M11 > State(next).M11, "pointer movement does not instantly jump to the next scale");
@@ -808,6 +829,11 @@ internal static class Program
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
         Pump(240);
         Check(Math.Abs(State(first).M11 - 1.65) < 0.01, "the configured hover size controls the actual dock drawing");
+        session.Preview(edit, original with { Layout = original.Layout with { FolderPanelAvoidMagnifiedDock = false } });
+        Pump();
+        var backplate = (FrameworkElement)window.FindName("Backplate");
+        Check(dock.TryGetAnchor(firstItem.Id, out var compact) && compact!.Bounds.Top == (int)Math.Round(backplate.PointToScreen(new Point()).Y),
+            "turning off reserved icon space anchors the folder to the visible dock edge");
         session.Preview(edit, original with { Layout = original.Layout with { Magnification = 1 } });
         Pump();
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
@@ -844,8 +870,49 @@ internal static class Program
         titles = Headers(menu);
         Check(menu.IsOpen && titles.Take(4).SequenceEqual(["打开", "打开文件所在位置", "以管理员身份打开", "打开新窗口"]) &&
             !titles.Contains("显示更多选项"), "Dock application menu keeps the direct new-window action without the native menu entry");
-        menu.Close();
-        Pump();
+        var area = SystemParameters.WorkArea;
+        var menuBounds = RectOf(Handle(menu));
+        var scale = VisualTreeHelper.GetDpi(menu).DpiScaleX;
+        var outsideLeft = menuBounds.Left < (area.Left + area.Width / 2) * scale ? area.Right - 104 : area.Left + 24;
+        var outside = new Window
+        {
+            Left = outsideLeft, Top = area.Top + 24, Width = 80, Height = 72, Topmost = true,
+            Background = Brushes.White, ShowActivated = false, ShowInTaskbar = false,
+            WindowStyle = WindowStyle.None, WindowStartupLocation = WindowStartupLocation.Manual
+        };
+        var hasCursor = GetCursorPos(out var originalCursor);
+        try
+        {
+            nint outsideHandle = new WindowInteropHelper(outside).EnsureHandle();
+            HwndSource.FromHwnd(outsideHandle)!.AddHook(IgnoreMouseActivation);
+            outside.Show();
+            Pump(45);
+            var point = outside.PointToScreen(new Point(25, 25));
+            var actual = new NativePoint((int)Math.Round(point.X), (int)Math.Round(point.Y));
+            Check(menu.IsOpen && (actual.X < menuBounds.Left || actual.X >= menuBounds.Right) && HitTopLevel(actual) == outsideHandle,
+                "the tray-style menu is open beside a nonactivating click target");
+            Check(SetCursorPos(actual.X, actual.Y), "the desktop accepts the test cursor position");
+            Pump(32);
+            Check(GetCursorPos(out var pressedAt) && pressedAt == actual && HitTopLevel(pressedAt) == outsideHandle,
+                "the pointer is still over the nonactivating target before mouse-down");
+            Check(SendMouseInput(1, [new(0x0002)], Marshal.SizeOf<NativeMouseInput>()) == 1, "Windows accepted the outside mouse-down");
+            try { Check(WaitFor(() => !menu.IsOpen, 1200), "a real outside mouse-down dismisses the menu without needing activation"); }
+            finally { SendMouseInput(1, [new(0x0004)], Marshal.SizeOf<NativeMouseInput>()); }
+        }
+        finally
+        {
+            if (menu.IsOpen)
+                menu.Close();
+            outside.Close();
+            if (hasCursor)
+                SetCursorPos(originalCursor.X, originalCursor.Y);
+        }
+    }
+
+    private static nint IgnoreMouseActivation(nint window, int message, nint wParam, nint lParam, ref bool handled)
+    {
+        handled = message == 0x0021;
+        return handled ? 3 : 0;
     }
 
     private static void CheckDockEdits()
@@ -958,6 +1025,22 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern nint WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out NativePoint point);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    private readonly struct NativeMouseInput(uint flags)
+    {
+        [FieldOffset(0)] private readonly uint type = 0;
+        [FieldOffset(20)] private readonly uint mouseFlags = flags;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendInput")]
+    private static extern uint SendMouseInput(uint count, NativeMouseInput[] inputs, int size);
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
     private static extern nint GetWindowLongPtr(nint window, int index);

@@ -20,41 +20,37 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
     private bool startupEdited;
     private bool needsInitialSave;
     private bool busy;
+    private bool confirmationOpen;
     private bool disposed;
     private Guid? selectedItem;
     private int pageRevision;
+    private readonly Func<string, bool> confirm;
+    private readonly Dictionary<TextBox, Func<bool, bool>> pendingTextEdits = [];
     private CancellationTokenSource? pageIcons;
     private FrameworkElement? itemDetails;
     private Action? refreshPreview;
 
     private enum SettingsPage { Appearance, Display, Folders, Commands, Items, System }
 
-    internal DockSettingsSurface(SettingsSurfaceContext context)
+    internal DockSettingsSurface(SettingsSurfaceContext context, Func<string, bool>? confirm = null)
     {
         this.context = context;
+        this.confirm = confirm ?? (message => MessageBox.Show(this, message, "轻舟 Dock 设置", MessageBoxButton.OKCancel,
+            MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK);
         edit = context.Configuration.BeginEdit();
         draft = edit.Configuration;
         needsInitialSave = context.Configuration.InitialLoad.Status is ConfigurationLoadStatus.Empty or ConfigurationLoadStatus.Migrated or
             ConfigurationLoadStatus.RecoveredBackup or ConfigurationLoadStatus.RecoveredDefaults;
         InitializeComponent();
-        foreach (var (page, label, icon) in new[]
-        {
-            (SettingsPage.Appearance, "Dock 外观", "\uE771"),
+        AddNavigationGroup("Dock",
+            (SettingsPage.Appearance, "外观", "\uE771"),
             (SettingsPage.Display, "位置与显示", "\uE7F4"),
+            (SettingsPage.Items, "固定项目", "\uE718"));
+        AddNavigationGroup("操作",
             (SettingsPage.Folders, "文件夹面板", "\uE8B7"),
-            (SettingsPage.Commands, "操作与快捷键", "\uE765"),
-            (SettingsPage.Items, "固定项目", "\uE718"),
-            (SettingsPage.System, "启动与备份", "\uE895")
-        })
-        {
-            var row = new StackPanel { Orientation = Orientation.Horizontal };
-            row.Children.Add(Glyph(icon, 17, new Thickness(0, 1, 12, 0)));
-            row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
-            var item = new ListBoxItem { Content = row, Tag = page };
-            AutomationProperties.SetName(item, label);
-            Navigation.Items.Add(item);
-        }
-        Navigation.SelectedIndex = 0;
+            (SettingsPage.Commands, "操作与快捷键", "\uE765"));
+        AddNavigationGroup("系统", (SettingsPage.System, "启动与备份", "\uE895"));
+        Navigation.SelectedItem = Navigation.Items.OfType<ListBoxItem>().First(item => item.Tag is SettingsPage.Appearance);
         Navigation.SelectionChanged += (_, _) =>
         {
             RenderPage(resetScroll: true);
@@ -70,11 +66,34 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
             }
         };
         Undo.Click += (_, _) => Reset("已撤销未保存的更改。");
-        Save.Click += async (_, _) => { Save.Focus(); await PersistAsync(draft); };
+        Save.Click += async (_, _) =>
+        {
+            if (!ApplyPendingTextEdits())
+                return;
+            Save.Focus();
+            await PersistAsync(draft);
+        };
         SystemParameters.StaticPropertyChanged += WindowsThemeChanged;
         SystemEvents.UserPreferenceChanged += WindowsPreferenceChanged;
         context.Configuration.EffectiveChanged += OnExternalConfigurationChanged;
         Reset(App.GetLoadNotice(context.Configuration.InitialLoad.Status));
+    }
+
+    private void AddNavigationGroup(string title, params (SettingsPage Page, string Label, string Icon)[] pages)
+    {
+        var heading = Text(title, 12, muted: true, heading: true);
+        AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
+        Navigation.Items.Add(new ListBoxItem { Content = heading, Style = (Style)FindResource("SettingsNavigationGroup") });
+
+        foreach (var (page, label, icon) in pages)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            row.Children.Add(Glyph(icon, 17, new Thickness(0, 1, 12, 0)));
+            row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
+            var item = new ListBoxItem { Content = row, Tag = page };
+            AutomationProperties.SetName(item, label);
+            Navigation.Items.Add(item);
+        }
     }
 
     void ISettingsSurface.Show()
@@ -110,6 +129,7 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
 
     private void Reset(string? message)
     {
+        pendingTextEdits.Clear();
         context.Configuration.CancelPreview(edit);
         edit = context.Configuration.BeginEdit();
         draft = edit.Configuration;
@@ -127,7 +147,7 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
 
         Dispatcher.BeginInvoke(() =>
         {
-            if (!disposed && IsVisible && !busy && !Dirty && context.Configuration.Committed != edit.Configuration)
+            if (!disposed && IsVisible && !busy && !HasUnsavedChanges && context.Configuration.Committed != edit.Configuration)
                 Reset(null);
         });
     }
@@ -150,11 +170,27 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
     private bool Dirty => startupEdited || draft.Layout != edit.Configuration.Layout ||
         draft.Behavior != edit.Configuration.Behavior || !draft.Items.SequenceEqual(edit.Configuration.Items);
 
+    private bool HasUnsavedChanges => Dirty || pendingTextEdits.Count > 0;
+
     private void ShowStatus(string? message)
     {
-        Status.Text = message ?? (Dirty ? "有未保存的更改" : "");
-        Save.IsEnabled = !busy && (Dirty || needsInitialSave) && context.Configuration.InitialLoad.CanWrite;
-        Undo.IsEnabled = !busy && Dirty;
+        Status.Text = message ?? (HasUnsavedChanges ? "有未保存的更改" : "");
+        Save.IsEnabled = !busy && (HasUnsavedChanges || needsInitialSave) && context.Configuration.InitialLoad.CanWrite;
+        Undo.IsEnabled = !busy && HasUnsavedChanges;
+    }
+
+    private bool ApplyPendingTextEdits(bool discardInvalid = false)
+    {
+        string? issue = null;
+        foreach (var apply in pendingTextEdits.Values.ToArray())
+        {
+            if (!apply(discardInvalid))
+                issue ??= Status.Text;
+        }
+        if (issue is null)
+            return true;
+        ShowStatus(issue);
+        return false;
     }
 
     private async Task PersistAsync(DockConfiguration candidate)
@@ -211,6 +247,7 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
     {
         if (Navigation.SelectedItem is not ListBoxItem { Tag: SettingsPage page })
             return;
+        ApplyPendingTextEdits(discardInvalid: true);
         CancelPageIcons();
         refreshPreview = null;
         itemDetails = null;
@@ -234,10 +271,28 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
         if (disposed)
             return;
         e.Cancel = true;
-        if (busy)
+        if (busy || confirmationOpen)
+            return;
+
+        ApplyPendingTextEdits();
+        if (HasUnsavedChanges && !Confirm("关闭设置会放弃未保存的更改。仍要关闭吗？"))
             return;
         Reset(null);
         Hide();
+    }
+
+    public bool TryCloseForExit()
+    {
+        if (IsVisible && !busy && !confirmationOpen)
+            Close();
+        return !IsVisible;
+    }
+
+    private bool Confirm(string message)
+    {
+        confirmationOpen = true;
+        try { return confirm(message); }
+        finally { confirmationOpen = false; }
     }
 
     public void Dispose()
@@ -384,6 +439,58 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
         var box = new TextBox { Text = value ?? "", MinHeight = 32, Margin = new Thickness(0, 4, 0, 7), VerticalContentAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(box, label);
         return box;
+    }
+
+    private void TrackTextEdit(TextBox box, Func<bool> apply)
+    {
+        string stagedText = box.Text;
+        bool applying = false;
+        int revision = pageRevision;
+        bool Apply(bool discardInvalid)
+        {
+            if (!pendingTextEdits.Remove(box))
+                return true;
+
+            applying = true;
+            try
+            {
+                ShowStatus(null);
+                if (!apply())
+                {
+                    if (discardInvalid)
+                        box.Text = stagedText;
+                    else
+                    {
+                        pendingTextEdits[box] = Apply;
+                        ShowStatus(Status.Text);
+                    }
+                    return false;
+                }
+
+                stagedText = box.Text;
+                return true;
+            }
+            finally
+            {
+                applying = false;
+            }
+        }
+
+        box.TextChanged += (_, _) =>
+        {
+            if (applying || revision != pageRevision)
+                return;
+            if (box.Text == stagedText)
+                pendingTextEdits.Remove(box);
+            else
+                pendingTextEdits[box] = Apply;
+            ShowStatus(null);
+        };
+        box.LostKeyboardFocus += (_, args) =>
+        {
+            if (args.NewFocus != Save && !confirmationOpen)
+                Apply(discardInvalid: false);
+        };
     }
 
     private static ComboBox Options<T>(string label, IEnumerable<Option<T>> values, T value, Action<T> changed)

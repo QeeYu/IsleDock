@@ -12,6 +12,20 @@ internal sealed class WindowsFolderDropTarget : IDisposable
 
     private WindowsFolderDropTarget(IDropTarget target) => this.target = target;
 
+    internal static bool Transfer(string destination, string[] paths, DragDropEffects allowed, DragDropKeyStates modifiers, Point screenPoint)
+    {
+        using var drop = TryOpen(destination);
+        if (drop is null)
+            return false;
+
+        var data = new DataObject(DataFormats.FileDrop, paths);
+        if (drop.Enter(data, modifiers | DragDropKeyStates.LeftMouseButton, screenPoint, allowed) == DragDropEffects.None)
+            return false;
+
+        drop.Drop(data, modifiers, screenPoint, allowed);
+        return true;
+    }
+
     internal static WindowsFolderDropTarget? TryOpen(string path)
     {
         object? item = null;
@@ -39,13 +53,6 @@ internal sealed class WindowsFolderDropTarget : IDisposable
         var effect = unchecked((uint)allowed);
         entered = target.DragEnter(data, (uint)keys, new(screenPoint), ref effect) >= 0;
         return entered ? unchecked((DragDropEffects)effect) : DragDropEffects.None;
-    }
-
-    internal DragDropEffects Over(DragDropKeyStates keys, Point screenPoint, DragDropEffects allowed)
-    {
-        var effect = unchecked((uint)allowed);
-        return entered && target.DragOver((uint)keys, new(screenPoint), ref effect) >= 0
-            ? unchecked((DragDropEffects)effect) : DragDropEffects.None;
     }
 
     internal DragDropEffects Drop(IDataObject data, DragDropKeyStates keys, Point screenPoint, DragDropEffects allowed)

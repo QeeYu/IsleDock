@@ -38,6 +38,8 @@ internal sealed partial class DockWindow
     private void RebuildTiles()
     {
         ClearPointerMotion(animate: false);
+        ResetFileDrop();
+        ClearDropMarker();
         hover.Stop();
         hoverTile = null;
         iconRequests?.Cancel();
@@ -111,7 +113,7 @@ internal sealed partial class DockWindow
 
     private void OnTileEnter(DockTile tile)
     {
-        if (!CanPreview(tile.Item) || MenuOpen || EditingDock || folderRequest?.Activity == DockFolderActivity.Held ||
+        if (!CanHoverFolder(tile.Item) || MenuOpen || EditingDock ||
             folderRequest?.Item.Id == tile.Item.Id)
             return;
 
@@ -128,7 +130,8 @@ internal sealed partial class DockWindow
         }
     }
 
-    private bool CanPreview(DockItem item) => effective.Behavior.HoverFolderPreview && OpensPanel(item);
+    private bool CanHoverFolder(DockItem item) => OpensPanel(item) && (folderRequest?.Activity == DockFolderActivity.Held
+        ? effective.Behavior.HoverSwitchHeldFolders : effective.Behavior.HoverFolderPreview);
 
     private static bool OpensPanel(DockItem item) =>
         item.Kind == DockItemKind.Folder && item.FolderOpenMode != FolderOpenMode.Explorer;
@@ -153,11 +156,19 @@ internal sealed partial class DockWindow
     {
         DockTile? tile = hoverTile;
         hoverTile = null;
-        if (tile is null || !tile.Button.IsMouseOver || !CanPreview(tile.Item) || MenuOpen || EditingDock ||
-            folderRequest?.Activity == DockFolderActivity.Held)
+        if (tile is not null && tile.Button.IsMouseOver)
+            OpenHoveredFolder(tile.Item);
+    }
+
+    private void OpenHoveredFolder(DockItem item)
+    {
+        if (!CanHoverFolder(item) || MenuOpen || EditingDock || folderRequest?.Item.Id == item.Id)
             return;
 
-        ShowFolder(tile.Item, DockFolderActivity.Preview);
+        if (folderRequest is { Activity: DockFolderActivity.Held } held)
+            ShowFolder(item, DockFolderActivity.Held, held.ExplicitClick);
+        else
+            ShowFolder(item, DockFolderActivity.Preview);
     }
 
     private async Task OnTileMiddleClick(DockTile tile, MouseButtonEventArgs e)

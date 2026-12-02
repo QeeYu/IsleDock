@@ -3,21 +3,25 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media.Animation;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
 using QingzhouDock.Shell;
-using NativeDataObject = System.Runtime.InteropServices.ComTypes.IDataObject;
 
 namespace QingzhouDock.Dock;
 
 internal sealed partial class DockWindow
 {
     private const string ReorderFormat = "QingzhouDock.Desktop.ItemId";
+    private const DragDropKeyStates TransferModifiers = DragDropKeyStates.ControlKey | DragDropKeyStates.ShiftKey | DragDropKeyStates.AltKey;
+    private const DragDropEffects TransferEffects = DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link;
     private Guid? draggedItemId;
     private TileDrag? tileDrag;
     private long recycleGeneration;
-    private WindowsFolderDropTarget? folderDrop;
-    private string? folderDropPath;
+    private IDataObject? fileDropSource;
+    private string[] fileDropPaths = [];
+    private string? fileDropRoot;
+    private DockTile? dropBadgeTile;
 
     private void EnableTileDrag(DockTile tile)
     {
@@ -59,13 +63,7 @@ internal sealed partial class DockWindow
     private void DragOverDock(object sender, DragEventArgs e)
     {
         DropTarget drop = GetDropTarget(e);
-        if (drop.FolderPath is { } path)
-            e.Effects = UpdateFolderDrop(e, path, complete: false);
-        else
-        {
-            EndFolderDrop();
-            e.Effects = drop.Effect;
-        }
+        e.Effects = drop.Effect;
         e.Handled = true;
         if (e.Effects == DragDropEffects.None)
         {
@@ -73,11 +71,16 @@ internal sealed partial class DockWindow
             return;
         }
 
-        StopDockHover();
+        if (!EditingDock)
+            StopDockHover(animate: true);
         if (drop.FileTarget is { } tile)
         {
-            var origin = tile.Button.TranslatePoint(new Point(), this);
-            SetDropMarker(origin, tile.Button.ActualWidth, tile.Button.ActualHeight, highlightTile: true);
+            ShowDropBadge(tile, drop.FolderPath is null ? "\uE74D" : drop.Effect switch
+            {
+                DragDropEffects.Copy => "\uE710",
+                DragDropEffects.Link => "\uE71B",
+                _ => "\uE72A"
+            });
             return;
         }
 
@@ -104,17 +107,22 @@ internal sealed partial class DockWindow
         DropTarget drop = GetDropTarget(e);
         e.Handled = true;
         ClearDropMarker();
-        if (drop.FolderPath is { } path)
-        {
-            try { e.Effects = UpdateFolderDrop(e, path, complete: true); }
-            finally { EndFolderDrop(); }
-            return;
-        }
-
-        EndFolderDrop();
+        var pathsForFolder = fileDropPaths;
+        ResetFileDrop();
         e.Effects = drop.Effect;
         if (drop.Effect == DragDropEffects.None)
             return;
+        if (drop.FolderPath is { } path)
+        {
+            // The Shell worker owns the whole move. Do not ask the drag source to delete its data as well.
+            if (drop.Effect == DragDropEffects.Move)
+                e.Effects = e.AllowedEffects & DragDropEffects.Copy;
+            var modifiers = e.KeyStates & TransferModifiers;
+            // Let Windows resolve the actual volumes, including mounted folders and junctions.
+            var allowed = modifiers == DragDropKeyStates.None ? e.AllowedEffects & TransferEffects : drop.Effect;
+            await TransferPaths(path, pathsForFolder, allowed, modifiers, PointToScreen(e.GetPosition(this)));
+            return;
+        }
 
         Guid? before = drop.Before?.Item.Id;
         if (drop.ItemId is { } item)
@@ -149,7 +157,7 @@ internal sealed partial class DockWindow
         var tile = over is null ? null : tiles.Values.FirstOrDefault(candidate => ReferenceEquals(candidate.Button, over));
         if (tile?.Item is { Kind: DockItemKind.Folder, Source: { Kind: DockSourceKind.FileSystem, Path: { } path } } &&
             Path.IsPathFullyQualified(path))
-            return new(allowed, FileTarget: tile, FolderPath: path);
+            return new(GetFolderDropEffect(e, path), FileTarget: tile, FolderPath: path);
 
         // For pinning and the Recycle Bin the Dock owns the operation and preserves the source's drag data.
         DragDropEffects effect = allowed.HasFlag(DragDropEffects.Link) ? DragDropEffects.Link : allowed & DragDropEffects.Copy;
@@ -158,48 +166,63 @@ internal sealed partial class DockWindow
             : new(effect, TileAfter(e.GetPosition(Slots)));
     }
 
-    private DragDropEffects UpdateFolderDrop(DragEventArgs e, string path, bool complete)
+    private DragDropEffects GetFolderDropEffect(DragEventArgs e, string path)
     {
-        if (e.Data is not NativeDataObject data)
+        if (!ReferenceEquals(fileDropSource, e.Data))
+        {
+            fileDropSource = e.Data;
+            fileDropPaths = e.Data.GetData(DataFormats.FileDrop, autoConvert: false) is string[] paths
+                ? paths.Where(Path.IsPathFullyQualified).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() : [];
+            fileDropRoot = fileDropPaths.Length == 0 ? null : Path.GetPathRoot(fileDropPaths[0]);
+            if (fileDropPaths.Any(source => !Path.GetPathRoot(source.AsSpan()).Equals(fileDropRoot.AsSpan(), StringComparison.OrdinalIgnoreCase)))
+                fileDropRoot = null;
+        }
+        if (fileDropPaths.Length == 0)
             return DragDropEffects.None;
 
-        try
+        var allowed = e.AllowedEffects;
+        var modifiers = e.KeyStates & TransferModifiers;
+        if (modifiers != DragDropKeyStates.None)
         {
-            var point = PointToScreen(e.GetPosition(this));
-            if (!StringComparer.OrdinalIgnoreCase.Equals(folderDropPath, path))
+            var requested = modifiers switch
             {
-                EndFolderDrop();
-                folderDropPath = path;
-                folderDrop = WindowsFolderDropTarget.TryOpen(path);
-                var effect = folderDrop?.Enter(data, e.KeyStates, point, e.AllowedEffects) ?? DragDropEffects.None;
-                if (!complete || effect == DragDropEffects.None)
-                    return effect;
-            }
-
-            if (folderDrop is not { } target)
-                return DragDropEffects.None;
-            if (!complete)
-                return target.Over(e.KeyStates, point, e.AllowedEffects);
-
-            // The native drop can pump messages while showing its copy or conflict UI.
-            folderDrop = null;
-            using (target)
-                return target.Drop(data, e.KeyStates, point, e.AllowedEffects);
+                DragDropKeyStates.ControlKey => DragDropEffects.Copy,
+                DragDropKeyStates.ShiftKey => DragDropEffects.Move,
+                _ => DragDropEffects.Link
+            };
+            return allowed & requested;
         }
-        catch (COMException)
-        {
-            if (complete && !disposed)
-                context.Notify($"无法将项目拖入文件夹 · {Path.GetFileName(path)}");
-            return DragDropEffects.None;
-        }
+
+        bool sameDrive = fileDropRoot is not null &&
+            Path.GetPathRoot(path.AsSpan()).Equals(fileDropRoot.AsSpan(), StringComparison.OrdinalIgnoreCase);
+        if (sameDrive && (allowed & DragDropEffects.Move) != 0)
+            return DragDropEffects.Move;
+        if ((allowed & DragDropEffects.Copy) != 0)
+            return DragDropEffects.Copy;
+        if ((allowed & DragDropEffects.Move) != 0)
+            return DragDropEffects.Move;
+        return allowed & DragDropEffects.Link;
     }
 
-    private void EndFolderDrop()
+    private async Task TransferPaths(string folder, string[] paths, DragDropEffects allowed, DragDropKeyStates modifiers, Point position)
     {
-        var target = folderDrop;
-        folderDropPath = null;
-        folderDrop = null;
-        target?.Dispose();
+        dropFileActions ??= new WindowsShellFileActions();
+        try
+        {
+            if (await dropFileActions.TransferAsync(folder, paths, allowed, modifiers, position, lifetime.Token))
+                return;
+        }
+        catch (OperationCanceledException) { return; }
+        catch (COMException) { }
+        if (!disposed)
+            context.Notify($"无法将项目拖入文件夹 · {Path.GetFileName(folder)}");
+    }
+
+    private void ResetFileDrop()
+    {
+        fileDropSource = null;
+        fileDropPaths = [];
+        fileDropRoot = null;
     }
 
     private DockTile? TileAfter(Point pointer)
@@ -216,27 +239,47 @@ internal sealed partial class DockWindow
         return null;
     }
 
-    private void SetDropMarker(Point origin, double width, double height, bool highlightTile = false)
+    private void SetDropMarker(Point origin, double width, double height)
     {
+        HideDropBadge();
         Canvas.SetLeft(DropMarker, origin.X);
         Canvas.SetTop(DropMarker, origin.Y);
         DropMarker.Width = width;
         DropMarker.Height = height;
-        DropMarker.CornerRadius = new CornerRadius(highlightTile ? 6 : 2);
-        DropMarker.BorderThickness = new Thickness(highlightTile ? 2 : 0);
-        DropMarker.SetResourceReference(Border.BorderBrushProperty, "DockFocus");
-        if (highlightTile)
-            DropMarker.Background = System.Windows.Media.Brushes.Transparent;
-        else
-            DropMarker.SetResourceReference(Border.BackgroundProperty, "DockFocus");
         DropMarker.Visibility = Visibility.Visible;
+    }
+
+    private void ShowDropBadge(DockTile tile, string glyph)
+    {
+        if (ReferenceEquals(dropBadgeTile, tile) && DropBadgeGlyph.Text == glyph)
+            return;
+        DropMarker.Visibility = Visibility.Collapsed;
+        var origin = tile.Button.TranslatePoint(new Point(), this);
+        Canvas.SetLeft(DropBadge, origin.X + Math.Max(0, tile.Button.ActualWidth - DropBadge.Width));
+        Canvas.SetTop(DropBadge, origin.Y + Math.Max(0, tile.Button.ActualHeight - DropBadge.Height));
+        DropBadgeGlyph.Text = glyph;
+        DropBadge.Visibility = Visibility.Visible;
+        if (MotionEnabled && !ReferenceEquals(dropBadgeTile, tile))
+            DropBadge.BeginAnimation(OpacityProperty, new DoubleAnimation(.45, 1,
+                TimeSpan.FromMilliseconds(effective.Behavior.ScaleAnimationDuration(100))) { FillBehavior = FillBehavior.Stop });
+        dropBadgeTile = tile;
+    }
+
+    private void HideDropBadge()
+    {
+        if (dropBadgeTile is null)
+            return;
+        dropBadgeTile = null;
+        DropBadge.BeginAnimation(OpacityProperty, null);
+        DropBadge.Visibility = Visibility.Collapsed;
     }
 
     private void ClearDropMarker()
     {
-        if (DropMarker.Visibility != Visibility.Visible)
+        if (DropMarker.Visibility != Visibility.Visible && dropBadgeTile is null)
             return;
         DropMarker.Visibility = Visibility.Collapsed;
+        HideDropBadge();
         ScheduleLeave();
     }
 
