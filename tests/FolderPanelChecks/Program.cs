@@ -691,12 +691,18 @@ internal static class Program
         var window = WindowsPanel();
         await UntilAsync(() => panel.Observe().Containers == 3 && !window.IsOpeningAnimated);
         var bounds = panel.Bounds;
-        var scene = (UIElement)VisualTreeHelper.GetChild((Visual)window.Content, 0);
+        FolderPanelWindow? replacement = null;
+        var oldMoved = false;
         var frames = new List<(Matrix Transform, double Opacity)>();
         void RecordFrame(object? sender, EventArgs e)
         {
-            if (window.IsVisible && window.IsOpeningAnimated)
-                frames.Add((scene.RenderTransform.Value, scene.Opacity));
+            oldMoved |= window.IsVisible && bounds is { } original && !PanelNative.IsAtBounds(window.Handle, original);
+            replacement ??= Application.Current.Windows.OfType<FolderPanelWindow>()
+                .SingleOrDefault(candidate => candidate != window && candidate.IsVisible);
+            if (replacement is not { IsOpeningAnimated: true } next)
+                return;
+            var scene = (UIElement)VisualTreeHelper.GetChild((Visual)next.Content, 0);
+            frames.Add((scene.RenderTransform.Value, scene.Opacity));
         }
 
         var shiftedAnchor = anchor with { Bounds = anchor.Bounds with { Left = anchor.Bounds.Left + 88, Right = anchor.Bounds.Right + 88 } };
@@ -710,11 +716,12 @@ internal static class Program
         try
         {
             directories.Release();
-            await UntilAsync(() => window.IsHitTestVisible && panel.Observe().Containers == 1);
-            Require(WindowsPanel() == window && panel.Bounds != bounds &&
-                window.Viewport.EntryAt(0)?.Source.FileSystemPath?.StartsWith(second, StringComparison.OrdinalIgnoreCase) == true,
-                "the new folder replaces the retained frame in the same window at the new anchor");
-            await UntilAsync(() => !window.IsOpeningAnimated);
+            await UntilAsync(() => !window.IsVisible && panel.Observe().Containers == 1);
+            replacement ??= WindowsPanel();
+            Require(WindowsPanel() == replacement && replacement != window && panel.Bounds != bounds && !oldMoved &&
+                replacement.Viewport.EntryAt(0)?.Source.FileSystemPath?.StartsWith(second, StringComparison.OrdinalIgnoreCase) == true,
+                "the new surface appears at its anchor without moving the old surface while visible");
+            await UntilAsync(() => !replacement.IsOpeningAnimated);
         }
         finally { CompositionTarget.Rendering -= RecordFrame; }
         if (SystemParameters.ClientAreaAnimation)
@@ -729,12 +736,13 @@ internal static class Program
         var reduced = edit.Configuration with { Behavior = edit.Configuration.Behavior with { ReduceMotion = true } };
         Require(context.Configuration.Preview(edit, reduced) == SettingsChangeStatus.Applied, "reduce motion applies during a switch");
         panel.Open(Request(second, FolderOpenMode.Grid, shiftedAnchor, 4));
-        await UntilAsync(() => window.IsHitTestVisible && panel.Observe().Containers == 1);
-        Require(window.IsVisible && !window.IsOpeningAnimated && scene.RenderTransform.Value.IsIdentity && scene.CacheMode is null,
+        await UntilAsync(() => !window.IsVisible && panel.Observe().Containers == 1);
+        var finalScene = (UIElement)VisualTreeHelper.GetChild((Visual)replacement.Content, 0);
+        Require(replacement.IsVisible && !replacement.IsOpeningAnimated && finalScene.RenderTransform.Value.IsIdentity && finalScene.CacheMode is null,
             "another rapid switch cancels the prior animation and respects reduced motion");
         panel.Close(4);
         Require(context.Configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "reduce-motion preview undone");
-        Console.WriteLine($"In-place folder switch sampled {frames.Count} animated frames and respected reduced motion: PASS.");
+        Console.WriteLine($"Folder switch kept the old bounds, sampled {frames.Count} animation callbacks and respected reduced motion: PASS.");
     }
 
     private static async Task VerifyPendingClickAsync(FolderPanelContext context, string fixture, DockAnchor anchor, bool attachToDesktop)
@@ -858,12 +866,17 @@ internal static class Program
             var secondTile = await WaitForInputTileAsync(root, 1);
             var rootBounds = panel.Bounds;
 
-            var scene = (UIElement)VisualTreeHelper.GetChild((Visual)child.Content, 0);
+            FolderPanelWindow? switchedChild = null;
+            var switchingChild = false;
             var frames = new List<Matrix>();
             void RecordFrame(object? sender, EventArgs e)
             {
-                if (child.IsVisible && child.IsOpeningAnimated)
-                    frames.Add(scene.RenderTransform.Value);
+                if (switchingChild)
+                    switchedChild ??= Application.Current.Windows.OfType<FolderPanelWindow>()
+                        .SingleOrDefault(candidate => candidate != child && candidate.IsVisible && candidate.Title == child.Title);
+                var measured = switchingChild ? switchedChild : child;
+                if (measured is { IsVisible: true, IsOpeningAnimated: true })
+                    frames.Add(((UIElement)VisualTreeHelper.GetChild((Visual)measured.Content, 0)).RenderTransform.Value);
             }
             CompositionTarget.Rendering += RecordFrame;
             try
@@ -886,19 +899,23 @@ internal static class Program
             }
 
             frames.Clear();
+            switchingChild = true;
             CompositionTarget.Rendering += RecordFrame;
             try
             {
                 await ClickAsync(secondTile, root.Handle);
                 await UntilAsync(() => side.Observe() is { DirectoryId: { } active, Status: DirectoryBatchStatus.Completed } && active == secondId);
-                await UntilAsync(() => !child.IsOpeningAnimated);
+                await UntilAsync(() => !child.IsVisible);
+                switchedChild ??= WindowsPanel(child: true);
+                await UntilAsync(() => !switchedChild.IsOpeningAnimated);
             }
             finally { CompositionTarget.Rendering -= RecordFrame; }
+            child = switchedChild;
             Require(panel.VisibleSidePane == side && child.IsVisible && panel.Bounds == rootBounds,
-                "clicking a sibling switches the existing child window and leaves the parent visible");
+                "clicking a sibling replaces the child surface and leaves the parent visible");
             if (SystemParameters.ClientAreaAnimation)
                 Require(frames.Select(frame => frame.M11).Distinct().Count() >= 3 && frames[0].M11 is >= .8 and < .95,
-                    "clicking a sibling animates the new content in the existing child window");
+                    "clicking a sibling animates the new child surface");
             await ClickAsync(secondTile, root.Handle);
             await UntilAsync(() => panel.VisibleSidePane is null);
             Require(panel.State.IsOpen && root.IsVisible && !child.IsVisible && panel.Bounds == rootBounds,

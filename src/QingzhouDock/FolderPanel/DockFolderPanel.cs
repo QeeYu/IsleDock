@@ -20,6 +20,7 @@ internal sealed class DockFolderPanel : IFolderPanel
     private readonly DockFolderPanel? parentPane;
     private readonly List<Level> path = [];
     private FolderPanelWindow? window;
+    private FolderPanelWindow? standbyWindow;
     private DockFolderRequest? current;
     private ScreenPixelPoint? openingOrigin;
     private FolderPanelPlacement? placement;
@@ -105,7 +106,6 @@ internal sealed class DockFolderPanel : IFolderPanel
         highestGeneration = request.Generation;
         hasGeneration = true;
         var displayed = window is { IsVisible: true } ? placement : null;
-        var wasOnDesktopLayer = UseDesktopLayer;
         replacing = true;
         try { StopCurrent(); }
         finally { replacing = false; }
@@ -125,48 +125,26 @@ internal sealed class DockFolderPanel : IFolderPanel
         deferredOpeningLayout = true;
         if (displayed is { } previous)
         {
-            // Keep the previous frame while the new folder's initial layout is being read.
+            // The old surface stays at its original position until the replacement is composed.
             panel.IsHitTestVisible = false;
-            if ((wasOnDesktopLayer != UseDesktopLayer || request.ExplicitClick) &&
-                !panel.MoveTo(previous, UseDesktopLayer, raise: request.ExplicitClick))
-            {
-                Close(request.Generation);
-                return;
-            }
             placement = previous;
         }
         if (parentPane is null)
             StartOutsideClickObserver();
-        if (panel.IsVisible)
-        {
-            var held = request.Activity == DockFolderActivity.Held;
-            if (held)
-                FocusNewPanel();
-            else
-                panel.SetHeld(false, UseDesktopLayer);
-        }
         ReportState();
         if (CurrentLevel == level)
             StartRead(level);
     }
 
-    private bool ShowOpening(bool initialLayout)
+    private bool ShowOpening()
     {
         var panel = window!;
-        var switching = panel.IsVisible;
-        if (switching && !initialLayout)
+        if (panel.IsVisible)
             return true;
         if (current is not { } request || placement is not { } frame)
             return false;
 
-        if (switching)
-        {
-            panel.PrepareOpening(frame, request.Anchor.Bounds, openingOrigin, context.Configuration.Effective.Behavior,
-                sidePane: parentPane is not null, switching: true);
-            panel.RevealOpening();
-            return true;
-        }
-
+        var previous = standbyWindow is { IsVisible: true } ? standbyWindow : null;
         if (!panel.MoveTo(frame, UseDesktopLayer))
         {
             Close(request.Generation);
@@ -174,16 +152,31 @@ internal sealed class DockFolderPanel : IFolderPanel
         }
         panel.SetHeld(false, UseDesktopLayer);
         panel.PrepareOpening(frame, request.Anchor.Bounds, openingOrigin, context.Configuration.Effective.Behavior,
-            sidePane: parentPane is not null);
+            sidePane: parentPane is not null, switching: previous is not null);
         panel.Show();
         if (!panel.ConfirmShownPosition(frame, raise: request.ExplicitClick))
         {
             Close(request.Generation);
             return false;
         }
-        if (request.Activity == DockFolderActivity.Held)
-            FocusNewPanel();
-        panel.RevealOpening();
+        if (previous is null)
+        {
+            if (request.Activity == DockFolderActivity.Held)
+                FocusNewPanel();
+            panel.RevealOpening();
+        }
+        else
+        {
+            panel.RevealOpening(() =>
+            {
+                if (standbyWindow != previous || window != panel)
+                    return;
+                if (current is { Activity: DockFolderActivity.Held } held && held.Generation == request.Generation)
+                    FocusNewPanel();
+                HideStandby();
+                ReportState();
+            });
+        }
         ReportState();
         return current?.Generation == request.Generation;
     }
@@ -193,7 +186,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (current is not { } shown)
             return false;
         current = shown with { ExplicitClick = true };
-        if (!window!.IsVisible)
+        if (!window!.IsVisible || deferredOpeningLayout)
             return true;
         if (placement is { } frame && window.MoveTo(frame, UseDesktopLayer, raise: true) &&
             (VisibleSidePane is not { } child || child.BringToForeground()))
@@ -229,6 +222,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             StopCurrent();
             window!.HidePanel();
             window.Viewport.Reset();
+            HideStandby();
             ReportState();
         }
         finally
@@ -254,19 +248,27 @@ internal sealed class DockFolderPanel : IFolderPanel
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= UserPreferenceChanged;
             window.Close();
         }
+        var standby = standbyWindow;
+        standbyWindow = null;
+        standby?.Close();
     }
 
     private FolderPanelWindow EnsureWindow()
     {
         if (window is not null)
             return window;
-        var panel = new FolderPanelWindow(context.Icons);
-        if (parentPane is not null)
-            panel.Title = "轻舟 Dock 子文件夹";
-        window = panel;
+        window = CreateWindow();
         context.Configuration.EffectiveChanged += ConfigurationChanged;
         SystemParameters.StaticPropertyChanged += SystemParametersChanged;
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += UserPreferenceChanged;
+        return window;
+    }
+
+    private FolderPanelWindow CreateWindow()
+    {
+        var panel = new FolderPanelWindow(context.Icons);
+        if (parentPane is not null)
+            panel.Title = "轻舟 Dock 子文件夹";
         panel.MouseEnter += (_, _) => ReportState();
         panel.MouseLeave += (_, _) => ReportState();
         panel.Closing += (_, e) =>
@@ -279,21 +281,29 @@ internal sealed class DockFolderPanel : IFolderPanel
         };
         panel.Closed += (_, _) =>
         {
+            if (standbyWindow == panel)
+                standbyWindow = null;
             if (window != panel)
                 return;
             context.Configuration.EffectiveChanged -= ConfigurationChanged;
             SystemParameters.StaticPropertyChanged -= SystemParametersChanged;
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= UserPreferenceChanged;
             StopCurrent();
+            HideStandby();
             window = null;
             renderedTheme = null;
             ReportState();
         };
-        panel.Deactivated += (_, _) => panel.Dispatcher.BeginInvoke(DispatcherPriority.Background, HandleDeactivated);
+        void CheckDeactivated() => panel.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (window == panel)
+                HandleDeactivated();
+        }));
+        panel.Deactivated += (_, _) => CheckDeactivated();
         panel.IsKeyboardFocusWithinChanged += (_, e) =>
         {
             if (UseDesktopLayer && e.NewValue is false)
-                panel.Dispatcher.BeginInvoke(DispatcherPriority.Background, HandleDeactivated);
+                CheckDeactivated();
         };
         panel.PreviewMouseDown += (_, e) =>
         {
@@ -317,8 +327,8 @@ internal sealed class DockFolderPanel : IFolderPanel
                 Back();
             }
         };
-        panel.PreviewKeyDown += KeyDown;
-        panel.PreviewTextInput += TypeToFilter;
+        panel.PreviewKeyDown += (sender, e) => { if (window == panel) KeyDown(sender, e); };
+        panel.PreviewTextInput += (sender, e) => { if (window == panel) TypeToFilter(sender, e); };
         panel.Search.TextChanged += (_, _) => FilterChanged();
         panel.BackRequested += Back;
         panel.OpeningFinished += () => sidePane?.ScheduleWarmUp();
@@ -439,6 +449,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             return;
         }
         if (current is not { Activity: DockFolderActivity.Held } shown || window?.IsVisible != true ||
+            standbyWindow?.IsVisible == true || VisibleSidePane?.standbyWindow?.IsVisible == true ||
             HasKeyboard || sidePane?.HasKeyboard == true || State.IsMenuOpen)
             return;
         if (!keepAcrossActivation)
@@ -479,7 +490,8 @@ internal sealed class DockFolderPanel : IFolderPanel
             (menu?.IsExtended == true || child?.menu?.IsExtended == true) && PanelNative.IsNativeMenuInput(target);
     }
 
-    private bool IsWindowInput(nint target) => window is { IsVisible: true } panel &&
+    private bool IsWindowInput(nint target) => standbyWindow is { IsVisible: true } previous && PanelNative.IsInputFor(target, previous.Handle) ||
+        window is { IsVisible: true } panel &&
         (PanelNative.IsInputFor(target, panel.Handle) || panel.IsFileMenuInput(target) ||
             menu is not null && PanelNative.IsOwnedBy(target, panel.Handle));
 
@@ -619,10 +631,31 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (!deferredOpeningLayout)
             return false;
         deferredOpeningLayout = false;
+        if (window is { IsVisible: true } previous)
+        {
+            // Paint the new size on a separate reusable surface while the old pixels remain on screen.
+            if (standbyWindow is { IsVisible: true })
+                previous.HidePanel(); // A newer request superseded an unpublished frame.
+            else
+            {
+                window = standbyWindow ?? CreateWindow();
+                standbyWindow = previous;
+                renderedTheme = null;
+                ApplyTheme(window, context.Configuration.Effective.Layout.Theme);
+            }
+        }
         window!.Viewport.Reset();
         ShowLevelPath(level);
         window.IsHitTestVisible = true;
         return true;
+    }
+
+    private void HideStandby()
+    {
+        if (standbyWindow is not { IsVisible: true } previous)
+            return;
+        previous.HidePanel();
+        previous.Viewport.Reset();
     }
 
     private bool Reposition(bool anchorOnly = false)
@@ -813,7 +846,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         level.Prepared = null;
         var anchor = level.AwaitingScrollRestore ? level.Scroll : window.Viewport.ReadAnchor();
         level.AwaitingScrollRestore = false;
-        var focused = window.Viewport.HasTileFocus;
+        var focused = !deferredOpeningLayout && window.Viewport.HasTileFocus;
         if (!level.ModeDetermined)
         {
             level.ModeDetermined = true;
@@ -829,7 +862,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (!Reposition())
             return;
         RestoreScroll(level, initialLayout ? level.Scroll : anchor);
-        if (!ShowOpening(initialLayout))
+        if (!ShowOpening())
             return;
         if (parentPane is null && sidePane is null && path.Count == 1 &&
             level.Entries.Any(entry => entry.Kind == DockItemKind.Folder) && CanUseSidePane())
@@ -913,7 +946,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             }
         }
         if (refreshPlacement && readyToReveal)
-            ShowOpening(initialLayout);
+            ShowOpening();
     }
 
     private void ShowNavigationNotice(string notice)
@@ -999,7 +1032,7 @@ internal sealed class DockFolderPanel : IFolderPanel
 
     private void RestoreKeyboardFocus()
     {
-        if (window is not { IsVisible: true } panel)
+        if (deferredOpeningLayout || standbyWindow?.IsVisible == true || window is not { IsVisible: true } panel)
             return;
         var wasRestoringFocus = restoringKeyboardFocus;
         restoringKeyboardFocus = true;

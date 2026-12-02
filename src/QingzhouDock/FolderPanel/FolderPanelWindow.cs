@@ -51,6 +51,7 @@ internal sealed partial class FolderPanelWindow : Window
     private double revealElapsed;
     private long lastRevealFrame;
     private DispatcherOperation? pendingPresentation;
+    private Action? openingPresented;
     private long openingVersion;
     private bool openingCloaked;
     private bool retainedFrameNeedsClear;
@@ -131,7 +132,9 @@ internal sealed partial class FolderPanelWindow : Window
         DockBehavior behavior, bool sidePane, bool switching = false)
     {
         CancelOpening();
-        if (retainedFrameNeedsClear && !PanelNative.ClearHiddenLayeredSurface(Handle))
+        if (switching)
+            openingCloaked = PanelNative.SetWindowCloak(Handle, true);
+        if (!openingCloaked && retainedFrameNeedsClear && !PanelNative.ClearHiddenLayeredSurface(Handle))
             openingCloaked = PanelNative.SetWindowCloak(Handle, true);
         retainedFrameNeedsClear = false;
         HasOpened = true;
@@ -158,9 +161,10 @@ internal sealed partial class FolderPanelWindow : Window
         openingScene.Opacity = reveal.InitialOpacity;
     }
 
-    internal void RevealOpening()
+    internal void RevealOpening(Action? onPresented = null)
     {
-        if (openingCloaked)
+        openingPresented = onPresented;
+        if (openingCloaked || openingPresented is not null)
             CompositionTarget.Rendering += QueueOpeningPresentation;
         else if (opening is not null)
             pendingPresentation = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(PresentOpening));
@@ -176,15 +180,21 @@ internal sealed partial class FolderPanelWindow : Window
     private async void PresentOpening()
     {
         pendingPresentation = null;
-        if (openingCloaked)
+        if (openingCloaked || openingPresented is not null)
         {
-            // Keep processing input while DWM finishes the first frame of the reused window.
+            // Allow DWM to compose the prepared surface without blocking input dispatch.
             var version = openingVersion;
             await Task.Run(PanelNative.FlushComposition);
             if (version != openingVersion)
                 return;
-            PanelNative.SetWindowCloak(Handle, false);
-            openingCloaked = false;
+            if (openingCloaked)
+            {
+                PanelNative.SetWindowCloak(Handle, false);
+                openingCloaked = false;
+            }
+            var presented = openingPresented;
+            openingPresented = null;
+            presented?.Invoke();
         }
         StartOpeningAnimation();
     }
@@ -270,6 +280,7 @@ internal sealed partial class FolderPanelWindow : Window
         CompositionTarget.Rendering -= QueueOpeningPresentation;
         pendingPresentation?.Abort();
         pendingPresentation = null;
+        openingPresented = null;
         if (openingCloaked && Handle != 0)
             PanelNative.SetWindowCloak(Handle, false);
         openingCloaked = false;
