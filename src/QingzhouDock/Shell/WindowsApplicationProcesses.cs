@@ -82,15 +82,20 @@ internal sealed class WindowsApplicationProcesses : IDisposable
         return new(image, appId, started);
     }
 
-    internal static bool IsRunning(string executable)
+    internal static HashSet<uint> FindRunning(string executable)
     {
         var candidates = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(executable));
         try
         {
             var buffer = new StringBuilder(32768);
-            return candidates.Any(candidate => Read((uint)candidate.Id, buffer, withAppId: false).Image is { } image &&
-                (string.Equals(image, executable, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(CanonicalExecutable(image), executable, StringComparison.OrdinalIgnoreCase)));
+            var matching = new HashSet<uint>();
+            foreach (var candidate in candidates)
+            {
+                var pid = (uint)candidate.Id;
+                if (Read(pid, buffer, withAppId: false).Image is { } image && MatchesExecutable(image, executable))
+                    matching.Add(pid);
+            }
+            return matching;
         }
         finally
         {
@@ -98,6 +103,11 @@ internal sealed class WindowsApplicationProcesses : IDisposable
                 candidate.Dispose();
         }
     }
+
+    internal static bool MatchesExecutable(string image, string executable) =>
+        string.Equals(image, executable, StringComparison.OrdinalIgnoreCase) ||
+        (string.Equals(Path.GetFileName(image), Path.GetFileName(executable), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(CanonicalExecutable(image), executable, StringComparison.OrdinalIgnoreCase));
 
     private static string? ReadImage(SafeProcessHandle process, StringBuilder buffer)
     {

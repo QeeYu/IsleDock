@@ -21,15 +21,30 @@ if (args is ["--record-launch", var output, var payload, var lag, .. var additio
     await File.WriteAllTextAsync(output, JsonSerializer.Serialize(new ProbeRecord(Environment.CurrentDirectory, payload, additional)));
     return;
 }
-if (args is ["--dock-window", var windowOutput, var title])
+if (args is [var windowMode, var windowOutput, var title] && windowMode is "--dock-window" or "--dock-notify-window")
 {
     var ui = new Thread(() =>
     {
         var app = new Application();
         var window = new Window { Title = title, Width = 380, Height = 160 };
+        using var trayIcon = windowMode == "--dock-notify-window" ? new System.Windows.Forms.NotifyIcon
+        {
+            Icon = System.Drawing.SystemIcons.Application,
+            Text = "QingzhouDock tray activation fixture",
+            Visible = true
+        } : null;
+        if (trayIcon is not null)
+            trayIcon.MouseClick += (_, _) =>
+            {
+                File.WriteAllText(windowOutput + ".activated", Environment.ProcessId.ToString());
+                window.Show();
+                _ = window.Activate();
+            };
         window.Loaded += (_, _) =>
         {
             File.WriteAllText($"{windowOutput}.{Environment.ProcessId}.hwnd", new WindowInteropHelper(window).Handle.ToString());
+            if (trayIcon is not null)
+                _ = window.Dispatcher.BeginInvoke(window.Hide);
         };
         _ = app.Run(window);
     });
@@ -216,6 +231,19 @@ static async Task CheckApplicationWindowsAsync(IShellLaunchService launcher, str
         await WaitUntil(() => NativeCheck.Minimized(launchedChild), "pinned shortcut toggles the window of its verified launcher child");
         await Dispatch(starterRequest);
         await WaitUntil(() => !NativeCheck.Minimized(launchedChild), "launcher shortcut restores its existing child window");
+
+        var trayFixture = CopyFixtureExecutable(Path.Combine(root, "托盘应用"), "QingzhouDock.TrayTest.exe");
+        var trayRequest = Request(trayFixture, "notification", "Qingzhou notification area window", "--dock-notify-window");
+        await Dispatch(trayRequest);
+        var notificationWindow = await ReadWindow("notification");
+        await WaitUntil(() => !NativeCheck.Visible(notificationWindow), "notification fixture hides its existing window");
+        var marker = Path.Combine(root, "notification.activated");
+        await Dispatch(trayRequest);
+        await WaitUntil(() => File.Exists(marker) && NativeCheck.Visible(notificationWindow),
+            "Dock invokes the actual Windows notification icon and the application shows its existing window");
+        Check(File.ReadAllText(marker) == NativeCheck.WindowProcess(notificationWindow).ToString() &&
+            Directory.GetFiles(root, "notification.*.hwnd").Length == 1,
+            "Windows notification activation reaches the original process without launching another one");
     }
     finally
     {
@@ -233,12 +261,12 @@ static async Task CheckApplicationWindowsAsync(IShellLaunchService launcher, str
         finally { processes.ForEach(process => process.Dispose()); }
     }
 
-    LaunchRequest Request(string file, string name, string title)
+    LaunchRequest Request(string file, string name, string title, string mode = "--dock-window")
     {
         var item = DockFileItems.FromPath(file)!;
         return new(ShellIdentity.FromDockItem(item), item.Launch with
         {
-            Arguments = $"--dock-window \"{Path.Combine(root, name)}\" \"{title}\""
+            Arguments = $"{mode} \"{Path.Combine(root, name)}\" \"{title}\""
         }, Mode: ShellLaunchMode.ToggleApplication);
     }
 

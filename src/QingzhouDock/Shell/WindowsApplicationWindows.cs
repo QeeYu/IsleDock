@@ -77,7 +77,7 @@ internal sealed class WindowsApplicationWindows
             "dotnet.exe" or "java.exe" or "javaw.exe" or "python.exe" or "pythonw.exe" or "node.exe" or "electron.exe";
 
     internal ShellLaunchStatus? Toggle(string sourceId, string? executable, string? applicationId, bool chromiumBrowser,
-        Func<string, uint, long, bool>? matchChild = null)
+        CancellationToken cancellationToken, Func<string, uint, long, bool>? matchChild = null)
     {
         var processes = new Dictionary<uint, WindowsApplicationProcesses.Details>();
         var buffer = new StringBuilder(32768);
@@ -123,10 +123,7 @@ internal sealed class WindowsApplicationWindows
         }
 
         if (selected is not { } window)
-        {
-            bool runningWithoutWindow = needsTrayActivation && WindowsApplicationProcesses.IsRunning(executable!);
-            return multipleHidden || runningWithoutWindow ? ShellLaunchStatus.RestoreUnavailable : null;
-        }
+            return ActivateTray() ?? (multipleHidden ? ShellLaunchStatus.RestoreUnavailable : null);
         var destination = window.Handle;
         bool destinationVisible = IsWindowVisible(destination);
         if (Match(destination, destinationVisible, remembered: window == remembered) != window)
@@ -136,7 +133,7 @@ internal sealed class WindowsApplicationWindows
         if (IsIconic(destination))
             return QueueShow(destination, Restore);
         if (!destinationVisible)
-            return QueueShow(destination, Show);
+            return ActivateTray() ?? QueueShow(destination, Show);
         if (IsHungAppWindow(destination))
             return ShellLaunchStatus.RestoreUnavailable;
         if (GetLastActivePopup(destination) is var popup && popup != destination &&
@@ -151,6 +148,9 @@ internal sealed class WindowsApplicationWindows
         }
 
         return ShellLaunchStatus.Dispatched;
+
+        ShellLaunchStatus? ActivateTray() => executable is not null && !chromiumBrowser
+            ? WindowsTrayActivation.TryActivate(executable, needsTrayActivation, cancellationToken) : null;
 
         Window? MatchVisible(nint handle) => IsWindowVisible(handle) ? Match(handle, visible: true) : null;
 
@@ -182,9 +182,7 @@ internal sealed class WindowsApplicationWindows
                 return null;
             var details = ReadProcess(process);
             var matchesImage = executable is not null && details.Image is { } image &&
-                (string.Equals(image, executable, StringComparison.OrdinalIgnoreCase) ||
-                    (string.Equals(Path.GetFileName(image), Path.GetFileName(executable), StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(WindowsApplicationProcesses.CanonicalExecutable(image), executable, StringComparison.OrdinalIgnoreCase)));
+                WindowsApplicationProcesses.MatchesExecutable(image, executable);
 
             if (chromiumBrowser && GetWindowClass(handle) != "Chrome_WidgetWin_1")
                 return null;
