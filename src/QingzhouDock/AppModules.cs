@@ -57,4 +57,4 @@ public sealed record FolderPanelContext(
 
 public sealed record SettingsSurfaceContext(
     ConfigurationSession Configuration, IShellIconService Icons, Action<string> Notify,
-    WindowsSettingsRuntime? Runtime = null);
+    WindowsSettingsRuntime? Runtime = null, bool TaskbarReadOnly = false);

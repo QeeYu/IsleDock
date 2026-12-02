@@ -114,7 +114,65 @@ internal static class Program
         try { bridge.Save(applied, applied.Document); }
         catch (InvalidOperationException) { rejected = true; }
         Check(rejected, "An external engine configuration change prevents an outdated save");
+        CheckTaskbarQuickOptions(run, modules, session);
         Console.WriteLine($"Local taskbar test evidence: {run}");
+    }
+
+    private static void CheckTaskbarQuickOptions(string run, AppModules modules, ConfigurationSession session)
+    {
+        string path = Path.Combine(run, "quick-settings.json");
+        File.WriteAllText(path, """
+            {"desktop_appearance":{"accent":"clear","color":"#32649880"},"future":{"value":42}}
+            """, System.Text.Encoding.Unicode);
+        var taskbar = new TranslucentTaskbar(path);
+        var snapshot = taskbar.Read();
+        string? openedScene = null;
+        var entries = TaskbarTrayMenu.Build(snapshot, (original, edit) => taskbar.Save(original, edit), scene => openedScene = scene);
+        var scenarios = entries.OfType<QingzhouDock.Dock.DockMenuItem>().Where(item => item.Children is not null).ToArray();
+        Check(scenarios.Length == 7 && scenarios[0].Children!.Single(item => item.Title == "透明").Checked &&
+            scenarios[1].Children!.Any(item => item.Title == "启用此场景"), "Tray menu lists seven scenes with current effect and enable state");
+        scenarios[2].Children!.Single(item => item.Title == "色调与模糊设置…").Click!();
+        Check(openedScene == "maximized_window_appearance", "Tray color options open their exact scene in the full settings");
+        scenarios[0].Children!.Single(item => item.Title == "亚克力").Click!();
+        var updated = taskbar.Read().Document;
+        Check(updated["desktop_appearance"]!["accent"]!.GetValue<string>() == "acrylic" &&
+            updated["desktop_appearance"]!["color"]!.GetValue<string>() == "#32649880" &&
+            updated["future"]!["value"]!.GetValue<int>() == 42, "Tray effect applies directly and preserves the rest of the engine configuration");
+
+        File.WriteAllText(path, "{broken");
+        using (ISettingsSurface recovery = new DockSettingsSurface(new(session, modules.Icons, _ => { }), _ => true, taskbar))
+        {
+            var window = (Window)recovery;
+            recovery.ShowTaskbar();
+            Pump(40);
+            Click(window, "载入上次备份");
+            Click(window, "应用任务栏设置");
+            Check(taskbar.Read().Document["desktop_appearance"]!["accent"]!.GetValue<string>() == "clear" &&
+                JsonNode.DeepEquals(taskbar.ReadBackup(), snapshot.Document), "A damaged main configuration can be restored without rotating away the good backup");
+        }
+
+        using ISettingsSurface isolated = new DockSettingsSurface(new(session, modules.Icons, _ => { }, TaskbarReadOnly: true), _ => true, taskbar);
+        isolated.ShowTaskbar("start_opened_appearance");
+        Pump(40);
+        var readOnly = (Window)isolated;
+        Check(ComboAt(readOnly, "生效场景").SelectedIndex == 3 && !ComboAt(readOnly, "效果").IsEnabled &&
+            Button(readOnly, "应用任务栏设置") is null && Button(readOnly, "启动引擎") is { IsEnabled: false },
+            "An isolated profile can review the requested scene while taskbar writes and engine startup are inaccessible");
+
+        var beforeRace = taskbar.Read();
+        var first = (JsonObject)beforeRace.Document.DeepClone();
+        var second = (JsonObject)beforeRace.Document.DeepClone();
+        first["verbosity"] = "info";
+        second["verbosity"] = "debug";
+        int saved = 0;
+        Parallel.Invoke(() => TrySave(first), () => TrySave(second));
+        Check(saved == 1, "Two saves from the same snapshot cannot both succeed in the Dock process");
+
+        void TrySave(JsonObject edit)
+        {
+            try { taskbar.Save(beforeRace, edit); Interlocked.Increment(ref saved); }
+            catch (InvalidOperationException) { }
+        }
     }
 
     private static void CheckAnimationAndPanelSize(string run, AppModules modules)

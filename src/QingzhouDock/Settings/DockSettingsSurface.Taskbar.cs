@@ -17,12 +17,20 @@ internal sealed partial class DockSettingsSurface
     private string? taskbarMessage;
 
     private bool HasUnsavedTaskbarChanges => taskbarOriginal is not null && taskbarDraft is not null &&
-        !JsonNode.DeepEquals(taskbarOriginal.Document, taskbarDraft);
+        (!taskbarOriginal.IsValid || !JsonNode.DeepEquals(taskbarOriginal.Document, taskbarDraft));
 
-    void ISettingsSurface.ShowTaskbar()
+    void ISettingsSurface.ShowTaskbar(string? scene)
     {
+        if (!HasUnsavedTaskbarChanges)
+            ResetTaskbarDraft();
+        if (scene is not null && TranslucentTaskbar.Modes.Any(mode => mode.Key == scene))
+            taskbarMode = scene;
         ((ISettingsSurface)this).Show();
-        Navigation.SelectedItem = Navigation.Items.OfType<ListBoxItem>().Single(item => item.Tag is SettingsPage.Taskbar);
+        var item = Navigation.Items.OfType<ListBoxItem>().Single(row => row.Tag is SettingsPage.Taskbar);
+        if (ReferenceEquals(Navigation.SelectedItem, item))
+            RenderPage(resetScroll: true);
+        else
+            Navigation.SelectedItem = item;
     }
 
     private StackPanel BuildTaskbar()
@@ -50,11 +58,11 @@ internal sealed partial class DockSettingsSurface
         source.Margin = new Thickness(0, 12, 0, 6);
         engine.Children.Add(source);
         var engineActions = Actions();
-        engineActions.Children.Add(ActionButton("启动引擎", () =>
+        var start = ActionButton("启动引擎", () =>
         {
             try
             {
-                if (TranslucentTaskbar.IsRunning)
+                if (TranslucentTaskbar.RunningEngine == TranslucentTaskbar.EngineState.Installed)
                     UpdateStatus("TranslucentTB 已在运行。");
                 else
                 {
@@ -64,9 +72,11 @@ internal sealed partial class DockSettingsSurface
             }
             catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception))
             {
-                UpdateStatus("无法启动 TranslucentTB。");
+                UpdateStatus(exception.Message);
             }
-        }));
+        });
+        start.IsEnabled = !context.TaskbarReadOnly;
+        engineActions.Children.Add(start);
         engineActions.Children.Add(ActionButton("重新读取设置", () =>
         {
             if (HasUnsavedTaskbarChanges && !Confirm("重新读取会放弃正在编辑的任务栏设置。继续吗？"))
@@ -77,6 +87,7 @@ internal sealed partial class DockSettingsSurface
         engine.Children.Add(engineActions);
         var autoStart = Check("随泊屿 Dock 启动引擎", draft.Behavior.StartTaskbarEngineWithDock, value =>
             Stage(draft with { Behavior = draft.Behavior with { StartTaskbarEngineWithDock = value } }));
+        autoStart.IsEnabled = !context.TaskbarReadOnly;
         AutomationProperties.SetHelpText(autoStart, "使用底部的保存设置按钮保存此选项。已运行的引擎会继续使用。");
         engine.Children.Add(autoStart);
         AddSection(page, "引擎", engine);
@@ -98,6 +109,19 @@ internal sealed partial class DockSettingsSurface
         {
             UpdateStatus(taskbarMessage);
             page.Children.Add(status);
+            if (!context.TaskbarReadOnly && taskbar.HasBackup)
+            {
+                page.Children.Add(ActionButton("载入上次备份", () =>
+                {
+                    try
+                    {
+                        var backup = taskbar.ReadBackup();
+                        taskbarOriginal = taskbar.ReadForRecovery();
+                        ReplaceTaskbarDraft(backup, "已载入上次备份。点击应用生效。");
+                    }
+                    catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception)) { UpdateStatus(exception.Message); }
+                }));
+            }
             return page;
         }
 
@@ -108,21 +132,38 @@ internal sealed partial class DockSettingsSurface
                 taskbarMode = value;
                 modeView.Child = BuildTaskbarMode(UpdateStatus);
             });
+        modeView.IsEnabled = !context.TaskbarReadOnly;
         modeView.Child = BuildTaskbarMode(UpdateStatus);
         AddSection(page, "场景外观", ControlRow("生效场景", modePicker), modeView);
 
         var advanced = new Expander { Header = "高级设置", Margin = new Thickness(0, 0, 0, 16) };
         advanced.Content = BuildTaskbarAdvanced(UpdateStatus);
+        advanced.IsEnabled = !context.TaskbarReadOnly;
         page.Children.Add(advanced);
+
+        if (context.TaskbarReadOnly)
+        {
+            page.Children.Add(Text("当前是隔离配置。任务栏外观仅供查看。", 13, muted: true));
+            return page;
+        }
 
         var actions = Actions();
         apply = ActionButton("应用任务栏设置", () =>
         {
             try
             {
+                const string ignoreCrash = "disable_explorer_crash_detection";
+                if (taskbarDraft[ignoreCrash]?.GetValue<bool>() == true &&
+                    taskbarOriginal!.Document[ignoreCrash]?.GetValue<bool>() != true &&
+                    !Confirm("关闭崩溃检测后，资源管理器反复重启时，TranslucentTB 不会触发自动退出保护。确定继续吗？"))
+                    return;
                 taskbarOriginal = taskbar.Save(taskbarOriginal!, taskbarDraft);
-                bool active = TranslucentTaskbar.IsRunning;
-                UpdateStatus(active ? "已保存。正在运行的 TranslucentTB 会自动读取。" : "已保存。下次启动 TranslucentTB 时应用。");
+                UpdateStatus(TranslucentTaskbar.RunningEngine switch
+                {
+                    TranslucentTaskbar.EngineState.Installed => "已保存。正在运行的微软商店版会自动读取。",
+                    TranslucentTaskbar.EngineState.Other => "已保存至微软商店版。当前运行的是其他版本。",
+                    _ => "已保存。下次启动微软商店版 TranslucentTB 时应用。"
+                });
             }
             catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception))
             {

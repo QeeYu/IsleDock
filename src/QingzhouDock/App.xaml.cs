@@ -23,6 +23,7 @@ public partial class App : Application
     private AppModules? modules;
     private ConfigurationSession? configuration;
     private WindowsSettingsRuntime? settingsRuntime;
+    private bool taskbarReadOnly;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -33,6 +34,7 @@ public partial class App : Application
             var profile = Environment.GetEnvironmentVariable("QINGZHOU_DOCK_PROFILE_DIRECTORY");
             var defaultProfile = Path.TrimEndingDirectorySeparator(Path.GetFullPath(ConfigurationStore.DefaultDirectory));
             var hasProfileOverride = !string.IsNullOrWhiteSpace(profile);
+            taskbarReadOnly = hasProfileOverride;
             var profileDirectory = hasProfileOverride ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(profile!)) : defaultProfile;
             var isolated = hasProfileOverride && e.Args.Contains("--isolated-profile", StringComparer.OrdinalIgnoreCase) &&
                 !StringComparer.OrdinalIgnoreCase.Equals(profileDirectory, defaultProfile);
@@ -159,19 +161,55 @@ public partial class App : Application
         };
     }
 
-    private void ShowTrayMenu(ScreenPixelPoint cursor)
+    private void ShowTrayMenu(ScreenPixelPoint cursor) => ShowTrayMenu(cursor,
+    [
+        new(String("TraySettings"), ShowSettings, Icon: "\uE713"),
+        new("任务栏外观…", () => ShowTaskbarMenu(cursor), Icon: "\uE7F4"),
+        new(String("TrayShow"), LocateDock, Icon: "\uE80F"),
+        null,
+        new(String("TrayExit"), () => Dispatcher.BeginInvoke(RequestExit), Icon: "\uE8BB")
+    ]);
+
+    private void ShowTaskbarMenu(ScreenPixelPoint cursor)
+    {
+        var taskbar = TranslucentTaskbar.Installed;
+        if (taskbarReadOnly || !taskbar.Available)
+        {
+            OpenSettings(null, taskbar: true);
+            return;
+        }
+
+        IReadOnlyList<DockMenuItem?> items;
+        try
+        {
+            if (TranslucentTaskbar.RunningEngine == TranslucentTaskbar.EngineState.Other)
+            {
+                ShowTrayMenu(cursor, [new("当前运行的是其他版本的 TranslucentTB", Enabled: false),
+                    new("完整任务栏设置…", () => OpenSettings(null, taskbar: true), Icon: "\uE713")]);
+                return;
+            }
+            items = TaskbarTrayMenu.Build(taskbar.Read(), (snapshot, edit) =>
+            {
+                try { taskbar.Save(snapshot, edit); }
+                catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception)) { Notify(exception.Message); }
+            }, scene => OpenSettings(null, taskbar: true, scene: scene));
+        }
+        catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception))
+        {
+            items = [new("无法读取任务栏设置", Enabled: false),
+                new("完整任务栏设置…", () => OpenSettings(null, taskbar: true), Icon: "\uE713")];
+        }
+        ShowTrayMenu(cursor, items);
+    }
+
+    private void ShowTrayMenu(ScreenPixelPoint cursor, IReadOnlyList<DockMenuItem?> items)
     {
         if (configuration is null)
             return;
         trayMenu?.Close();
         var effective = configuration.Effective;
         var dark = effective.Layout.Theme == DockTheme.Dark || effective.Layout.Theme == DockTheme.System && DockWindow.SystemPrefersDark();
-        var menu = new DockMenuWindow([
-            new(String("TraySettings"), ShowSettings, Icon: "\uE713"),
-            new("任务栏外观", () => OpenSettings(null, taskbar: true), Icon: "\uE7F4"),
-            new(String("TrayShow"), LocateDock, Icon: "\uE80F"),
-            null,
-            new(String("TrayExit"), () => Dispatcher.BeginInvoke(RequestExit), Icon: "\uE8BB")],
+        var menu = new DockMenuWindow(items,
             new System.Windows.Media.FontFamily("Segoe UI Variable, Microsoft YaHei UI, Segoe UI"), 13,
             dark, effective.Behavior.ReduceMotion);
         trayMenu = menu;
@@ -229,14 +267,14 @@ public partial class App : Application
 
     private void ShowSettings() => OpenSettings(null);
 
-    private void OpenSettings(Guid? itemId, bool taskbar = false)
+    private void OpenSettings(Guid? itemId, bool taskbar = false, string? scene = null)
     {
         if (configuration is null || modules is null)
             return;
 
         settings ??= modules.CreateSettings?.Invoke(new SettingsSurfaceContext(
-            configuration, modules.Icons, Notify, settingsRuntime)) ?? new BootstrapSettingsSurface(configuration);
-        if (taskbar) settings.ShowTaskbar();
+            configuration, modules.Icons, Notify, settingsRuntime, taskbarReadOnly)) ?? new BootstrapSettingsSurface(configuration);
+        if (taskbar) settings.ShowTaskbar(scene);
         else if (itemId is { } item) settings.ShowItem(item);
         else settings.Show();
     }

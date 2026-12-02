@@ -34,6 +34,6 @@ public interface ISettingsSurface : IDisposable
 {
     void Show();
     void ShowItem(Guid itemId) => Show();
-    void ShowTaskbar() => Show();
+    void ShowTaskbar(string? scene = null) => Show();
     bool TryCloseForExit() => true;
 }

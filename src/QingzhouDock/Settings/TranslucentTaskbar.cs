@@ -1,8 +1,12 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace QingzhouDock.Settings;
 
@@ -12,6 +16,7 @@ internal sealed class TranslucentTaskbar(string configurationPath)
     private const int MaximumBytes = 2 * 1024 * 1024;
     private static readonly JsonDocumentOptions readOptions = new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
     private static readonly JsonSerializerOptions writeOptions = new() { WriteIndented = true };
+    private static readonly object saveGate = new();
 
     internal static readonly Mode[] Modes =
     [
@@ -43,21 +48,44 @@ internal sealed class TranslucentTaskbar(string configurationPath)
     private string BackupPath => Path.ChangeExtension(configurationPath, ".isledock.bak");
     internal bool HasBackup => File.Exists(BackupPath);
 
-    internal static bool IsRunning
+    internal static EngineState RunningEngine
     {
         get
         {
             using var current = Process.GetCurrentProcess();
             var candidates = Process.GetProcessesByName("TranslucentTB");
-            try { return candidates.Any(process => process.SessionId == current.SessionId); }
+            try
+            {
+                var result = EngineState.Stopped;
+                foreach (var process in candidates)
+                {
+                    try
+                    {
+                        if (process.SessionId != current.SessionId)
+                            continue;
+                        using var handle = OpenProcess(0x1000, false, (uint)process.Id);
+                        var name = new StringBuilder(256);
+                        uint length = (uint)name.Capacity;
+                        if (!handle.IsInvalid && GetPackageFamilyName(handle, ref length, name) == 0 &&
+                            string.Equals(name.ToString(), PackageFamily, StringComparison.OrdinalIgnoreCase))
+                            return EngineState.Installed;
+                        result = EngineState.Other;
+                    }
+                    catch (Exception exception) when (exception is Win32Exception or InvalidOperationException) { }
+                }
+                return result;
+            }
             finally { foreach (var process in candidates) process.Dispose(); }
         }
     }
 
     internal static void StartInstalled()
     {
-        if (IsRunning)
+        var running = RunningEngine;
+        if (running == EngineState.Installed)
             return;
+        if (running == EngineState.Other)
+            throw new InvalidOperationException("当前有其他版本的 TranslucentTB 正在运行。");
         using var process = Process.Start(new ProcessStartInfo($@"shell:AppsFolder\{PackageFamily}!TranslucentTB")
         {
             UseShellExecute = true
@@ -73,7 +101,25 @@ internal sealed class TranslucentTaskbar(string configurationPath)
     internal JsonObject ReadBackup() => ReadFile(BackupPath) is { } content
         ? Parse(content) : throw new InvalidOperationException("找不到任务栏设置备份。");
 
+    internal Snapshot ReadForRecovery()
+    {
+        byte[]? content = ReadFile(configurationPath);
+        if (content is null)
+            return new(null, Defaults());
+        try { return new(content, Parse(content)); }
+        catch (Exception exception) when (exception is JsonException or ArgumentException)
+        {
+            return new(content, new JsonObject(), IsValid: false);
+        }
+    }
+
     internal Snapshot Save(Snapshot original, JsonObject changes)
+    {
+        lock (saveGate)
+            return SaveCore(original, changes);
+    }
+
+    private Snapshot SaveCore(Snapshot original, JsonObject changes)
     {
         Validate(changes);
         if (!Available)
@@ -96,7 +142,17 @@ internal sealed class TranslucentTaskbar(string configurationPath)
             if (original.Bytes is null)
                 File.Move(staged, configurationPath);
             else
-                File.Replace(staged, configurationPath, BackupPath);
+            {
+                // This is the exact file displaced by the swap, even when the native engine writes after our last read.
+                string previous = Path.ChangeExtension(staged, ".bak");
+                File.Replace(staged, configurationPath, previous);
+                if (ReadFile(previous) is not { } replaced || !replaced.AsSpan().SequenceEqual(original.Bytes))
+                    throw new InvalidOperationException($"检测到同时保存。被替换的配置已保存在 {previous}。");
+                if (original.IsValid)
+                    File.Move(previous, BackupPath, overwrite: true);
+                else
+                    File.Delete(previous);
+            }
         }
         finally
         {
@@ -129,10 +185,9 @@ internal sealed class TranslucentTaskbar(string configurationPath)
 
     private static JsonObject Parse(byte[] bytes)
     {
-        ReadOnlySpan<byte> content = bytes;
-        if (content.StartsWith(new byte[] { 0xef, 0xbb, 0xbf }))
-            content = content[3..];
-        var root = JsonNode.Parse(content, documentOptions: readOptions) as JsonObject
+        using var content = new MemoryStream(bytes);
+        using var text = new StreamReader(content, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: true);
+        var root = JsonNode.Parse(text.ReadToEnd(), documentOptions: readOptions) as JsonObject
             ?? throw new JsonException("任务栏配置须为 JSON 对象。");
         Validate(root);
         return root;
@@ -261,7 +316,15 @@ internal sealed class TranslucentTaskbar(string configurationPath)
         return false;
     }
 
-    internal sealed record Snapshot(byte[]? Bytes, JsonObject Document);
+    internal sealed record Snapshot(byte[]? Bytes, JsonObject Document, bool IsValid = true);
+
+    internal enum EngineState { Stopped, Installed, Other }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint processId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetPackageFamilyName(SafeProcessHandle process, ref uint length, StringBuilder name);
 
     internal sealed record Mode(string Key, string Label, string Accent, bool Enabled, bool Line, bool Peek, bool Rules = false)
     {
