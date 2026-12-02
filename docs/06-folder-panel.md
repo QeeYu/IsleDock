@@ -1,6 +1,6 @@
 # 06 · 文件夹面板
 
-轻舟 Dock 0.1.0 的文件夹面板由 `src/QingzhouDock/FolderPanel` 实现。正常入口由 `AppModules.CreateFolderPanel` 注册，目录、图标、启动和菜单分别使用 04 的生产服务。顶层项选择“在资源管理器中打开”时，由 05 直接走统一启动入口。
+泊屿 Dock 的文件夹面板由 `src/QingzhouDock/FolderPanel` 实现。正常入口由 `AppModules.CreateFolderPanel` 注册，目录、图标、启动和菜单分别使用 04 的生产服务。顶层项选择“在资源管理器中打开”时，由 05 直接走统一启动入口。
 
 ## 交互
 
