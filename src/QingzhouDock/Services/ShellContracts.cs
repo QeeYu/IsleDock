@@ -16,7 +16,7 @@ public sealed record LaunchRequest(
     ShellSourceIdentity Source, DockLaunchTarget Launch, long Generation = 0, nint OwnerHwnd = 0,
     ShellLaunchMode Mode = ShellLaunchMode.Open);
 
-public enum ShellLaunchStatus { Dispatched, Missing, AccessDenied, Canceled, Unavailable, Failed }
+public enum ShellLaunchStatus { Dispatched, Missing, AccessDenied, Canceled, Unavailable, Failed, RestoreUnavailable }
 public sealed record LaunchResult(long Generation, ShellLaunchStatus Status, int? NativeError = null);
 
 public interface IShellLaunchService

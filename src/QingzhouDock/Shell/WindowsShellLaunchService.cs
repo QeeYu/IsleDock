@@ -77,8 +77,8 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
                     (appsFolderTarget ?? WindowsApplicationProperties.ReadAppsFolderId(pidl)) is { } applicationId)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (applicationWindows.TryToggle(request.Source.StableId, null, applicationId, chromiumBrowser: false))
-                        return new(request.Generation, ShellLaunchStatus.Dispatched);
+                    if (applicationWindows.Toggle(request.Source.StableId, null, applicationId, chromiumBrowser: false) is { } status)
+                        return new(request.Generation, status);
                 }
             }
             else
@@ -124,8 +124,8 @@ public sealed class WindowsShellLaunchService : IShellLaunchService, IDisposable
                     {
                         var matchChild = trackedExecutable is null ? null :
                             applicationProcesses.MatchChildren(request.Source.StableId, trackedExecutable, trackedArguments);
-                        if (applicationWindows.TryToggle(request.Source.StableId, executable, applicationId, browser, matchChild))
-                            return new(request.Generation, ShellLaunchStatus.Dispatched);
+                        if (applicationWindows.Toggle(request.Source.StableId, executable, applicationId, browser, matchChild) is { } status)
+                            return new(request.Generation, status);
                     }
 
                     if (request.Mode == ShellLaunchMode.NewWindow && (isExecutable || applicationId is not null))

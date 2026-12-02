@@ -125,13 +125,14 @@ static Fixture MakeFixture(string root)
     return new(root, list, empty, pressure, executable, shortcut, broken, webShortcut, text, workingDirectory, shortcutOutput);
 }
 
-static string CopyFixtureExecutable(string directory)
+static string CopyFixtureExecutable(string directory, string executableName = "ShellChecks.exe")
 {
     Directory.CreateDirectory(directory);
     foreach (var name in new[] { "ShellChecks.exe", "ShellChecks.dll", "ShellChecks.deps.json",
         "ShellChecks.runtimeconfig.json", "QingzhouDock.dll" })
-        File.Copy(Path.Combine(AppContext.BaseDirectory, name), Path.Combine(directory, name));
-    return Path.Combine(directory, "ShellChecks.exe");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, name), Path.Combine(directory,
+            name == "ShellChecks.exe" ? executableName : name));
+    return Path.Combine(directory, executableName);
 }
 
 static async Task CheckApplicationWindowsAsync(IShellLaunchService launcher, string root)
@@ -185,6 +186,28 @@ static async Task CheckApplicationWindowsAsync(IShellLaunchService launcher, str
         var second = await ReadWindow("ordinary", main);
         Check(second != main && NativeCheck.Exists(main) && !NativeCheck.Visible(main),
             "New-window mode launches another ordinary executable window while the original remains hidden");
+
+        foreach (var application in new[] { "QQ", "Weixin" })
+        {
+            var executable = CopyFixtureExecutable(Path.Combine(root, application), application + ".exe");
+            var request = Request(executable, application, "Qingzhou tray window");
+            await Dispatch(request);
+            var window = await ReadWindow(application);
+            await FocusFixture(window, "tray fixture receives foreground");
+            await Dispatch(request);
+            await WaitUntil(() => NativeCheck.Minimized(window), "tray fixture can be minimized normally");
+            await Dispatch(request);
+            await WaitUntil(() => !NativeCheck.Minimized(window), "tray fixture can be restored from the taskbar");
+            await HideToTray(window);
+
+            using var freshLauncher = new WindowsShellLaunchService();
+            var remembered = await launcher.LaunchAsync(request).WaitAsync(TimeSpan.FromSeconds(8));
+            var firstClick = await freshLauncher.LaunchAsync(request).WaitAsync(TimeSpan.FromSeconds(8));
+            Check(remembered.Status == ShellLaunchStatus.RestoreUnavailable &&
+                firstClick.Status == ShellLaunchStatus.RestoreUnavailable && !NativeCheck.Visible(window) &&
+                Directory.GetFiles(root, application + ".*.hwnd").Length == 1,
+                $"{application} tray hide stays under the application's control without opening another process");
+        }
 
         await Dispatch(starterRequest);
         var launchedChild = await ReadWindow("child");

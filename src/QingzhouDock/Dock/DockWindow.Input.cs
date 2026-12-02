@@ -392,6 +392,7 @@ internal sealed partial class DockWindow
                 ShellLaunchStatus.Dispatched or ShellLaunchStatus.Canceled => null,
                 ShellLaunchStatus.Missing => "找不到启动目标。",
                 ShellLaunchStatus.AccessDenied => "没有打开权限。",
+                ShellLaunchStatus.RestoreUnavailable => "应用已运行，请通过系统托盘打开。",
                 ShellLaunchStatus.Unavailable => "Windows 启动服务当前不可用。",
                 _ => "启动失败。"
             };

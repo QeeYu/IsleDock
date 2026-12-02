@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using QingzhouDock.Services;
 
 namespace QingzhouDock.Shell;
 
@@ -75,27 +76,29 @@ internal sealed class WindowsApplicationWindows
             "msiexec.exe" or "explorer.exe" or "control.exe" or "wt.exe" or "mshta.exe" or "mmc.exe" or
             "dotnet.exe" or "java.exe" or "javaw.exe" or "python.exe" or "pythonw.exe" or "node.exe" or "electron.exe";
 
-    internal bool TryToggle(string sourceId, string? executable, string? applicationId, bool chromiumBrowser,
+    internal ShellLaunchStatus? Toggle(string sourceId, string? executable, string? applicationId, bool chromiumBrowser,
         Func<string, uint, long, bool>? matchChild = null)
     {
         var processes = new Dictionary<uint, WindowsApplicationProcesses.Details>();
         var buffer = new StringBuilder(32768);
+        // To undo a tray hide, these apps need their own activation handler to restore input as well as visibility.
+        bool needsTrayActivation = Path.GetFileName(executable)?.ToLowerInvariant() is "qq.exe" or "wechat.exe" or "weixin.exe";
         var foreground = GetForegroundWindow();
         var active = MatchVisible(foreground) ?? MatchVisible(GetAncestor(foreground, RootOwner));
         if (active is { } current && GetForegroundWindow() == foreground && !IsIconic(current.Handle))
         {
             Remember(sourceId, current);
-            return ShowWindowAsync(current.Handle, Minimize);
+            return QueueShow(current.Handle, Minimize);
         }
 
         Window? remembered = lastWindows.TryGetValue(sourceId, out var last) &&
             Match(last.Handle, IsWindowVisible(last.Handle), remembered: true) == last ? last : null;
         Window? selected = remembered is { } previous && IsWindowVisible(previous.Handle) ? previous : null;
+        bool multipleHidden = false;
         if (selected is null)
         {
             Window? minimized = null;
             Window? hidden = null;
-            bool multipleHidden = false;
             _ = EnumWindows((handle, _) =>
             {
                 bool visible = IsWindowVisible(handle);
@@ -120,20 +123,25 @@ internal sealed class WindowsApplicationWindows
         }
 
         if (selected is not { } window)
-            return false;
+        {
+            bool runningWithoutWindow = needsTrayActivation && WindowsApplicationProcesses.IsRunning(executable!);
+            return multipleHidden || runningWithoutWindow ? ShellLaunchStatus.RestoreUnavailable : null;
+        }
         var destination = window.Handle;
         bool destinationVisible = IsWindowVisible(destination);
         if (Match(destination, destinationVisible, remembered: window == remembered) != window)
-            return false;
+            return ShellLaunchStatus.RestoreUnavailable;
 
         Remember(sourceId, window);
         if (IsIconic(destination))
-            _ = ShowWindowAsync(destination, Restore);
-        else if (!destinationVisible)
-            _ = ShowWindowAsync(destination, Show);
-        else if (GetLastActivePopup(destination) is var popup && popup != destination &&
+            return QueueShow(destination, Restore);
+        if (!destinationVisible)
+            return QueueShow(destination, Show);
+        if (IsHungAppWindow(destination))
+            return ShellLaunchStatus.RestoreUnavailable;
+        if (GetLastActivePopup(destination) is var popup && popup != destination &&
             ProcessId(popup) == window.ProcessId && IsWindowVisible(popup) && IsOnCurrentDesktop(popup) &&
-            (GetWindowLongPtr(popup, ExtendedStyleIndex) & NoActivate) == 0)
+            (GetWindowLongPtr(popup, ExtendedStyleIndex) & NoActivate) == 0 && !IsHungAppWindow(popup))
             destination = popup;
 
         if (!SetForegroundWindow(destination))
@@ -142,7 +150,7 @@ internal sealed class WindowsApplicationWindows
             _ = FlashWindowEx(in flash);
         }
 
-        return true;
+        return ShellLaunchStatus.Dispatched;
 
         Window? MatchVisible(nint handle) => IsWindowVisible(handle) ? Match(handle, visible: true) : null;
 
@@ -162,6 +170,8 @@ internal sealed class WindowsApplicationWindows
                 (GetWindowTextLengthW(handle) == 0 && !caption)))
                 return null;
 
+            if (!visible && needsTrayActivation)
+                return null;
             // Unfamiliar hidden windows need stronger evidence that they represent the application's UI.
             if (!visible && !remembered && ((!appWindow && !caption) || GetWindow(handle, Owner) != 0 ||
                 GetWindowTextLengthW(handle) == 0))
@@ -223,6 +233,10 @@ internal sealed class WindowsApplicationWindows
             return found;
         }
     }
+
+    private static ShellLaunchStatus QueueShow(nint window, int command) =>
+        !IsHungAppWindow(window) && ShowWindowAsync(window, command)
+            ? ShellLaunchStatus.Dispatched : ShellLaunchStatus.RestoreUnavailable;
 
     private void Remember(string sourceId, Window window)
     {
@@ -294,6 +308,10 @@ internal sealed class WindowsApplicationWindows
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsIconic(nint window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsHungAppWindow(nint window);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

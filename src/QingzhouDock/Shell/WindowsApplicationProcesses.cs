@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -79,6 +80,23 @@ internal sealed class WindowsApplicationProcesses : IDisposable
         uint length = (uint)buffer.Capacity;
         var appId = withAppId && GetApplicationUserModelId(handle, ref length, buffer) == 0 ? buffer.ToString() : null;
         return new(image, appId, started);
+    }
+
+    internal static bool IsRunning(string executable)
+    {
+        var candidates = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(executable));
+        try
+        {
+            var buffer = new StringBuilder(32768);
+            return candidates.Any(candidate => Read((uint)candidate.Id, buffer, withAppId: false).Image is { } image &&
+                (string.Equals(image, executable, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(CanonicalExecutable(image), executable, StringComparison.OrdinalIgnoreCase)));
+        }
+        finally
+        {
+            foreach (var candidate in candidates)
+                candidate.Dispose();
+        }
     }
 
     private static string? ReadImage(SafeProcessHandle process, StringBuilder buffer)
