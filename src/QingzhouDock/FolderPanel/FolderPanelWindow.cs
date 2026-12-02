@@ -26,6 +26,7 @@ internal sealed partial class FolderPanelWindow : Window
     private const string AccentColor = "FolderPanelAccent";
     private const double OpeningMilliseconds = 210;
     private const double SideOpeningMilliseconds = 170;
+    private const double SwitchOpeningMilliseconds = 160;
 
     private readonly Grid openingHost = new() { Focusable = true };
     private readonly Grid openingScene = new();
@@ -127,7 +128,7 @@ internal sealed partial class FolderPanelWindow : Window
     }
 
     internal void PrepareOpening(FolderPanelPlacement placement, ScreenPixelRect anchor, ScreenPixelPoint? sourcePoint,
-        DockBehavior behavior, bool sidePane)
+        DockBehavior behavior, bool sidePane, bool switching = false)
     {
         CancelOpening();
         if (retainedFrameNeedsClear && !PanelNative.ClearHiddenLayeredSurface(Handle))
@@ -142,18 +143,19 @@ internal sealed partial class FolderPanelWindow : Window
         var height = (bounds.Bottom - bounds.Top) / placement.Scale;
         double originX = sourcePoint?.X ?? (anchor.Left + (double)anchor.Right) / 2;
         double originY = sourcePoint?.Y ?? (anchor.Top + (double)anchor.Bottom) / 2;
-        double startingScale = Math.Clamp(44 / Math.Max(width, height), .19, .35);
+        double startingScale = switching ? .8 : Math.Clamp(44 / Math.Max(width, height), .19, .35);
         var x = Math.Clamp((originX - bounds.Left) / placement.Scale - width * startingScale / 2, 0, width * (1 - startingScale));
         var y = Math.Clamp((originY - bounds.Top) / placement.Scale - height * startingScale / 2, 0, height * (1 - startingScale));
+        var duration = switching ? SwitchOpeningMilliseconds : sidePane ? SideOpeningMilliseconds : OpeningMilliseconds;
         var reveal = new Opening(new Matrix(startingScale, 0, 0, startingScale, x, y),
-            behavior.ScaleAnimationDuration(sidePane ? SideOpeningMilliseconds : OpeningMilliseconds));
+            behavior.ScaleAnimationDuration(duration), switching ? .9 : .72);
         Volatile.Write(ref opening, reveal);
         Viewport.PauseIconPresentation(true);
         // Keep the laid-out panel as one cached scene while it moves and scales.
         double pixels = (double)(bounds.Right - bounds.Left) * (bounds.Bottom - bounds.Top);
         openingScene.CacheMode = new BitmapCache(Math.Min(1, Math.Sqrt(2_000_000 / pixels)));
         openingScene.RenderTransform = reveal.Transform;
-        openingScene.Opacity = Opening.InitialOpacity;
+        openingScene.Opacity = reveal.InitialOpacity;
     }
 
     internal void RevealOpening()
@@ -235,12 +237,11 @@ internal sealed partial class FolderPanelWindow : Window
         var original = reveal.Initial;
         var scale = 1 - (1 - original.M11) * distance;
         reveal.Transform.Matrix = new Matrix(scale, 0, 0, scale, original.OffsetX * distance, original.OffsetY * distance);
-        openingScene.Opacity = 1 - (1 - Opening.InitialOpacity) * distance * remaining;
+        openingScene.Opacity = 1 - (1 - reveal.InitialOpacity) * distance * remaining;
     }
 
-    private sealed record Opening(Matrix Initial, double DurationMilliseconds)
+    private sealed record Opening(Matrix Initial, double DurationMilliseconds, double InitialOpacity)
     {
-        internal const double InitialOpacity = .72;
         internal MatrixTransform Transform { get; } = new(Initial);
         internal int FrameQueued;
     }

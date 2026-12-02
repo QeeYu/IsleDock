@@ -150,13 +150,23 @@ internal sealed class DockFolderPanel : IFolderPanel
             StartRead(level);
     }
 
-    private bool ShowOpening()
+    private bool ShowOpening(bool initialLayout)
     {
         var panel = window!;
-        if (panel.IsVisible)
+        var switching = panel.IsVisible;
+        if (switching && !initialLayout)
             return true;
         if (current is not { } request || placement is not { } frame)
             return false;
+
+        if (switching)
+        {
+            panel.PrepareOpening(frame, request.Anchor.Bounds, openingOrigin, context.Configuration.Effective.Behavior,
+                sidePane: parentPane is not null, switching: true);
+            panel.RevealOpening();
+            return true;
+        }
+
         if (!panel.MoveTo(frame, UseDesktopLayer))
         {
             Close(request.Generation);
@@ -673,7 +683,9 @@ internal sealed class DockFolderPanel : IFolderPanel
         level.FirstItemMs = null;
         level.CompleteMs = null;
         PresentLevel(level);
-        _ = ShowProgressAfterDelayAsync(level, generation, cancellation.Token);
+        // During a switch, keep the previous visual until the new contents or final status are ready.
+        if (!deferredOpeningLayout || !window!.IsVisible)
+            _ = ShowProgressAfterDelayAsync(level, generation, cancellation.Token);
         _ = ReadAsync(level, generation, cancellation.Token);
     }
 
@@ -817,7 +829,7 @@ internal sealed class DockFolderPanel : IFolderPanel
         if (!Reposition())
             return;
         RestoreScroll(level, initialLayout ? level.Scroll : anchor);
-        if (!ShowOpening())
+        if (!ShowOpening(initialLayout))
             return;
         if (parentPane is null && sidePane is null && path.Count == 1 &&
             level.Entries.Any(entry => entry.Kind == DockItemKind.Folder) && CanUseSidePane())
@@ -901,7 +913,7 @@ internal sealed class DockFolderPanel : IFolderPanel
             }
         }
         if (refreshPlacement && readyToReveal)
-            ShowOpening();
+            ShowOpening(initialLayout);
     }
 
     private void ShowNavigationNotice(string notice)
