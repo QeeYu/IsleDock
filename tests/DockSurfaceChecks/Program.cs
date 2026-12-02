@@ -14,6 +14,7 @@ using QingzhouDock;
 using QingzhouDock.Configuration;
 using QingzhouDock.Dock;
 using QingzhouDock.Services;
+using QingzhouDock.Shell;
 
 internal static class Program
 {
@@ -37,6 +38,8 @@ internal static class Program
             };
             SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
             using var services = new AppModules();
+            if (args is ["--folder-drop"])
+                return CheckFolderDrop(app, services);
             if (args is ["--integration", var fixtureRoot, var evidence])
                 return VerifyIntegration(app, services, fixtureRoot, evidence);
             if (args is ["--desktop-pixels"] or ["--desktop-pixels", "--wait-on-desktop"] or
@@ -180,6 +183,74 @@ internal static class Program
             Console.Error.WriteLine(error);
             return 1;
         }
+    }
+
+    private static int CheckFolderDrop(Application app, AppModules services)
+    {
+        var fixture = Directory.CreateTempSubdirectory("qingzhou-drop-check-");
+        try
+        {
+            var destination = fixture.CreateSubdirectory("destination").FullName;
+            var folder = Item("拖入测试文件夹", DockItemKind.Folder) with
+            {
+                Source = new(DockSourceKind.FileSystem, destination), FolderOpenMode = FolderOpenMode.Explorer
+            };
+            var configuration = new DockConfiguration { Items = [folder], Behavior = new(SuppressInFullscreen: false) };
+            var session = new ConfigurationSession(new ConfigurationStore(fixture.FullName), new(configuration, ConfigurationLoadStatus.Loaded));
+            using var panel = new DemoPanel();
+            var calls = new DemoLauncher(null);
+            var context = new DockSurfaceContext(session, panel, calls, calls, () => { }, Console.WriteLine);
+            using var dock = services.CreateDock!(context);
+            dock.Show();
+            Pump();
+            var window = AppDockWindow(app);
+            var tile = Tile(window, folder.DisplayName);
+            var marker = (Border)window.FindName("DropMarker");
+            var constructor = typeof(DragEventArgs).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
+                [typeof(IDataObject), typeof(DragDropKeyStates), typeof(DragDropEffects), typeof(DependencyObject), typeof(Point)], null)!;
+
+            DragDropEffects Raise(RoutedEvent routedEvent, IDataObject data, DragDropKeyStates keys)
+            {
+                var e = (DragEventArgs)constructor.Invoke([data, keys, DragDropEffects.Copy | DragDropEffects.Move, tile,
+                    new Point(tile.ActualWidth / 2, tile.ActualHeight / 2)]);
+                e.RoutedEvent = routedEvent;
+                tile.RaiseEvent(e);
+                Check(e.Handled, "folder drag is handled by the Dock");
+                return e.Effects;
+            }
+
+            var copied = Path.Combine(fixture.FullName, "copy.txt");
+            var moved = Path.Combine(fixture.FullName, "move.txt");
+            var movedFolder = fixture.CreateSubdirectory("move-folder").FullName;
+            File.WriteAllText(copied, "copy contents");
+            File.WriteAllText(moved, "move contents");
+            File.WriteAllText(Path.Combine(movedFolder, "child.txt"), "child contents");
+            var move = new DataObject(DataFormats.FileDrop, new[] { moved, movedFolder });
+            var nativeCopy = WindowsShellFileActions.CreateClipboardData(copied, move: false);
+            try
+            {
+                var copy = new DataObject(nativeCopy);
+                Check(Raise(DragDrop.PreviewDragOverEvent, copy, DragDropKeyStates.ControlKey | DragDropKeyStates.LeftMouseButton) == DragDropEffects.Copy &&
+                    marker.IsVisible && marker.BorderThickness.Left == 2, "Ctrl shows copy feedback and highlights the destination tile");
+                Raise(DragDrop.PreviewDropEvent, copy, DragDropKeyStates.ControlKey);
+                var copiedTo = Path.Combine(destination, "copy.txt");
+                Check(WaitFor(() => File.Exists(copiedTo)) && File.Exists(copied) && File.ReadAllText(copiedTo) == "copy contents",
+                    "Windows copies a native Shell drop and preserves the original");
+            }
+            finally { Marshal.ReleaseComObject(nativeCopy); }
+            Check(!marker.IsVisible, "the drag highlight clears after dropping");
+
+            Check(Raise(DragDrop.PreviewDragOverEvent, move, DragDropKeyStates.LeftMouseButton) == DragDropEffects.Move,
+                "same-volume drop defaults to move");
+            Raise(DragDrop.PreviewDropEvent, move, DragDropKeyStates.None);
+            Check(WaitFor(() => !File.Exists(moved) && !Directory.Exists(movedFolder)) &&
+                File.ReadAllText(Path.Combine(destination, "move.txt")) == "move contents" &&
+                File.ReadAllText(Path.Combine(destination, "move-folder", "child.txt")) == "child contents",
+                "Windows moves multiple files and folders into the Dock destination");
+            Check(session.Effective.Items.SequenceEqual(configuration.Items), "dropping onto a folder does not pin any dragged item");
+            return 0;
+        }
+        finally { fixture.Delete(recursive: true); }
     }
 
     private static int VerifyIntegration(Application app, AppModules services, string fixtureRoot, string evidence)

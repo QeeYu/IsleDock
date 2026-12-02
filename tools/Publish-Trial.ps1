@@ -1,6 +1,6 @@
 param(
     [string] $OutputDirectory = (Join-Path $PSScriptRoot '../artifacts/releases'),
-    [string] $Version = '0.1.0-preview.14'
+    [string] $Version = '0.1.0-preview.15'
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid release version.' }

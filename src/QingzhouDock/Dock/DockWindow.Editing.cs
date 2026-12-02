@@ -34,7 +34,11 @@ internal sealed partial class DockWindow
         };
         Bar.PreviewMouseRightButtonUp += OpenDockMenu;
         Bar.PreviewDragOver += DragOverDock;
-        Bar.PreviewDragLeave += (_, _) => ClearDropMarker();
+        Bar.PreviewDragLeave += (_, _) =>
+        {
+            EndFolderDrop();
+            ClearDropMarker();
+        };
         Bar.PreviewDrop += DropOnDock;
     }
 
@@ -42,6 +46,7 @@ internal sealed partial class DockWindow
     {
         CancelPositionDrag();
         CloseDockMenu();
+        EndFolderDrop();
         dropFileActions?.Dispose();
     }
 

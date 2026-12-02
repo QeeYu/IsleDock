@@ -1,10 +1,12 @@
 using System.Collections.Immutable;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using QingzhouDock.Configuration;
 using QingzhouDock.Services;
 using QingzhouDock.Shell;
+using NativeDataObject = System.Runtime.InteropServices.ComTypes.IDataObject;
 
 namespace QingzhouDock.Dock;
 
@@ -14,6 +16,8 @@ internal sealed partial class DockWindow
     private Guid? draggedItemId;
     private TileDrag? tileDrag;
     private long recycleGeneration;
+    private WindowsFolderDropTarget? folderDrop;
+    private string? folderDropPath;
 
     private void EnableTileDrag(DockTile tile)
     {
@@ -55,19 +59,25 @@ internal sealed partial class DockWindow
     private void DragOverDock(object sender, DragEventArgs e)
     {
         DropTarget drop = GetDropTarget(e);
-        e.Effects = drop.Effect;
+        if (drop.FolderPath is { } path)
+            e.Effects = UpdateFolderDrop(e, path, complete: false);
+        else
+        {
+            EndFolderDrop();
+            e.Effects = drop.Effect;
+        }
         e.Handled = true;
-        if (drop.Effect == DragDropEffects.None)
+        if (e.Effects == DragDropEffects.None)
         {
             ClearDropMarker();
             return;
         }
 
         StopDockHover();
-        if (drop.Recycle is { } bin)
+        if (drop.FileTarget is { } tile)
         {
-            var origin = bin.Button.TranslatePoint(new Point(), this);
-            SetDropMarker(origin, bin.Button.ActualWidth, bin.Button.ActualHeight, isRecycle: true);
+            var origin = tile.Button.TranslatePoint(new Point(), this);
+            SetDropMarker(origin, tile.Button.ActualWidth, tile.Button.ActualHeight, highlightTile: true);
             return;
         }
 
@@ -92,9 +102,17 @@ internal sealed partial class DockWindow
     private async void DropOnDock(object sender, DragEventArgs e)
     {
         DropTarget drop = GetDropTarget(e);
-        e.Effects = drop.Effect;
         e.Handled = true;
         ClearDropMarker();
+        if (drop.FolderPath is { } path)
+        {
+            try { e.Effects = UpdateFolderDrop(e, path, complete: true); }
+            finally { EndFolderDrop(); }
+            return;
+        }
+
+        EndFolderDrop();
+        e.Effects = drop.Effect;
         if (drop.Effect == DragDropEffects.None)
             return;
 
@@ -108,7 +126,7 @@ internal sealed partial class DockWindow
         if (e.Data.GetData(DataFormats.FileDrop, autoConvert: false) is not string[] paths)
             return;
 
-        if (drop.Recycle is not null)
+        if (drop.FileTarget is not null)
             await RecyclePaths(paths);
         else
             await SaveDockChange(configuration => PinPaths(configuration, paths, before));
@@ -119,21 +137,69 @@ internal sealed partial class DockWindow
         if (!expanded || MenuOpen || positionDrag is not null)
             return new(DragDropEffects.None);
 
-        DockTile? before = TileAfter(e.GetPosition(Slots));
         if (draggedItemId is { } ownItem && e.Data.GetData(ReorderFormat, autoConvert: false) is string ownId &&
             Guid.TryParse(ownId, out Guid id) && id == ownItem)
-            return new(e.AllowedEffects & DragDropEffects.Move, before, id);
+            return new(e.AllowedEffects & DragDropEffects.Move, TileAfter(e.GetPosition(Slots)), id);
 
         if (!e.Data.GetDataPresent(DataFormats.FileDrop, autoConvert: false))
             return new(DragDropEffects.None);
 
-        // The Dock performs the file action. The drag source keeps ownership of its data.
         DragDropEffects allowed = e.AllowedEffects;
-        DragDropEffects effect = allowed.HasFlag(DragDropEffects.Link) ? DragDropEffects.Link : allowed & DragDropEffects.Copy;
         Button? over = ButtonFrom(e.OriginalSource);
-        DockTile? bin = tiles.Values.FirstOrDefault(tile => ReferenceEquals(tile.Button, over) &&
-            tile.Item.Source.KnownLocation == DockKnownLocation.RecycleBin);
-        return new(effect, before, Recycle: bin);
+        var tile = over is null ? null : tiles.Values.FirstOrDefault(candidate => ReferenceEquals(candidate.Button, over));
+        if (tile?.Item is { Kind: DockItemKind.Folder, Source: { Kind: DockSourceKind.FileSystem, Path: { } path } } &&
+            Path.IsPathFullyQualified(path))
+            return new(allowed, FileTarget: tile, FolderPath: path);
+
+        // For pinning and the Recycle Bin the Dock owns the operation and preserves the source's drag data.
+        DragDropEffects effect = allowed.HasFlag(DragDropEffects.Link) ? DragDropEffects.Link : allowed & DragDropEffects.Copy;
+        return tile?.Item.Source.KnownLocation == DockKnownLocation.RecycleBin
+            ? new(effect, FileTarget: tile)
+            : new(effect, TileAfter(e.GetPosition(Slots)));
+    }
+
+    private DragDropEffects UpdateFolderDrop(DragEventArgs e, string path, bool complete)
+    {
+        if (e.Data is not NativeDataObject data)
+            return DragDropEffects.None;
+
+        try
+        {
+            var point = PointToScreen(e.GetPosition(this));
+            if (!StringComparer.OrdinalIgnoreCase.Equals(folderDropPath, path))
+            {
+                EndFolderDrop();
+                folderDropPath = path;
+                folderDrop = WindowsFolderDropTarget.TryOpen(path);
+                var effect = folderDrop?.Enter(data, e.KeyStates, point, e.AllowedEffects) ?? DragDropEffects.None;
+                if (!complete || effect == DragDropEffects.None)
+                    return effect;
+            }
+
+            if (folderDrop is not { } target)
+                return DragDropEffects.None;
+            if (!complete)
+                return target.Over(e.KeyStates, point, e.AllowedEffects);
+
+            // The native drop can pump messages while showing its copy or conflict UI.
+            folderDrop = null;
+            using (target)
+                return target.Drop(data, e.KeyStates, point, e.AllowedEffects);
+        }
+        catch (COMException)
+        {
+            if (complete && !disposed)
+                context.Notify($"无法将项目拖入文件夹 · {Path.GetFileName(path)}");
+            return DragDropEffects.None;
+        }
+    }
+
+    private void EndFolderDrop()
+    {
+        var target = folderDrop;
+        folderDropPath = null;
+        folderDrop = null;
+        target?.Dispose();
     }
 
     private DockTile? TileAfter(Point pointer)
@@ -150,16 +216,16 @@ internal sealed partial class DockWindow
         return null;
     }
 
-    private void SetDropMarker(Point origin, double width, double height, bool isRecycle = false)
+    private void SetDropMarker(Point origin, double width, double height, bool highlightTile = false)
     {
         Canvas.SetLeft(DropMarker, origin.X);
         Canvas.SetTop(DropMarker, origin.Y);
         DropMarker.Width = width;
         DropMarker.Height = height;
-        DropMarker.CornerRadius = new CornerRadius(isRecycle ? 6 : 2);
-        DropMarker.BorderThickness = new Thickness(isRecycle ? 2 : 0);
+        DropMarker.CornerRadius = new CornerRadius(highlightTile ? 6 : 2);
+        DropMarker.BorderThickness = new Thickness(highlightTile ? 2 : 0);
         DropMarker.SetResourceReference(Border.BorderBrushProperty, "DockFocus");
-        if (isRecycle)
+        if (highlightTile)
             DropMarker.Background = System.Windows.Media.Brushes.Transparent;
         else
             DropMarker.SetResourceReference(Border.BackgroundProperty, "DockFocus");
@@ -223,5 +289,6 @@ internal sealed partial class DockWindow
     }
 
     private sealed record TileDrag(Guid ItemId, Point Pointer);
-    private sealed record DropTarget(DragDropEffects Effect, DockTile? Before = null, Guid? ItemId = null, DockTile? Recycle = null);
+    private sealed record DropTarget(DragDropEffects Effect, DockTile? Before = null, Guid? ItemId = null,
+        DockTile? FileTarget = null, string? FolderPath = null);
 }
