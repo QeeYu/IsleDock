@@ -328,7 +328,7 @@ internal sealed partial class DockWindow : Window, IDockSurface
             }
         }
 
-        if (itemsChanged || previous.Layout != effective.Layout || previous.Behavior.ReduceMotion != effective.Behavior.ReduceMotion)
+        if (itemsChanged || previous.Layout != effective.Layout || previous.Behavior.DockAnimationReduced != effective.Behavior.DockAnimationReduced)
             ApplyLayout();
         if (previous.Layout.Theme != effective.Layout.Theme || previous.Layout.BackgroundOpacity != effective.Layout.BackgroundOpacity)
             ApplyPalette();

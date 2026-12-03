@@ -34,8 +34,10 @@ internal sealed partial class DockWindow
         };
         Bar.PreviewMouseRightButtonUp += OpenDockMenu;
         Bar.PreviewDragOver += DragOverDock;
-        Bar.PreviewDragLeave += (_, _) =>
+        Bar.PreviewDragLeave += (_, e) =>
         {
+            if (new Rect(Bar.RenderSize).Contains(e.GetPosition(Bar)))
+                return;
             ResetFileDrop();
             ClearDropMarker();
         };
@@ -189,7 +191,7 @@ internal sealed partial class DockWindow
         items.Add(new(App.String("TraySettings"), context.ShowSettings));
         bool dark = effective.Layout.Theme == DockTheme.Dark ||
             effective.Layout.Theme == DockTheme.System && SystemPrefersDark();
-        var menu = new DockMenuWindow(items, FontFamily, FontSize, dark, effective.Behavior.ReduceMotion);
+        var menu = new DockMenuWindow(items, FontFamily, FontSize, dark, effective.Behavior.DockAnimationReduced);
         dockMenu = menu;
         menu.Closed += (_, _) =>
         {

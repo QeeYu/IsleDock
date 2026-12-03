@@ -7,6 +7,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using QingzhouDock.Configuration;
+using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
 using WpfDock = System.Windows.Controls.Dock;
 
@@ -24,6 +25,7 @@ internal sealed partial class FolderPanelWindow : Window
     private const string HoverColor = "FolderPanelHover";
     private const string PressColor = "FolderPanelPressed";
     private const string AccentColor = "FolderPanelAccent";
+    private const string AccentTextColor = "FolderPanelAccentText";
     private const double OpeningMilliseconds = 210;
     private const double SideOpeningMilliseconds = 170;
     private const double SwitchOpeningMilliseconds = 160;
@@ -40,12 +42,11 @@ internal sealed partial class FolderPanelWindow : Window
     private readonly Button back;
     private readonly Button openExplorer;
     private readonly Button openSearch;
+    private readonly Button order;
     private readonly RowDefinition searchRow = new() { Height = new GridLength(0) };
     private readonly RowDefinition statusRow = new() { Height = new GridLength(0) };
     private readonly Border surface = new() { CornerRadius = new(8), BorderThickness = new(FolderPanelPlacement.FrameBorder),
         Padding = new(FolderPanelPlacement.FramePadding), Margin = new(FolderPanelPlacement.FrameMargin) };
-    private readonly Border ancestorChoices = new() { CornerRadius = new(8), BorderThickness = new(1),
-        Padding = new Thickness(4), Visibility = Visibility.Collapsed };
     private Border? searchField;
     private Opening? opening;
     private double revealElapsed;
@@ -92,6 +93,9 @@ internal sealed partial class FolderPanelWindow : Window
         openExplorer.Click += (_, _) => ExplorerRequested?.Invoke();
         openSearch = ToolbarButton("\uE721", "筛选当前文件夹", 29);
         openSearch.Click += (_, _) => SearchRequested?.Invoke();
+        order = ToolbarButton("\uE8CB", "排序与排列图标", 25);
+        order.ClickMode = System.Windows.Controls.ClickMode.Press;
+        order.Click += (_, _) => ToggleOrdering();
         retry = PlainButton("重试", "重试读取文件夹");
         retry.Height = 25;
         retry.Click += (_, _) => RetryRequested?.Invoke();
@@ -106,12 +110,17 @@ internal sealed partial class FolderPanelWindow : Window
     internal event Action? SearchRequested;
     internal event Action? RetryRequested;
     internal event Action<bool>? BreadcrumbMenuChanged;
+    internal event Action<FolderSortMode>? OrderRequested;
+    internal event Action? EditOrderRequested;
+    internal event Action? ArrangementFinished;
+    internal event Action? ArrangementCanceled;
+    internal FolderSortMode SortMode { get; set; }
     internal FolderViewport Viewport { get; }
     internal TextBox Search { get; }
     internal bool IsSearchVisible => searchRow.Height.Value > 0;
     internal bool IsStatusVisible => statusRow.Height.Value > 0;
     internal string EmptyMessage => empty.Text;
-    internal bool IsPointerOverBreadcrumbMenu => ancestorChoices.IsMouseOver;
+    internal bool IsPointerOverBreadcrumbMenu => toolbarMenu.Child is { IsMouseOver: true };
     internal bool IsOpeningAnimated => opening is not null;
     internal bool HasOpened { get; private set; }
     internal bool FocusPanel() => openingHost.Focus();
@@ -138,7 +147,7 @@ internal sealed partial class FolderPanelWindow : Window
             openingCloaked = PanelNative.SetWindowCloak(Handle, true);
         retainedFrameNeedsClear = false;
         HasOpened = true;
-        if (behavior.ReduceMotion || !SystemParameters.ClientAreaAnimation)
+        if (behavior.FolderOpeningAnimationReduced || !SystemParameters.ClientAreaAnimation)
             return;
 
         var bounds = placement.Bounds;
@@ -261,6 +270,7 @@ internal sealed partial class FolderPanelWindow : Window
     internal void HidePanel()
     {
         var wasVisible = IsVisible;
+        ClearOrderFeedback();
         Hide();
         CancelOpening();
         if (!wasVisible)
@@ -364,16 +374,17 @@ internal sealed partial class FolderPanelWindow : Window
 
     internal void CloseBreadcrumbMenu()
     {
-        if (ancestorChoices.Visibility != Visibility.Visible)
+        if (!toolbarMenu.IsOpen)
             return;
-        ancestorChoices.Visibility = Visibility.Collapsed;
-        ancestorChoices.Child = null;
+        toolbarMenu.IsOpen = false;
+        toolbarMenu.Child = null;
         BreadcrumbMenuChanged?.Invoke(false);
     }
 
     internal void SetPath(IReadOnlyList<string> frames, bool showBackAtRoot)
     {
         CloseBreadcrumbMenu();
+        ClearOrderFeedback();
         back.Visibility = frames.Count > 1 || showBackAtRoot ? Visibility.Visible : Visibility.Collapsed;
         titleHost.Children.Clear();
         var title = frames[^1];
@@ -388,7 +399,8 @@ internal sealed partial class FolderPanelWindow : Window
         }
 
         var pathSelector = new DockPanel();
-        var chevron = new TextBlock { Text = "⌄", FontSize = 11, Margin = new Thickness(4, 0, 0, 0),
+        var chevron = new TextBlock { Text = "\uE70D", FontSize = 10, Margin = new Thickness(4, 0, 2, 0),
+            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
             VerticalAlignment = VerticalAlignment.Center };
         DockPanel.SetDock(chevron, WpfDock.Right);
         pathSelector.Children.Add(chevron);
@@ -396,7 +408,8 @@ internal sealed partial class FolderPanelWindow : Window
         var button = PlainButton(pathSelector, $"{title} · 选择上级目录");
         button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         button.Padding = new Thickness(0, 0, 4, 0);
-        button.Click += (_, _) => ToggleAncestorChoices(frames);
+        button.ClickMode = ClickMode.Press;
+        button.Click += (_, _) => ToggleAncestorChoices(button, frames);
         titleHost.Children.Add(button);
     }
 
@@ -434,7 +447,9 @@ internal sealed partial class FolderPanelWindow : Window
         Resources[SelectionColor] = contrast ? SystemColors.HighlightBrush : Brush(dark ? 0x8E8E8E : 0x727272);
         Resources[HoverColor] = contrast ? SystemColors.ControlLightBrush : Brush(dark ? 0x363636 : 0xEDEDED);
         Resources[PressColor] = contrast ? SystemColors.ControlLightBrush : Brush(dark ? 0x404040 : 0xE1E1E1);
-        Resources[AccentColor] = contrast ? SystemColors.HighlightBrush : AccentBrush(dark);
+        var accent = WindowsAccent.ForTheme(dark, contrast);
+        Resources[AccentColor] = accent.Background;
+        Resources[AccentTextColor] = accent.Foreground;
         shadow.Visibility = contrast ? Visibility.Collapsed : Visibility.Visible;
     }
 
@@ -451,11 +466,13 @@ internal sealed partial class FolderPanelWindow : Window
         DockPanel.SetDock(back, WpfDock.Left);
         DockPanel.SetDock(openExplorer, WpfDock.Right);
         DockPanel.SetDock(openSearch, WpfDock.Right);
+        DockPanel.SetDock(order, WpfDock.Right);
         toolbar.Children.Add(back);
         toolbar.Children.Add(openExplorer);
         toolbar.Children.Add(openSearch);
+        toolbar.Children.Add(order);
         toolbar.Children.Add(titleHost);
-        grid.Children.Add(toolbar);
+        AddOrderingControls(grid, toolbar);
         searchField = BuildFilter();
         searchField.Visibility = Visibility.Collapsed;
         Grid.SetRow(searchField, 1);
@@ -472,11 +489,6 @@ internal sealed partial class FolderPanelWindow : Window
         Grid.SetRow(emptyPanel, 3);
         grid.Children.Add(emptyPanel);
 
-        ancestorChoices.SetResourceReference(Border.BackgroundProperty, SurfaceColor);
-        ancestorChoices.SetResourceReference(Border.BorderBrushProperty, BorderColor);
-        Grid.SetRow(ancestorChoices, 1);
-        Grid.SetRowSpan(ancestorChoices, 3);
-        grid.Children.Add(ancestorChoices);
         AddFileMenuSurface(grid);
 
         // Draw only the narrow shadow around the frame. A blur effect would composite the whole panel.
@@ -526,9 +538,9 @@ internal sealed partial class FolderPanelWindow : Window
         return filterBorder;
     }
 
-    private void ToggleAncestorChoices(IReadOnlyList<string> frames)
+    private void ToggleAncestorChoices(Button anchor, IReadOnlyList<string> frames)
     {
-        if (ancestorChoices.Visibility == Visibility.Visible)
+        if (toolbarMenu.IsOpen)
         {
             CloseBreadcrumbMenu();
             return;
@@ -537,9 +549,16 @@ internal sealed partial class FolderPanelWindow : Window
         for (var index = 0; index < frames.Count - 1; index++)
         {
             var position = index;
-            var entry = PlainButton(PathLabel(frames[index]), $"返回 {frames[index]}");
-            entry.HorizontalContentAlignment = HorizontalAlignment.Left;
-            entry.MinHeight = 30;
+            var row = new DockPanel();
+            var folder = new TextBlock { Text = "\uE8B7", Width = 20, FontSize = 12,
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), VerticalAlignment = VerticalAlignment.Center };
+            folder.SetResourceReference(TextBlock.ForegroundProperty, MutedColor);
+            row.Children.Add(folder);
+            row.Children.Add(PathLabel(frames[index]));
+            var entry = PlainButton(row, $"返回 {frames[index]}");
+            entry.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            entry.Padding = new Thickness(8, 0, 6, 0);
+            entry.Height = 27;
             entry.Click += (_, _) =>
             {
                 CloseBreadcrumbMenu();
@@ -547,11 +566,11 @@ internal sealed partial class FolderPanelWindow : Window
             };
             choices.Children.Add(entry);
         }
-        ancestorChoices.Child = new ScrollViewer { Content = choices, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        ancestorChoices.Visibility = Visibility.Visible;
-        BreadcrumbMenuChanged?.Invoke(true);
-        if (choices.Children.Count > 0)
-            choices.Children[0].Focus();
+        var card = CreateMenuCard(144);
+        card.Width = Math.Clamp(surface.ActualWidth, 144, 208);
+        card.Child = new ScrollViewer { Content = choices, MaxHeight = 191,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        OpenToolbarMenu(anchor, card, choices.Children[^1], preferBelow: true);
     }
 
     private Button ToolbarButton(string glyph, string meaning, double width)
@@ -573,7 +592,7 @@ internal sealed partial class FolderPanelWindow : Window
         return button;
     }
 
-    private static Style BuildButtonStyle()
+    private static Style BuildButtonStyle(bool emphasized = false)
     {
         var border = new FrameworkElementFactory(typeof(Border), "outline");
         border.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
@@ -586,8 +605,17 @@ internal sealed partial class FolderPanelWindow : Window
         presenter.SetValue(VerticalAlignmentProperty, new TemplateBindingExtension(Control.VerticalContentAlignmentProperty));
         border.AppendChild(presenter);
         var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
-        template.Triggers.Add(ColorTrigger(IsMouseOverProperty, HoverColor, Border.BackgroundProperty));
-        template.Triggers.Add(ColorTrigger(System.Windows.Controls.Primitives.ButtonBase.IsPressedProperty, PressColor, Border.BackgroundProperty));
+        if (emphasized)
+        {
+            var hover = new Trigger { Property = IsMouseOverProperty, Value = true };
+            hover.Setters.Add(new Setter(OpacityProperty, .9));
+            template.Triggers.Add(hover);
+        }
+        else
+        {
+            template.Triggers.Add(ColorTrigger(IsMouseOverProperty, HoverColor, Border.BackgroundProperty));
+            template.Triggers.Add(ColorTrigger(System.Windows.Controls.Primitives.ButtonBase.IsPressedProperty, PressColor, Border.BackgroundProperty));
+        }
         template.Triggers.Add(ColorTrigger(IsKeyboardFocusedProperty, AccentColor, Border.BorderBrushProperty));
         var style = new Style(typeof(Button));
         style.Setters.Add(new Setter(TemplateProperty, template));
@@ -608,16 +636,6 @@ internal sealed partial class FolderPanelWindow : Window
         var brush = new SolidColorBrush(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
         brush.Freeze();
         return brush;
-    }
-
-    private static SolidColorBrush AccentBrush(bool dark)
-    {
-        var accent = SystemParameters.WindowGlassColor;
-        var lightness = (accent.R * .2126 + accent.G * .7152 + accent.B * .0722) / 255;
-        var blend = dark && lightness < .28 || !dark && lightness > .72 ? .64 : .36;
-        var contrast = dark ? 255 : 0;
-        int Channel(byte component) => (int)Math.Round(component * (1 - blend) + contrast * blend);
-        return Brush((Channel(accent.R) << 16) | (Channel(accent.G) << 8) | Channel(accent.B));
     }
 
     private static bool IsSystemDark()

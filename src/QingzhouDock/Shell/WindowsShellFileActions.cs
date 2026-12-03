@@ -44,7 +44,7 @@ public sealed class WindowsShellFileActions : IDisposable
         ShellSourceIdentity source, nint ownerHwnd, long generation, CancellationToken cancellationToken = default) =>
         RunAsync(source, generation, path => Recycle(path, ownerHwnd, cancellationToken), cancellationToken);
 
-    internal Task<bool> TransferAsync(string folder, string[] paths, System.Windows.DragDropEffects allowed,
+    internal Task<System.Windows.DragDropEffects> TransferAsync(string folder, string[] paths, System.Windows.DragDropEffects allowed,
         System.Windows.DragDropKeyStates modifiers, System.Windows.Point screenPoint, CancellationToken cancellationToken) =>
         apartment.RunAsync(() => WindowsFolderDropTarget.Transfer(folder, paths, allowed, modifiers, screenPoint), cancellationToken);
 

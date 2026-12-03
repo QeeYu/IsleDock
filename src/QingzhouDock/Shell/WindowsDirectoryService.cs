@@ -261,7 +261,10 @@ public sealed class WindowsDirectoryService : IDirectoryService, IDisposable
             ".exe" or ".com" => DockItemKind.Application,
             _ => DockItemKind.Document
         };
-        return new(new("file:" + path, path), name, kind, new(DockLaunchKind.ShellItem, path));
+        return new(new("file:" + path, path), name, kind, new(DockLaunchKind.ShellItem, path))
+        {
+            LayoutCreationStamp = entry.CreationTimeUtc.UtcTicks
+        };
     }
 
     private static async Task DisposeAfterAsync(CancellationTokenSource stop, Task producer)

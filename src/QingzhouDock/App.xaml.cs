@@ -24,6 +24,9 @@ public partial class App : Application
     private ConfigurationSession? configuration;
     private WindowsSettingsRuntime? settingsRuntime;
     private bool taskbarReadOnly;
+    private TranslucentTaskbar? taskbarSettings;
+    private TaskbarController? taskbarController;
+    private bool exiting;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -52,6 +55,7 @@ public partial class App : Application
             if (loaded.Status == ConfigurationLoadStatus.Empty)
                 loaded = loaded with { Configuration = StarterDock.Create() };
             configuration = new ConfigurationSession(store, loaded);
+            taskbarSettings = TranslucentTaskbar.ForProfile(profileDirectory);
             ApplyTheme();
             configuration.EffectiveChanged += (_, _) => ApplyTheme();
             modules = new AppModules();
@@ -102,13 +106,25 @@ public partial class App : Application
                         Notify("暂时无法唤出该固定项目。");
                 }, Notify);
 
-            if (!hasProfileOverride && configuration.Committed.Behavior.StartTaskbarEngineWithDock && TranslucentTaskbar.Installed.Available)
+            if (!taskbarReadOnly)
             {
-                try { TranslucentTaskbar.StartInstalled(); }
+                try { taskbarSettings.ImportLegacyIfMissing(); }
                 catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception))
                 {
-                    Notify("无法随泊屿 Dock 启动 TranslucentTB。");
+                    Debug.WriteLine(exception);
                 }
+                taskbarController = new(taskbarSettings, Dispatcher);
+                bool auto = configuration.Committed.Behavior.StartTaskbarEngineWithDock;
+                if (auto && TaskbarRenderer.IsAvailable)
+                    _ = taskbarController.SetEnabledAsync(true);
+                configuration.EffectiveChanged += (_, _) =>
+                {
+                    bool committed = configuration.Committed.Behavior.StartTaskbarEngineWithDock;
+                    if (auto == committed)
+                        return;
+                    auto = committed;
+                    _ = taskbarController.SetEnabledAsync(auto);
+                };
             }
 
             if (e.Args.Contains("--settings", StringComparer.OrdinalIgnoreCase) ||
@@ -172,8 +188,7 @@ public partial class App : Application
 
     private void ShowTaskbarMenu(ScreenPixelPoint cursor)
     {
-        var taskbar = TranslucentTaskbar.Installed;
-        if (taskbarReadOnly || !taskbar.Available)
+        if (taskbarReadOnly || taskbarSettings is not { } taskbar || taskbarController is not { } controller)
         {
             OpenSettings(null, taskbar: true);
             return;
@@ -182,17 +197,14 @@ public partial class App : Application
         IReadOnlyList<DockMenuItem?> items;
         try
         {
-            if (TranslucentTaskbar.RunningEngine == TranslucentTaskbar.EngineState.Other)
-            {
-                ShowTrayMenu(cursor, [new("当前运行的是其他版本的 TranslucentTB", Enabled: false),
-                    new("完整任务栏设置…", () => OpenSettings(null, taskbar: true), Icon: "\uE713")]);
-                return;
-            }
-            items = TaskbarTrayMenu.Build(taskbar.Read(), (snapshot, edit) =>
+            var scenes = TaskbarTrayMenu.Build(taskbar.Read(), (snapshot, edit) =>
             {
                 try { taskbar.Save(snapshot, edit); }
                 catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception)) { Notify(exception.Message); }
             }, scene => OpenSettings(null, taskbar: true, scene: scene));
+            bool enabled = controller.Enabled;
+            items = [new(enabled ? "暂停并恢复 Windows 外观" : "启用任务栏外观",
+                () => _ = controller.SetEnabledAsync(!enabled), Enabled: TaskbarRenderer.IsAvailable), null, .. scenes];
         }
         catch (Exception exception) when (TranslucentTaskbar.IsSettingsError(exception))
         {
@@ -211,7 +223,7 @@ public partial class App : Application
         var dark = effective.Layout.Theme == DockTheme.Dark || effective.Layout.Theme == DockTheme.System && DockWindow.SystemPrefersDark();
         var menu = new DockMenuWindow(items,
             new System.Windows.Media.FontFamily("Segoe UI Variable, Microsoft YaHei UI, Segoe UI"), 13,
-            dark, effective.Behavior.ReduceMotion);
+            dark, effective.Behavior.InterfaceAnimationReduced);
         trayMenu = menu;
         menu.Closed += (_, _) => { if (ReferenceEquals(trayMenu, menu)) trayMenu = null; };
         var (area, scale) = PanelNative.GetMonitor(new(Guid.Empty,
@@ -221,10 +233,14 @@ public partial class App : Application
 
     private void ShowDock() => dock?.Show();
 
-    private void RequestExit()
+    private async void RequestExit()
     {
-        if (settings?.TryCloseForExit() != false)
-            Shutdown();
+        if (exiting || settings?.TryCloseForExit() == false)
+            return;
+        exiting = true;
+        if (taskbarController is { Enabled: true } controller)
+            await Task.WhenAny(controller.SetEnabledAsync(false), Task.Delay(TimeSpan.FromSeconds(1)));
+        Shutdown();
     }
 
     private void LocateDock()
@@ -273,7 +289,11 @@ public partial class App : Application
             return;
 
         settings ??= modules.CreateSettings?.Invoke(new SettingsSurfaceContext(
-            configuration, modules.Icons, Notify, settingsRuntime, taskbarReadOnly)) ?? new BootstrapSettingsSurface(configuration);
+            configuration, modules.Icons, Notify, settingsRuntime, taskbarReadOnly)
+        {
+            TaskbarSettings = taskbarSettings,
+            TaskbarController = taskbarController
+        }) ?? new BootstrapSettingsSurface(configuration);
         if (taskbar) settings.ShowTaskbar(scene);
         else if (itemId is { } item) settings.ShowItem(item);
         else settings.Show();
@@ -284,6 +304,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        taskbarController?.Dispose();
         tray?.Dispose();
         trayIcon?.Dispose();
         trayMenu?.Close();

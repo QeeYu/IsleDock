@@ -12,18 +12,17 @@ internal sealed class WindowsFolderDropTarget : IDisposable
 
     private WindowsFolderDropTarget(IDropTarget target) => this.target = target;
 
-    internal static bool Transfer(string destination, string[] paths, DragDropEffects allowed, DragDropKeyStates modifiers, Point screenPoint)
+    internal static DragDropEffects Transfer(string destination, string[] paths, DragDropEffects allowed, DragDropKeyStates modifiers, Point screenPoint)
     {
         using var drop = TryOpen(destination);
         if (drop is null)
-            return false;
+            return DragDropEffects.None;
 
         var data = new DataObject(DataFormats.FileDrop, paths);
         if (drop.Enter(data, modifiers | DragDropKeyStates.LeftMouseButton, screenPoint, allowed) == DragDropEffects.None)
-            return false;
+            return DragDropEffects.None;
 
-        drop.Drop(data, modifiers, screenPoint, allowed);
-        return true;
+        return drop.Drop(data, modifiers, screenPoint, allowed);
     }
 
     internal static WindowsFolderDropTarget? TryOpen(string path)

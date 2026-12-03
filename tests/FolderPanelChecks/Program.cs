@@ -46,7 +46,8 @@ internal static class Program
                 var demo = arguments switch { ["--demo"] => "Tool", ["--demo", "Temp"] => "Temp", ["--demo", "Tool"] => "Tool", _ => null };
                 var render = arguments is ["--render", var destination] ? Path.GetFullPath(destination) : null;
                 await CheckAsync(fixture, demo, arguments is ["--desktop"], render, arguments is ["--file-actions"],
-                    arguments is ["--opening"], arguments is ["--navigation"]);
+                    arguments is ["--opening"], arguments is ["--navigation"], arguments is ["--ordering"],
+                    arguments is ["--return"]);
             }
             catch (Exception exception)
             {
@@ -88,7 +89,7 @@ internal static class Program
     }
 
     private static async Task CheckAsync(string fixture, string? demo, bool desktop, string? render, bool fileActions, bool opening,
-        bool navigationInput)
+        bool navigationInput, bool ordering, bool returnInput)
     {
         using var modules = new AppModules();
         Require(modules.CreateFolderPanel is not null && !modules.Directories.GetType().Name.Contains("Unavailable"), "production services and panel registered");
@@ -122,8 +123,21 @@ internal static class Program
             return;
         }
 
+        if (ordering)
+        {
+            await VerifyFolderOrderingAsync(context, fixture, anchor);
+            return;
+        }
+
+        if (returnInput)
+        {
+            await VerifyReturnInputAsync(context, fixture, area);
+            return;
+        }
+
         if (navigationInput)
         {
+            await VerifyNestedTransitionAsync(context, fixture, anchor);
             await VerifyNavigationInputAsync(context, fixture, anchor, area, scale);
             return;
         }
@@ -566,16 +580,20 @@ internal static class Program
         DockAnchor anchor, long generation)
     {
         var edit = configuration.BeginEdit();
-        var reduced = edit.Configuration with { Behavior = edit.Configuration.Behavior with { ReduceMotion = true } };
+        var reduced = edit.Configuration with { Behavior = edit.Configuration.Behavior with { ReduceFolderOpeningAnimation = true, ReduceDockAnimation = false } };
         Require(configuration.Preview(edit, reduced) == SettingsChangeStatus.Applied, "reduce-motion preview applied");
         panel.Open(Request(folder, FolderOpenMode.Grid, anchor, generation));
         await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
         var window = WindowsPanel();
-        Require(!window.IsOpeningAnimated, "reduced motion bypasses opening animation");
+        Require(!window.IsOpeningAnimated, "reducing folder animation bypasses opening while Dock animation is enabled");
         Require(panel.Observe().Selection is null && !window.Viewport.HasTileFocus,
             "opening begins with no selected entry and no focus outline on a tile");
         panel.Close(generation);
         Require(configuration.CancelPreview(edit) == SettingsChangeStatus.Canceled, "reduce-motion preview undone");
+        var dockOnly = configuration.BeginEdit();
+        Require(configuration.Preview(dockOnly, dockOnly.Configuration with { Behavior = dockOnly.Configuration.Behavior with
+            { ReduceDockAnimation = true, ReduceFolderOpeningAnimation = false } }) == SettingsChangeStatus.Applied,
+            "Dock motion can be reduced without changing folder motion");
         var visual = (UIElement)window.Content;
         var scene = (FrameworkElement)VisualTreeHelper.GetChild(visual, 0);
         var frames = new List<(Matrix Transform, double Opacity)>();
@@ -595,10 +613,10 @@ internal static class Program
             var click = Request(folder, FolderOpenMode.Grid, anchor, ++generation, DockFolderActivity.Held);
             panel.Open(click with { ExplicitClick = true });
             await UntilAsync(() => panel.Observe().Status == DirectoryBatchStatus.Completed);
-            Require(window.IsOpeningAnimated == SystemParameters.ClientAreaAnimation, "opening follows the Windows animation setting");
+            Require(window.IsOpeningAnimated == SystemParameters.ClientAreaAnimation, "folder opening follows Windows animation even with Dock motion reduced");
             await UntilAsync(() => !window.IsOpeningAnimated);
         }
-        finally { watch.Stop(); }
+        finally { watch.Stop(); configuration.CancelPreview(dockOnly); }
         if (SystemParameters.ClientAreaAnimation)
         {
             var bounds = panel.Bounds!.Value;
@@ -834,6 +852,332 @@ internal static class Program
         Console.WriteLine("List and grid labels hide the final extension and disambiguate collisions while search and actions retain sources: PASS.");
     }
 
+    private static async Task VerifyReturnInputAsync(FolderPanelContext context, string fixture, ScreenPixelRect area)
+    {
+        var rootPath = Directory.CreateDirectory(Path.Combine(fixture, "return-input")).FullName;
+        var shortPath = Directory.CreateDirectory(Path.Combine(rootPath, "短面板")).FullName;
+        var widePath = Fixture(shortPath, "较宽面板", 15, ".txt");
+        var edit = context.Configuration.BeginEdit();
+        var behavior = edit.Configuration.Behavior with { AutoCloseHeldFoldersOnPointerLeave = true, FolderLeaveDelayMs = 270,
+            ReduceFolderOpeningAnimation = true };
+        Require(context.Configuration.Preview(edit, edit.Configuration with { Behavior = behavior }) == SettingsChangeStatus.Applied,
+            "test Back and the path menu with pointer-leave close enabled");
+        var right = area.Right - 120;
+        var anchor = new DockAnchor(Guid.Empty, new(right - 20, area.Bottom - 58, right + 20, area.Bottom - 8), DockEdge.Bottom);
+        var original = PanelNative.CursorPosition();
+        using var root = new DockFolderPanel(context, attachToDesktop: false);
+        try
+        {
+            root.Open(Request(rootPath, FolderOpenMode.Grid, anchor, 1, DockFolderActivity.Held) with { ExplicitClick = true });
+            await UntilAsync(() => root.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 1 });
+            var rootBounds = root.Bounds;
+            root.Invoke(Entry(shortPath, DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => root.VisibleSidePane?.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 1 });
+            var side = root.VisibleSidePane!;
+            var shortBounds = side.Bounds;
+
+            await ShowWideLevelAsync();
+            var wideWindow = WindowsPanel(child: true);
+            var title = FindButton(wideWindow, "较宽面板 · 选择上级目录");
+            var wideBounds = side.Bounds;
+            title.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var menu = ((Grid)wideWindow.Viewport.Parent).Children.OfType<Popup>().Single(popup => popup.Placement == PlacementMode.Custom);
+            await UntilAsync(() => menu.IsOpen && menu.Child is FrameworkElement { ActualHeight: > 0 });
+            var menuCard = (FrameworkElement)menu.Child;
+            Require(menuCard.ActualWidth <= 212 && menuCard.ActualHeight <= 60 && side.Bounds == wideBounds &&
+                menuCard.PointToScreen(new Point()).Y >= title.PointToScreen(new Point(0, title.ActualHeight)).Y - 3,
+                "the ancestor menu drops below the title in a compact popup without relayout");
+            await ClickButtonAsync(FindButton(menuCard, "返回 短面板"), ((HwndSource)PresentationSource.FromVisual(menuCard)).Handle);
+            await UntilAsync(() => side.Bounds == shortBounds && side.Observe().Depth == 1);
+            await Task.Delay(400);
+            Require(root.State.IsOpen && root.VisibleSidePane == side && root.Bounds == rootBounds,
+                "choosing a shorter ancestor from the dropdown keeps the folder group open");
+
+            await ShowWideLevelAsync();
+            var current = WindowsPanel(child: true);
+            await ClickButtonAsync(FindButton(current, "返回上一级"), current.Handle);
+            await UntilAsync(() => side.Bounds == shortBounds && side.Observe().Depth == 1);
+            await Task.Delay(400);
+            Require(root.State.IsOpen && root.VisibleSidePane == side, "stationary pointer after Back to a shorter frame does not close it");
+
+            current = WindowsPanel(child: true);
+            await ClickButtonAsync(FindButton(current, "返回上一级"), current.Handle);
+            await UntilAsync(() => root.VisibleSidePane is null);
+            await Task.Delay(400);
+            Require(root.State.IsOpen && root.Bounds == rootBounds, "Back closes only the last child even when the pointer is beyond the parent");
+
+            Require(SetCursorPos(area.Left + 15, area.Top + 15), "the test moves the mouse away after Back");
+            await UntilAsync(() => !root.State.IsOpen);
+
+            async Task ShowWideLevelAsync()
+            {
+                side.Invoke(Entry(widePath, DockItemKind.Folder), keepOpen: false);
+                await UntilAsync(() => side.Observe() is { Depth: 2, Status: DirectoryBatchStatus.Completed } &&
+                    Application.Current.Windows.OfType<FolderPanelWindow>().Count(window => window.IsVisible && window.Title == "泊屿 Dock 子文件夹") == 1);
+                Require(side.Bounds is { } wide && shortBounds is { } compact && wide.Left < compact.Left,
+                    "the wider child extends farther left than its compact ancestor");
+            }
+        }
+        finally
+        {
+            context.Configuration.CancelPreview(edit);
+            if (original is { } previous)
+                SetCursorPos(previous.X, previous.Y);
+        }
+        Console.WriteLine("Downward ancestor menu, Back to a shorter frame, Back to the parent, and actual pointer-leave close: PASS.");
+
+        static Button FindButton(DependencyObject current, string name) => ButtonIn(current, name)
+            ?? throw new InvalidOperationException($"Missing folder command '{name}'.");
+
+        static Button? ButtonIn(DependencyObject current, string name)
+        {
+            if (current is Button button && button.IsVisible && AutomationProperties.GetName(button) == name)
+                return button;
+            for (int index = 0; index < VisualTreeHelper.GetChildrenCount(current); index++)
+                if (ButtonIn(VisualTreeHelper.GetChild(current, index), name) is { } found)
+                    return found;
+            return null;
+        }
+
+        static Task<long> ClickButtonAsync(FrameworkElement button, nint owner)
+        {
+            var point = button.PointToScreen(new Point(button.ActualWidth / 2, button.ActualHeight / 2));
+            return ClickAsync(new((int)Math.Round(point.X), (int)Math.Round(point.Y)), owner);
+        }
+    }
+
+    private static async Task VerifyNestedTransitionAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
+    {
+        var rootPath = Directory.CreateDirectory(Path.Combine(fixture, "nested-transition")).FullName;
+        var first = Fixture(rootPath, "first", 4, ".txt");
+        var levels = new List<string> { first };
+        for (var depth = 2; depth <= 10; depth++)
+            levels.Add(Fixture(levels[^1], $"level-{depth}", depth % 2 == 0 ? 1 : 11, ".txt"));
+        var gate = new DelayedDirectoryRead(context.Directories, levels[1]);
+        using var root = new DockFolderPanel(context with { Directories = gate }, attachToDesktop: false);
+        root.Open(Request(rootPath, FolderOpenMode.Grid, anchor, 1));
+        await UntilAsync(() => root.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 1 });
+        var parentBounds = root.Bounds;
+        root.Invoke(Entry(first, DockItemKind.Folder), keepOpen: false);
+        await UntilAsync(() => root.VisibleSidePane?.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: > 0 });
+        var side = root.VisibleSidePane!;
+        var original = WindowsPanel(child: true);
+        await UntilAsync(() => !original.IsOpeningAnimated);
+        var sideBounds = side.Bounds ?? throw new InvalidOperationException("The first child must retain its frame during nested navigation.");
+        int originalSlots = original.Viewport.ContainerCount;
+        side.Invoke(Entry(levels[1], DockItemKind.Folder), keepOpen: false);
+        await Task.Delay(300);
+        Require(original.IsVisible && original.EmptyMessage.Length == 0 && original.Viewport.ContainerCount == originalSlots &&
+            PanelNative.IsAtBounds(original.Handle, sideBounds) && side.Bounds == sideBounds && root.Bounds == parentBounds,
+            "a slow nested read keeps the previous content and bounds through the progress delay");
+        side.Escape();
+        Require(side.Observe().Depth == 1 && original.IsVisible && original.IsHitTestVisible && side.Bounds == sideBounds,
+            "escaping a pending nested read restores the same interactive surface");
+
+        bool hasVisibleFrame = true;
+        bool movedOldFrame = false;
+        bool checkOldFrame = true;
+        void TrackFrames(object? sender, EventArgs args)
+        {
+            hasVisibleFrame &= ChildWindows().Any(window => window.IsVisible && !IsCloaked(window.Handle));
+            if (checkOldFrame && original.IsVisible)
+                movedOldFrame |= !PanelNative.IsAtBounds(original.Handle, sideBounds) || original.EmptyMessage.Length != 0;
+        }
+        CompositionTarget.Rendering += TrackFrames;
+        try
+        {
+            side.Invoke(Entry(levels[1], DockItemKind.Folder), keepOpen: false);
+            gate.Release();
+            await UntilAsync(() => !original.IsVisible && side.Observe() is { Depth: 2, Status: DirectoryBatchStatus.Completed });
+            checkOldFrame = false;
+            Require(root.Bounds == parentBounds && side.Bounds != sideBounds && !movedOldFrame,
+                "the new level takes its final different size without resizing or emptying the old frame");
+            for (int index = 2; index < levels.Count; index++)
+            {
+                side.Invoke(Entry(levels[index], DockItemKind.Folder), keepOpen: false);
+                await UntilAsync(() => side.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: > 0 } state &&
+                    state.Depth == index + 1 && ChildWindows().Count(window => window.IsVisible) == 1);
+                Require(root.Bounds == parentBounds && root.VisibleSidePane == side && ChildWindows().Count() <= 2,
+                    "navigating deeper keeps the parent fixed and reuses at most two side surfaces");
+            }
+            for (int depth = levels.Count - 1; depth >= 1; depth--)
+            {
+                root.Escape();
+                await UntilAsync(() => side.Observe().Depth == depth && ChildWindows().Count(window => window.IsVisible) == 1);
+                Require(root.Bounds == parentBounds, "back navigation leaves the parent stationary");
+            }
+            Require(hasVisibleFrame, "every observed compositor frame contains a visible and uncloaked side surface");
+        }
+        finally { CompositionTarget.Rendering -= TrackFrames; }
+        root.HandlePointerDown(0);
+        Require(!root.State.IsOpen && root.Observe().Depth == 0 && side.Observe().Depth == 0 &&
+            ChildWindows().All(window => !window.IsVisible), "an outside click closes all surfaces and clears both histories");
+
+        var edit = context.Configuration.BeginEdit();
+        Require(context.Configuration.Preview(edit, edit.Configuration with { Behavior = edit.Configuration.Behavior with
+            { AutoCloseHeldFoldersOnPointerLeave = true, FolderLeaveDelayMs = 2000 } }) == SettingsChangeStatus.Applied,
+            "test short-panel navigation with leave-to-close enabled");
+        var originalCursor = PanelNative.CursorPosition();
+        try
+        {
+            root.Open(Request(rootPath, FolderOpenMode.Grid, anchor, 2));
+            await UntilAsync(() => root.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 1 });
+            var baseWindow = WindowsPanel();
+            await UntilAsync(() => !baseWindow.IsOpeningAnimated);
+            root.Invoke(Entry(first, DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => root.VisibleSidePane?.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: > 0 });
+            await UntilAsync(() => !WindowsPanel(child: true).IsOpeningAnimated);
+            var tall = side.Bounds ?? throw new InvalidOperationException("The tall child must remain visible before entering its shorter level.");
+            var cursor = new ScreenPixelPoint((tall.Left + tall.Right) / 2, tall.Bottom - 12);
+            Require(SetCursorPos(cursor.X, cursor.Y), "position the pointer near the lower edge of the tall panel");
+            side.Invoke(Entry(levels[1], DockItemKind.Folder), keepOpen: false);
+            await UntilAsync(() => side.Bounds is { } shorter && shorter.Bottom - shorter.Top < sideBounds.Bottom - sideBounds.Top &&
+                ChildWindows().Count(window => window.IsVisible) == 1 && !WindowsPanel(child: true).IsOpeningAnimated);
+            var now = Stopwatch.GetTimestamp();
+            var delay = 3 * Stopwatch.Frequency;
+            root.UpdateHeldPointer(cursor, 0, false, now);
+            root.UpdateHeldPointer(cursor, 0, false, now + delay);
+            Require(root.State.IsOpen, "a stationary pointer is not treated as leaving after the panel shrinks");
+            var away = new ScreenPixelPoint(-30000, -30000);
+            root.UpdateHeldPointer(away, 0, false, now + delay);
+            root.UpdateHeldPointer(away, 0, false, now + 2 * delay);
+            Require(!root.State.IsOpen, "actual pointer movement outside still starts the configured close delay");
+        }
+        finally
+        {
+            context.Configuration.CancelPreview(edit);
+            if (originalCursor is { } point)
+                SetCursorPos(point.X, point.Y);
+        }
+        Console.WriteLine("Nested transition preserves the previous frame, survives cancellation and returns through ten levels: PASS.");
+
+        static IEnumerable<FolderPanelWindow> ChildWindows() => Application.Current.Windows.OfType<FolderPanelWindow>()
+            .Where(window => window.Title == "泊屿 Dock 子文件夹");
+    }
+
+    private static async Task VerifyFolderOrderingAsync(FolderPanelContext context, string fixture, DockAnchor anchor)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(fixture, "manual-order")).FullName;
+        Directory.CreateDirectory(Path.Combine(directory, "z folder"));
+        foreach (var name in new[] { "file10.txt", "file2.txt" })
+            File.WriteAllText(Path.Combine(directory, name), name);
+        var store = new ConfigurationStore(Path.Combine(fixture, "order-profile"));
+        var session = new ConfigurationSession(store, await store.LoadAsync());
+        using var panel = new DockFolderPanel(context with { Configuration = session }, attachToDesktop: false);
+        panel.Open(Request(directory, FolderOpenMode.Grid, anchor, 1, DockFolderActivity.Held) with { ExplicitClick = true });
+        await UntilAsync(() => panel.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 3 });
+        var window = WindowsPanel();
+        await UntilAsync(() => !window.IsOpeningAnimated);
+        var bounds = panel.Bounds;
+        var evidence = Environment.GetEnvironmentVariable("ISLEDOCK_FOLDER_ORDER_EVIDENCE");
+        Require(Names(window, 3).SequenceEqual(["z folder", "file2.txt", "file10.txt"]), "automatic order groups folders and compares numbers naturally");
+        var original = PanelNative.CursorPosition();
+        try
+        {
+            await SelectOrderingMenuAsync("自定义顺序");
+            await UntilAsync(() => !panel.State.IsMenuOpen && window.SortMode == FolderSortMode.Manual);
+            Require(!window.Viewport.Arranging && Names(window, 3).SequenceEqual(["z folder", "file2.txt", "file10.txt"]),
+                "selecting custom order switches the reading view without entering edit mode");
+            var committed = session.Committed.FolderArrangements;
+            await BeginArrangementAsync();
+            await MoveFirstToLastAsync();
+            Require(ReferenceEquals(session.Committed.FolderArrangements, committed), "dragging changes the displayed order without saving the draft");
+            ActivateButton(ByName(window, "取消排列"));
+            await UntilAsync(() => !window.Viewport.Arranging && Names(window, 3).SequenceEqual(["z folder", "file2.txt", "file10.txt"]));
+            Require(ReferenceEquals(session.Committed.FolderArrangements, committed), "Cancel restores the previous arrangement without a write");
+
+            await BeginArrangementAsync();
+            await MoveFirstToLastAsync();
+            File.WriteAllText(Path.Combine(directory, "aaa.txt"), "new");
+            panel.NotifyDirectoryChanged(directory);
+            await Task.Delay(300);
+            Require(panel.Observe().Count == 3, "directory updates wait during manual editing");
+            ActivateButton(ByName(window, "完成排列并保存"));
+            await UntilAsync(() => !window.Viewport.Arranging && !panel.State.IsMenuOpen);
+            Require(AutomationProperties.GetItemStatus(ByName(window, "排序与排列图标")) == "排序已保存" && panel.Bounds == bounds,
+                "Done shows a saved confirmation and keeps the folder frame in place");
+        }
+        finally { if (original is { } point) SetCursorPos(point.X, point.Y); }
+
+        await UntilAsync(() => panel.Observe().Count == 4);
+        Require(Names(window, 4).SequenceEqual(["file2.txt", "file10.txt", "z folder", "aaa.txt"]), "new entries append without moving the saved manual ranks");
+        File.Delete(Path.Combine(directory, "file2.txt"));
+        await UntilAsync(() => panel.Observe().Count == 3);
+        Require(Names(window, 3).SequenceEqual(["file10.txt", "z folder", "aaa.txt"]) && window.IsVisible,
+            "a deletion compacts the manual list in its existing window");
+        panel.Close(1);
+
+        var disk = new ConfigurationSession(store, await store.LoadAsync());
+        using var reopened = new DockFolderPanel(context with { Configuration = disk }, attachToDesktop: false);
+        reopened.Open(Request(directory, FolderOpenMode.Grid, anchor, 1));
+        await UntilAsync(() => reopened.Observe() is { Status: DirectoryBatchStatus.Completed, Containers: 3 });
+        Require(Names(WindowsPanel(), 3).SequenceEqual(["file10.txt", "z folder", "aaa.txt"]), "the manual order reloads from disk");
+        reopened.Close(1);
+        Console.WriteLine("Compact menu, draft drag, Cancel, Done, appended files, deletion and persisted order: PASS.");
+
+        async Task SelectOrderingMenuAsync(string option)
+        {
+            ActivateButton(ByName(window, "排序与排列图标"));
+            var popup = ((Grid)window.Viewport.Parent).Children.OfType<Popup>().Single(item => item.Placement == PlacementMode.Custom);
+            await UntilAsync(() => popup.IsOpen && popup.Child is FrameworkElement { ActualHeight: > 0 });
+            var menu = (FrameworkElement)popup.Child;
+            Require(menu.ActualHeight <= 135 && menu.ActualWidth <= 165 && panel.Bounds == bounds,
+                "sorting uses a compact popup and leaves the list beneath it laid out");
+            if (evidence is not null && bounds is { } frame)
+            {
+                var start = menu.PointToScreen(new Point());
+                var end = menu.PointToScreen(new Point(menu.ActualWidth, menu.ActualHeight));
+                var menuBounds = new ScreenPixelRect((int)Math.Round(start.X), (int)Math.Round(start.Y),
+                    (int)Math.Round(end.X), (int)Math.Round(end.Y));
+                RenderPanelLayers(Path.Combine(evidence, "folder-order-menu.png"), DockTheme.Light, (window, frame), (menu, menuBounds));
+            }
+            ActivateButton(ByName(menu, option));
+        }
+
+        async Task BeginArrangementAsync()
+        {
+            await SelectOrderingMenuAsync("编辑顺序");
+            await UntilAsync(() => window.Viewport.Arranging && panel.State.IsMenuOpen);
+            Require(Visuals(window).OfType<TextBlock>().Any(label => label.IsVisible && label.Text == "正在排列"),
+                "manual editing has a visible status and suspends hover switching");
+            if (evidence is not null && bounds is { } editingFrame)
+                RenderPanelLayers(Path.Combine(evidence, "folder-order-edit.png"), DockTheme.Light, (window, editingFrame));
+        }
+
+        async Task MoveFirstToLastAsync()
+        {
+            var from = await WaitForInputTileAsync(window, 0);
+            var to = await WaitForInputTileAsync(window, 2);
+            await PressAsync(from, window.Handle);
+            try
+            {
+                Require(SetCursorPos(to.X + 5, to.Y), "move a tile after the last item");
+                await Task.Delay(30);
+            }
+            finally { MouseEvent(0x0004, 0, 0, 0, 0); }
+            await UntilAsync(() => Names(window, 3).SequenceEqual(["file2.txt", "file10.txt", "z folder"]));
+        }
+
+        static void ActivateButton(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        static Button ByName(DependencyObject parent, string name) => Visuals(parent).OfType<Button>()
+            .Single(button => button.IsVisible && AutomationProperties.GetName(button) == name);
+
+        static IEnumerable<DependencyObject> Visuals(DependencyObject parent)
+        {
+            for (int index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
+            {
+                var child = VisualTreeHelper.GetChild(parent, index);
+                yield return child;
+                foreach (var descendant in Visuals(child))
+                    yield return descendant;
+            }
+        }
+
+        static IEnumerable<string?> Names(FolderPanelWindow panel, int length) => Enumerable.Range(0, length)
+            .Select(index => panel.Viewport.EntryAt(index)?.DisplayName);
+    }
+
     private static async Task VerifyNavigationInputAsync(FolderPanelContext context, string fixture, DockAnchor anchor,
         ScreenPixelRect area, double scale)
     {
@@ -941,11 +1285,14 @@ internal static class Program
             await UntilAsync(() => panel.VisibleSidePane?.Observe().Status == DirectoryBatchStatus.Completed);
             for (var depth = 2; depth <= 3; depth++)
             {
+                child = WindowsPanel(child: true);
                 var tile = await WaitForInputTileAsync(child, 0);
                 await ClickAsync(tile, child.Handle);
                 var expectedDepth = depth;
-                await UntilAsync(() => side.Observe().Depth == expectedDepth && side.Observe().Status == DirectoryBatchStatus.Completed);
+                await UntilAsync(() => !child.IsVisible && side.Observe().Depth == expectedDepth &&
+                    side.Observe().Status == DirectoryBatchStatus.Completed);
             }
+            child = WindowsPanel(child: true);
 
             var outsideScreen = outside.PointToScreen(new Point(32, 32));
             var outsidePoint = new ScreenPixelPoint((int)Math.Round(outsideScreen.X), (int)Math.Round(outsideScreen.Y));
@@ -1373,7 +1720,7 @@ internal static class Program
         .Single(window => window.IsVisible && window.Title == (child ? "泊屿 Dock 子文件夹" : "泊屿 Dock 文件夹"));
 
     private static Popup FileMenuPopup(FolderPanelWindow window) =>
-        ((Grid)window.Viewport.Parent).Children.OfType<Popup>().Single();
+        ((Grid)window.Viewport.Parent).Children.OfType<Popup>().Single(popup => popup.Placement == PlacementMode.RelativePoint);
 
     private static async Task UntilAsync(Func<bool> predicate)
     {
@@ -1403,6 +1750,11 @@ internal static class Program
     }
 
     private static bool IsNativeTopmost(nint window) => (GetWindowLong(window, -20) & 0x00000008) != 0;
+
+    private static bool IsCloaked(nint window) => DwmGetWindowAttribute(window, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(nint window, int attribute, out int value, int size);
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     private static extern int GetWindowLong(nint window, int index);

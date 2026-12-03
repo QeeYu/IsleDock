@@ -23,7 +23,7 @@ internal sealed partial class DockWindow
     private double clickElapsed;
     private double clickStartLift;
 
-    private bool MotionEnabled => !effective.Behavior.ReduceMotion && SystemParameters.ClientAreaAnimation;
+    private bool MotionEnabled => !effective.Behavior.DockAnimationReduced && SystemParameters.ClientAreaAnimation;
     private double MotionMagnification => Math.Clamp(effective.Layout.Magnification, 1, 2);
     private double MotionSpeed => Math.Clamp(effective.Behavior.AnimationSpeed, DockBehavior.MinimumAnimationSpeed,
         DockBehavior.MaximumAnimationSpeed) / 100;

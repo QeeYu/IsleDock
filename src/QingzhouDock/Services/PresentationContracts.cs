@@ -20,6 +20,7 @@ public interface IFolderPanel : IDisposable
     void Open(DockFolderRequest request);
     void UpdateAnchor(long generation, DockAnchor anchor);
     void Close(long generation);
+    void NotifyDirectoryChanged(string directory) { }
 }
 
 public interface IDockSurface : IDisposable

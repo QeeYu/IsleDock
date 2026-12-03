@@ -57,4 +57,8 @@ public sealed record FolderPanelContext(
 
 public sealed record SettingsSurfaceContext(
     ConfigurationSession Configuration, IShellIconService Icons, Action<string> Notify,
-    WindowsSettingsRuntime? Runtime = null, bool TaskbarReadOnly = false);
+    WindowsSettingsRuntime? Runtime = null, bool TaskbarReadOnly = false)
+{
+    internal TranslucentTaskbar? TaskbarSettings { get; init; }
+    internal TaskbarController? TaskbarController { get; init; }
+}

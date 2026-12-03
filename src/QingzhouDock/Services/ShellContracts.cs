@@ -30,7 +30,10 @@ public sealed record DirectoryRequest(ShellSourceIdentity Directory, long Genera
 }
 
 public sealed record DirectoryEntry(
-    ShellSourceIdentity Source, string DisplayName, DockItemKind Kind, DockLaunchTarget Launch);
+    ShellSourceIdentity Source, string DisplayName, DockItemKind Kind, DockLaunchTarget Launch)
+{
+    internal long LayoutCreationStamp { get; init; }
+}
 
 public enum DirectoryBatchStatus { Items, Completed, Missing, AccessDenied, Canceled, Unavailable, Failed }
 public sealed record DirectoryBatch(

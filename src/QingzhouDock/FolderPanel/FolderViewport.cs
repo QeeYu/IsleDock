@@ -15,6 +15,7 @@ internal sealed record FolderScrollAnchor(string? StableId, double Offset, doubl
 internal sealed class FolderViewport : ScrollViewer
 {
     private readonly Canvas canvas = new() { ClipToBounds = true };
+    private readonly Border insertion = new() { Visibility = Visibility.Collapsed, IsHitTestVisible = false, CornerRadius = new(1) };
     private readonly Dictionary<int, FolderTile> active = new();
     private readonly Stack<FolderTile> pool = new();
     private readonly IShellIconService icons;
@@ -31,17 +32,22 @@ internal sealed class FolderViewport : ScrollViewer
     private string? selection;
     private (FolderTile Tile, DirectoryEntry Entry, long Generation)? pressed;
     private (int First, int PastLast, double Width)? renderedRows;
+    private ArrangementDrag? drag;
+    private bool arranging;
 
     internal FolderViewport(IShellIconService icons)
     {
         this.icons = icons;
+        insertion.SetResourceReference(Border.BackgroundProperty, "FolderPanelAccent");
+        Panel.SetZIndex(insertion, 1);
+        canvas.Children.Add(insertion);
         Content = canvas;
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         Focusable = false;
         CanContentScroll = false;
         PanningMode = PanningMode.VerticalOnly;
-        ScrollChanged += (_, _) => RenderRows();
+        ScrollChanged += (_, _) => { RenderRows(); if (drag?.Active == true) ShowInsertion(Mouse.GetPosition(canvas)); };
         SizeChanged += (_, _) => RenderRows();
     }
 
@@ -50,7 +56,20 @@ internal sealed class FolderViewport : ScrollViewer
     internal event Action? SlotsReady;
     internal event Action<DirectoryEntry, ScreenPixelPoint>? MenuRequested;
     internal event Action? GestureEnded;
-    internal bool HasPointerGesture => pressed is not null;
+    internal event Action<string, string?>? ReorderRequested;
+    internal bool HasPointerGesture => pressed is not null || drag is not null;
+    internal bool Arranging
+    {
+        get => arranging;
+        set
+        {
+            if (arranging == value)
+                return;
+            arranging = value;
+            if (!value)
+                CancelArrangementDrag();
+        }
+    }
     internal bool HasTileFocus => IsKeyboardFocusWithin;
     internal int IconsRequested { get; private set; }
     internal int PeakContainerCount { get; private set; }
@@ -142,6 +161,7 @@ internal sealed class FolderViewport : ScrollViewer
 
     internal void Reset()
     {
+        CancelArrangementDrag();
         pressed = null;
         entries = [];
         labels = FolderEntryLabels.Empty;
@@ -215,14 +235,16 @@ internal sealed class FolderViewport : ScrollViewer
 
     internal FolderEntryLabel? LabelAt(int index) => active.TryGetValue(index, out var tile) ? tile.Label : null;
 
-    internal static bool IsFolderTileInput(object? source)
+    internal static bool IsFolderTileInput(object? source) => TileFrom(source)?.Entry?.Kind == DockItemKind.Folder;
+
+    private static FolderTile? TileFrom(object? source)
     {
         for (var visual = source as Visual; visual is not null; visual = VisualTreeHelper.GetParent(visual) as Visual)
         {
             if (visual is FolderTile tile)
-                return tile.Entry?.Kind == DockItemKind.Folder;
+                return tile;
         }
-        return false;
+        return null;
     }
 
     private void RenderRows() => RenderRows(ViewportWidth, ViewportHeight, VerticalOffset);
@@ -335,7 +357,90 @@ internal sealed class FolderViewport : ScrollViewer
     protected override void OnPreviewMouseUp(MouseButtonEventArgs e)
     {
         base.OnPreviewMouseUp(e);
+        if (drag is { } current && e.ChangedButton == MouseButton.Left)
+        {
+            e.Handled = true;
+            int? index = current.Active ? ShowInsertion(e.GetPosition(canvas)) : null;
+            CancelArrangementDrag();
+            if (index is { } target)
+                ReorderRequested?.Invoke(current.Source, target == entries.Count ? null : entries[target].Source.StableId);
+            return;
+        }
         QueueEndGesture();
+    }
+
+    protected override void OnPreviewMouseDown(MouseButtonEventArgs e)
+    {
+        base.OnPreviewMouseDown(e);
+        if (!Arranging || TileFrom(e.OriginalSource)?.Entry is not { } entry)
+            return;
+        e.Handled = true;
+        if (e.ChangedButton == MouseButton.Left && CaptureMouse())
+            drag = new(entry.Source.StableId, e.GetPosition(this));
+    }
+
+    protected override void OnPreviewMouseMove(MouseEventArgs e)
+    {
+        base.OnPreviewMouseMove(e);
+        if (drag is not { } current)
+            return;
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            CancelArrangementDrag();
+            return;
+        }
+        var delta = e.GetPosition(this) - current.Origin;
+        current.Active |= Math.Abs(delta.X) >= SystemParameters.MinimumHorizontalDragDistance ||
+            Math.Abs(delta.Y) >= SystemParameters.MinimumVerticalDragDistance;
+        if (current.Active)
+            ShowInsertion(e.GetPosition(canvas));
+        e.Handled = true;
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        if (e.OriginalSource == this)
+            CancelArrangementDrag();
+    }
+
+    private int? ShowInsertion(Point point)
+    {
+        double withinViewY = point.Y - VerticalOffset;
+        if (point.X < 0 || point.X >= ViewportWidth || withinViewY < 0 || withinViewY >= ViewportHeight ||
+            entries.Count == 0 || placement.Columns == 0)
+        {
+            insertion.Visibility = Visibility.Collapsed;
+            return null;
+        }
+
+        int row = Math.Max(0, (int)(point.Y / placement.RowHeight));
+        double width = isList ? ViewportWidth : Math.Min(placement.TileWidth, Math.Max(1, ViewportWidth / placement.Columns));
+        double padding = isList ? 0 : Math.Max(0, (ViewportWidth - width * placement.Columns) / 2);
+        int index = isList ? (int)Math.Floor(point.Y / placement.RowHeight + .5) :
+            row * placement.Columns + Math.Clamp((int)Math.Floor((point.X - padding) / width + .5), 0, placement.Columns);
+        index = Math.Clamp(index, 0, entries.Count);
+        int markRow = isList ? index : Math.Min(row, (entries.Count - 1) / placement.Columns);
+        int column = isList ? 0 : index - markRow * placement.Columns;
+        insertion.Width = isList ? Math.Max(1, width - 4) : 2;
+        insertion.Height = isList ? 2 : Math.Max(2, placement.RowHeight - 8);
+        Canvas.SetLeft(insertion, isList ? 2 : Math.Clamp(padding + column * width, 0, Math.Max(0, ViewportWidth - 2)));
+        Canvas.SetTop(insertion, isList ? Math.Clamp(markRow * placement.RowHeight - 1, 0, Math.Max(0, canvas.Height - 2)) : markRow * placement.RowHeight + 4);
+        insertion.Visibility = Visibility.Visible;
+        return index;
+    }
+
+    private void CancelArrangementDrag()
+    {
+        drag = null;
+        insertion.Visibility = Visibility.Collapsed;
+        if (IsMouseCaptured)
+            ReleaseMouseCapture();
+    }
+
+    private sealed record ArrangementDrag(string Source, Point Origin)
+    {
+        internal bool Active { get; set; }
     }
 
     private static ScreenPixelPoint FromPoint(Point point) => new((int)Math.Round(point.X), (int)Math.Round(point.Y));

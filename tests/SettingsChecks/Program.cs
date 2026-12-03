@@ -22,6 +22,26 @@ internal static class Program
     {
         try
         {
+            if (args.Contains("--taskbar-component"))
+            {
+                TaskbarRenderer.ValidateComponent();
+                Console.WriteLine("PASS: The verified native taskbar renderer loads and resolves its entry point.");
+                return 0;
+            }
+            if (args is ["--taskbar-live" or "--taskbar-conflict", string liveDirectory])
+            {
+                TaskbarLiveCheck.Run(liveDirectory, args[0] == "--taskbar-conflict");
+                return 0;
+            }
+            if (args is ["--taskbar-shell-views"])
+            {
+                using var launcher = TaskbarLauncherVisibility.TryCreate(() => { });
+                using var views = TaskbarShellViews.TryCreate(() => { }, watchSearch: true, watchTasks: true);
+                Check(launcher?.Visible is not null, "Windows Start menu visibility is available");
+                Check(views?.SearchVisible is not null && views.TaskViewVisible is not null,
+                    "Windows Search and Task View visibility subscriptions are available");
+                return 0;
+            }
             bool controlsOnly = args.Contains("--controls");
             bool taskbarOnly = args.Contains("--taskbar");
             string? output = args.FirstOrDefault(arg => arg is not ("--controls" or "--taskbar"));
@@ -115,7 +135,37 @@ internal static class Program
         catch (InvalidOperationException) { rejected = true; }
         Check(rejected, "An external engine configuration change prevents an outdated save");
         CheckTaskbarQuickOptions(run, modules, session);
+        CheckTaskbarAppearancePolicy();
         Console.WriteLine($"Local taskbar test evidence: {run}");
+    }
+
+    private static void CheckTaskbarAppearancePolicy()
+    {
+        var settings = TranslucentTaskbar.ParseEditor("""
+            {
+              "desktop_appearance": {"accent":"clear", "color":"#12345670"},
+              "visible_window_appearance": {"enabled":true,"accent":"opaque"},
+              "maximized_window_appearance": {"enabled":true,"accent":"acrylic","rules":{
+                "process_name":{"editor.exe":{"accent":"blur","blur_radius":27,"inactive":{"accent":"normal"}}}
+              }},
+              "start_opened_appearance":{"enabled":true,"accent":"normal"},
+              "search_opened_appearance":{"enabled":true,"accent":"acrylic"},
+              "task_view_opened_appearance":{"enabled":true,"accent":"blur"},
+              "battery_saver_appearance":{"enabled":true,"accent":"opaque","show_line":true},
+              "ignored_windows":{"window_title":["Ignore me"]}
+            }
+            """);
+        var policy = new TaskbarAppearancePolicy(settings);
+        var editor = new TaskbarAppearancePolicy.WindowIdentity("Editor", "EDITOR.EXE", "Untitled", true);
+        Check(policy.Resolve(false, false, false, false, null, false, null).Abgr == 0x70563412 &&
+            policy.Resolve(false, false, false, false, null, true, editor).Effect == "opaque" &&
+            policy.Resolve(false, false, false, false, editor, true, editor) is { Effect: "blur", Blur: 27 } &&
+            policy.Resolve(false, false, false, false, editor with { IsForeground = false }, true, null).Effect == "normal" &&
+            policy.Ignore(editor with { Title = "Ignore me — Editor" }), "Native taskbar rules resolve tint, ignored windows and active/inactive appearance");
+        Check(policy.Resolve(true, true, true, true, editor, true, editor) is { Effect: "opaque", ShowLine: true } &&
+            policy.Resolve(false, true, true, true, editor, true, editor).Effect == "blur" &&
+            policy.Resolve(false, false, true, true, editor, true, editor).Effect == "normal" &&
+            policy.Resolve(false, false, false, true, editor, true, editor).Effect == "acrylic", "Energy saver, Task View, Start and Search take precedence in order");
     }
 
     private static void CheckTaskbarQuickOptions(string run, AppModules modules, ConfigurationSession session)
@@ -156,7 +206,7 @@ internal static class Program
         Pump(40);
         var readOnly = (Window)isolated;
         Check(ComboAt(readOnly, "生效场景").SelectedIndex == 3 && !ComboAt(readOnly, "效果").IsEnabled &&
-            Button(readOnly, "应用任务栏设置") is null && Button(readOnly, "启动引擎") is { IsEnabled: false },
+            Button(readOnly, "应用任务栏设置") is null && Button(readOnly, "启用或重试") is { IsEnabled: false },
             "An isolated profile can review the requested scene while taskbar writes and engine startup are inaccessible");
 
         var beforeRace = taskbar.Read();
@@ -179,36 +229,64 @@ internal static class Program
     {
         var store = new ConfigurationStore(run);
         File.WriteAllText(store.ConfigurationPath, """
-            {"schemaVersion":2,"items":[],"layout":{},"behavior":{}}
+            {"schemaVersion":2,"items":[],"layout":{},"behavior":{"reduceMotion":true}}
             """);
         var session = new ConfigurationSession(store, Wait(store.LoadAsync()));
         using var surface = modules.CreateSettings!(new SettingsSurfaceContext(session, modules.Icons, _ => { }));
         var window = (Window)surface;
         surface.Show();
-        Go(window, "操作与快捷键");
+        Go(window, "动画偏好");
         var speed = SliderAt(window, "动画速度");
+        var dockMotion = Find<CheckBox>(window, check => Equals(check.Content, "减少桌面 Dock 动画"));
+        var folderMotion = Find<CheckBox>(window, check => Equals(check.Content, "减少文件夹打开动画"));
         Check(session.InitialLoad.Status == ConfigurationLoadStatus.Loaded &&
-            speed is { Minimum: 50, Maximum: 200, Value: 100, IsEnabled: true },
-            "Old settings load with a 100% animation speed and full slider range");
+            speed is { Minimum: 50, Maximum: 200, Value: 100, IsEnabled: false } &&
+            dockMotion.IsChecked == true && folderMotion.IsChecked == true,
+            "The old single reduce-motion preference carries over to both new switches");
+        dockMotion.IsChecked = false;
+        Check(!session.Effective.Behavior.DockAnimationReduced && session.Effective.Behavior.FolderOpeningAnimationReduced && speed.IsEnabled,
+            "Restoring Dock movement leaves the folder preference in effect");
         speed.Value = 175;
-        var reducedMotion = Find<CheckBox>(window, check => Equals(check.Content, "减少动画"));
-        reducedMotion.IsChecked = true;
-        Check(session.Effective.Behavior is { AnimationSpeed: 175, ReduceMotion: true } && !speed.IsEnabled,
-            "The slider previews its value and reduced motion takes precedence");
-        reducedMotion.IsChecked = false;
+        folderMotion.IsChecked = false;
+        dockMotion.IsChecked = true;
+        Check(session.Effective.Behavior is { AnimationSpeed: 175, DockAnimationReduced: true, FolderOpeningAnimationReduced: false } && speed.IsEnabled,
+            "The slider remains usable when only folder movement is enabled");
         Go(window, "文件夹面板");
         var width = SliderAt(window, "面板宽度");
         var height = SliderAt(window, "面板最大高度");
+        var panelPreview = Find<FolderSizePreview>(window, _ => true);
+        Check(panelPreview.ActualHeight >= 340 && panelPreview.SampleContentBounds.Width >= 230,
+            "The larger preview fits the complete folder at a legible scale");
+        WaitUntil(() => panelPreview.HasShellIcons);
+        var originalPanel = panelPreview.Sample;
         Check(width is { Minimum: 40, Maximum: 160, Value: 100 } &&
             height is { Minimum: 25, Maximum: 85, Value: 55 }, "Old settings gain the original panel dimensions");
+        var originalPreviewWidth = panelPreview.SampleContentBounds.Width;
         width.Value = 135;
+        Check(panelPreview.Sample.Width > originalPanel.Width && panelPreview.SampleContentBounds.Width > originalPreviewWidth,
+            "The dimension illustration widens when the width slider moves");
+        var widerPanel = panelPreview.Sample;
+        var shorterPreview = panelPreview.SampleContentBounds;
         height.Value = 70;
+        Check(panelPreview.Sample.Width == widerPanel.Width && panelPreview.Sample.Height > widerPanel.Height &&
+            panelPreview.SampleContentBounds.Height > shorterPreview.Height && panelPreview.SampleContentBounds.Width == shorterPreview.Width,
+            "The maximum height slider makes the illustrated panel taller without widening it");
         Check(session.Effective.Layout is { FolderPanelWidthPercent: 135, FolderPanelMaxHeightPercent: 70, FolderPanelIconSize: 32 },
             "Width and height preview independently of the panel icon size");
+        string previewImage = Path.Combine(run, "folder-size-preview.png");
+        Capture(window, previewImage);
+        Console.WriteLine($"Folder size preview: {previewImage}");
+        width.Value = width.Maximum;
+        height.Value = height.Maximum;
+        var maximumPreview = panelPreview.SampleContentBounds;
+        Check(maximumPreview.Left > 0 && maximumPreview.Right < panelPreview.ActualWidth && maximumPreview.Top > 0 &&
+            maximumPreview.Bottom < panelPreview.ActualHeight, "Even the largest folder preview keeps every edge visible");
+        width.Value = 135;
+        height.Value = 70;
         Click(window, "保存设置");
         WaitUntil(() => session.Committed.Behavior.AnimationSpeed == 175 && !Busy(window));
         var saved = Wait(store.LoadAsync()).Configuration;
-        Check(saved.Behavior is { AnimationSpeed: 175, ReduceMotion: false } &&
+        Check(saved.Behavior is { AnimationSpeed: 175, ReduceDockAnimation: true, ReduceFolderOpeningAnimation: false } &&
             saved.Layout is { FolderPanelWidthPercent: 135, FolderPanelMaxHeightPercent: 70 },
             "Animation speed and panel dimensions survive saving and loading");
     }
@@ -235,8 +313,8 @@ internal static class Program
         var navigation = (ListBox)window.FindName("Navigation")!;
         var navigationRows = navigation.Items.OfType<ListBoxItem>().ToArray();
         Check(navigationRows.Where(row => row.IsEnabled).Select(AutomationProperties.GetName).SequenceEqual(
-            ["外观", "位置与显示", "固定项目", "文件夹面板", "操作与快捷键", "任务栏外观", "启动与备份"]) &&
-            navigationRows.Where(row => !row.IsEnabled).Select(row => ((TextBlock)row.Content).Text).SequenceEqual(["Dock", "操作", "系统"]) &&
+            ["外观", "位置与显示", "固定项目", "文件夹面板", "操作与快捷键", "动画偏好", "任务栏外观", "启动与备份"]) &&
+            navigationRows.Where(row => !row.IsEnabled).Select(row => ((TextBlock)row.Content).Text).SequenceEqual(["桌面 Dock", "交互", "系统"]) &&
             AutomationProperties.GetName((ListBoxItem)navigation.SelectedItem) == "外观", "navigation opens appearance and groups related settings");
         WaitUntil(() => Children(window).OfType<Image>().Count(image => image.Source is not null) >= 4);
         Capture(window, Path.Combine(run, "01-dock-light.png"));
@@ -362,10 +440,9 @@ internal static class Program
 
         Go(window, "操作与快捷键");
         ComboAt(window, "新开应用窗口").SelectedIndex = 1;
-        Find<CheckBox>(window, check => Equals(check.Content, "减少动画")).IsChecked = true;
-        Check(session.Effective.Behavior is { NewWindowGesture: DockNewWindowGesture.MiddleClick, ReduceMotion: true } &&
+        Check(session.Effective.Behavior is { NewWindowGesture: DockNewWindowGesture.MiddleClick } &&
             Find<TextBox>(window, box => AutomationProperties.GetName(box) == "唤出 Dock 快捷键").IsEnabled,
-            "gesture, reduced motion, and the Dock shortcut are available together");
+            "mouse gestures and the Dock shortcut share the interaction page");
         Click(window, "撤销更改");
         Capture(window, Path.Combine(run, "04-commands-light.png"));
         Go(window, "启动与备份");

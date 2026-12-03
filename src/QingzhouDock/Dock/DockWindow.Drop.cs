@@ -158,6 +158,8 @@ internal sealed partial class DockWindow
         if (tile?.Item is { Kind: DockItemKind.Folder, Source: { Kind: DockSourceKind.FileSystem, Path: { } path } } &&
             Path.IsPathFullyQualified(path))
             return new(GetFolderDropEffect(e, path), FileTarget: tile, FolderPath: path);
+        if (ReferenceEquals(fileDropSource, e.Data))
+            return new(DragDropEffects.None); // A slip off a folder must not become pinning or recycling.
 
         // For pinning and the Recycle Bin the Dock owns the operation and preserves the source's drag data.
         DragDropEffects effect = allowed.HasFlag(DragDropEffects.Link) ? DragDropEffects.Link : allowed & DragDropEffects.Copy;
@@ -209,7 +211,15 @@ internal sealed partial class DockWindow
         dropFileActions ??= new WindowsShellFileActions();
         try
         {
-            if (await dropFileActions.TransferAsync(folder, paths, allowed, modifiers, position, lifetime.Token))
+            var result = await dropFileActions.TransferAsync(folder, paths, allowed, modifiers, position, lifetime.Token);
+            if (!disposed)
+            {
+                context.FolderPanel.NotifyDirectoryChanged(folder);
+                if (result.HasFlag(DragDropEffects.Move))
+                    foreach (var source in paths.Select(Path.GetDirectoryName).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase))
+                        context.FolderPanel.NotifyDirectoryChanged(source);
+            }
+            if ((result & TransferEffects) != DragDropEffects.None)
                 return;
         }
         catch (OperationCanceledException) { return; }

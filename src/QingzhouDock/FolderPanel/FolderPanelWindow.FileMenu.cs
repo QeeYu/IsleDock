@@ -29,7 +29,9 @@ internal sealed partial class FolderPanelWindow
         grid.Children.Add(fileMenu);
     }
 
-    internal bool IsFileMenuInput(nint target) => fileMenu.IsOpen && fileMenu.Child is { } child &&
+    internal bool IsFileMenuInput(nint target) => IsPopupInput(fileMenu, target) || IsPopupInput(toolbarMenu, target);
+
+    private static bool IsPopupInput(Popup popup, nint target) => popup.IsOpen && popup.Child is { } child &&
         PresentationSource.FromVisual(child) is HwndSource host && PanelNative.IsInputFor(target, host.Handle);
     internal bool IsPointerOverFileMenu => fileMenu.Child is { IsMouseOver: true };
 
@@ -38,11 +40,7 @@ internal sealed partial class FolderPanelWindow
     {
         CloseBreadcrumbMenu();
         ClearFileMenu();
-        var card = new Border { BorderThickness = new(1), CornerRadius = new(8), Padding = new(4), Margin = new(5), MinWidth = 180 };
-        card.SetResourceReference(Border.BackgroundProperty, ControlColor);
-        card.SetResourceReference(Border.BorderBrushProperty, BorderColor);
-        if (!SystemParameters.HighContrast)
-            card.Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 2, Opacity = .22 };
+        var card = CreateMenuCard(180);
         KeyboardNavigation.SetTabNavigation(card, KeyboardNavigationMode.Cycle);
         KeyboardNavigation.SetDirectionalNavigation(card, KeyboardNavigationMode.Cycle);
         card.PreviewKeyDown += (_, e) =>
@@ -102,6 +100,16 @@ internal sealed partial class FolderPanelWindow
     {
         fileMenu.IsOpen = false;
         fileMenu.Child = null;
+    }
+
+    private static Border CreateMenuCard(double minimumWidth)
+    {
+        var card = new Border { BorderThickness = new(1), CornerRadius = new(8), Padding = new(4), Margin = new(5), MinWidth = minimumWidth };
+        card.SetResourceReference(Border.BackgroundProperty, ControlColor);
+        card.SetResourceReference(Border.BorderBrushProperty, BorderColor);
+        if (!SystemParameters.HighContrast)
+            card.Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 2, Opacity = .22 };
+        return card;
     }
 
     private static void AddSeparator(Panel commands)

@@ -10,6 +10,7 @@ public sealed record DockConfiguration
     public ImmutableArray<DockItem> Items { get; init; } = [];
     public DockLayout Layout { get; init; } = new();
     public DockBehavior Behavior { get; init; } = new();
+    public ImmutableDictionary<string, FolderArrangement> FolderArrangements { get; init; } = ImmutableDictionary<string, FolderArrangement>.Empty;
 
     public static DockConfiguration Empty { get; } = new();
 }
@@ -39,6 +40,8 @@ public enum DockSourceKind { FileSystem, KnownLocation, Url }
 public enum DockLaunchKind { ShellItem, Program, Url, KnownLocation }
 public enum DockKnownLocation { ThisPc, RecycleBin }
 public enum FolderOpenMode { Automatic, Grid, List, Explorer }
+public enum FolderSortMode { FoldersFirst, Name, Manual }
+public sealed record FolderArrangement(FolderSortMode Mode, ImmutableArray<string> Entries);
 public enum DockEdge { Top, Right, Bottom, Left }
 public enum DockTheme { System, Light, Dark }
 public enum DockAutoHide { Never, WhenPointerLeaves }
@@ -112,6 +115,13 @@ public sealed record DockBehavior(
     public double AnimationSpeed { get; init; } = 100;
     public bool HoverSwitchHeldFolders { get; init; } = true;
     public bool StartTaskbarEngineWithDock { get; init; }
+    public bool? ReduceDockAnimation { get; init; }
+    public bool? ReduceFolderOpeningAnimation { get; init; }
+
+    // Older profiles used one switch for both surfaces.
+    internal bool DockAnimationReduced => ReduceDockAnimation ?? ReduceMotion;
+    internal bool FolderOpeningAnimationReduced => ReduceFolderOpeningAnimation ?? ReduceMotion;
+    internal bool InterfaceAnimationReduced => DockAnimationReduced && FolderOpeningAnimationReduced;
 
     internal double ScaleAnimationDuration(double milliseconds) =>
         milliseconds * 100 / Math.Clamp(AnimationSpeed, MinimumAnimationSpeed, MaximumAnimationSpeed);

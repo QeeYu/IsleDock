@@ -48,7 +48,8 @@ internal static class Program
             if (args is ["--desktop-occlusion"])
                 return CheckDesktopOcclusion(app, services);
 
-            bool preview = !args.Contains("--check");
+            bool motionOnly = args is ["--motion"];
+            bool preview = !args.Contains("--check") && !motionOnly;
             using var panel = new DemoPanel();
             var calls = new DemoLauncher(preview ? () => Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Normal) : null);
             DockItem tool = Item("Tool", DockItemKind.Folder);
@@ -83,6 +84,8 @@ internal static class Program
                 toolTile.Template.FindName("Tile", toolTile) is Border { BorderBrush: SolidColorBrush { Color.A: 0 } },
                 "Dock uses a keyboard focus cue and the pointer tile border stays transparent");
             CheckPointerRendering(window, dock, tool, toolTile, tempTile, calls, session);
+            if (motionOnly)
+                return 0;
             Click(toolTile);
             Check(panel.Request is { Item.DisplayName: "Tool", Activity: DockFolderActivity.Held, ExplicitClick: false },
                 "a routed button invocation opens held without taking mouse-click focus");
@@ -227,12 +230,13 @@ internal static class Program
             var constructor = typeof(DragEventArgs).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
                 [typeof(IDataObject), typeof(DragDropKeyStates), typeof(DragDropEffects), typeof(DependencyObject), typeof(Point)], null)!;
 
-            DragDropEffects Raise(RoutedEvent routedEvent, IDataObject data, DragDropKeyStates keys)
+            DragDropEffects Raise(RoutedEvent routedEvent, IDataObject data, DragDropKeyStates keys, FrameworkElement? source = null)
             {
-                var e = (DragEventArgs)constructor.Invoke([data, keys, DragDropEffects.Copy | DragDropEffects.Move, tile,
+                source ??= tile;
+                var e = (DragEventArgs)constructor.Invoke([data, keys, DragDropEffects.Copy | DragDropEffects.Move, source,
                     new Point(tile.ActualWidth / 2, tile.ActualHeight / 2)]);
                 e.RoutedEvent = routedEvent;
-                tile.RaiseEvent(e);
+                source.RaiseEvent(e);
                 Check(e.Handled, "folder drag is handled by the Dock");
                 return e.Effects;
             }
@@ -266,6 +270,14 @@ internal static class Program
                 File.ReadAllText(Path.Combine(destination, "move.txt")) == "move contents" &&
                 File.ReadAllText(Path.Combine(destination, "move-folder", "child.txt")) == "child contents",
                 "Windows moves multiple files and folders into the Dock destination");
+            Check(WaitFor(() => panel.ChangedDirectories.Contains(destination) && panel.ChangedDirectories.Contains(fixture.FullName)),
+                "accepted moves request an in-place refresh of both the source and destination panels");
+
+            var slipped = new DataObject(DataFormats.FileDrop, new[] { copied });
+            Check(Raise(DragDrop.PreviewDragOverEvent, slipped, DragDropKeyStates.LeftMouseButton) == DragDropEffects.Move,
+                "the folder was the indicated destination before the pointer slipped off");
+            Check(Raise(DragDrop.PreviewDropEvent, slipped, DragDropKeyStates.None, (FrameworkElement)window.FindName("Bar")) == DragDropEffects.None &&
+                File.Exists(copied), "slipping from a folder to a gap cancels instead of pinning or moving the file");
             Check(session.Effective.Items.SequenceEqual(configuration.Items), "dropping onto a folder does not pin any dragged item");
             return 0;
         }
@@ -838,6 +850,12 @@ internal static class Program
         Pump();
         update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
         Check(State(first).IsIdentity && activeMotion.GetValue(window) is null, "100 percent disables idle hover rendering");
+        session.Preview(edit, original with { Behavior = original.Behavior with { ReduceFolderOpeningAnimation = true, ReduceDockAnimation = false } });
+        update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        Check(State(first).M11 > 1, "reducing folder animation leaves real Dock hover movement enabled");
+        session.Preview(edit, original with { Behavior = original.Behavior with { ReduceFolderOpeningAnimation = false, ReduceDockAnimation = true } });
+        update.Invoke(window, [new Point(first.ActualWidth / 2, first.ActualHeight / 2)]);
+        Check(State(first).IsIdentity && activeMotion.GetValue(window) is null, "reducing Dock animation stops its hover frames independently");
         session.CancelPreview(edit);
         Pump();
     }
@@ -1065,7 +1083,9 @@ internal static class Program
         public FolderPanelState State { get; private set; } = new(0, false, false, false);
         public DockFolderRequest? Request { get; private set; }
         public int CloseCount { get; private set; }
+        public List<string> ChangedDirectories { get; } = [];
         public event EventHandler? StateChanged;
+        public void NotifyDirectoryChanged(string directory) => ChangedDirectories.Add(directory);
 
         public void Open(DockFolderRequest request)
         {

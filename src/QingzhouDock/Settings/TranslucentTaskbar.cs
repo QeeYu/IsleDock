@@ -1,12 +1,9 @@
 using System.ComponentModel;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using Microsoft.Win32.SafeHandles;
 
 namespace QingzhouDock.Settings;
 
@@ -41,55 +38,21 @@ internal sealed class TranslucentTaskbar(string configurationPath)
         ("disable_explorer_crash_detection", "关闭资源管理器崩溃检测")
     ];
 
-    internal static TranslucentTaskbar Installed { get; } = new(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages", PackageFamily, "RoamingState", "settings.json"));
-
-    internal bool Available => Directory.Exists(Path.GetDirectoryName(configurationPath));
+    internal static TranslucentTaskbar ForProfile(string profile) => new(Path.Combine(profile, "taskbar.json"));
     private string BackupPath => Path.ChangeExtension(configurationPath, ".isledock.bak");
     internal bool HasBackup => File.Exists(BackupPath);
+    internal event EventHandler? Changed;
 
-    internal static EngineState RunningEngine
+    internal bool ImportLegacyIfMissing()
     {
-        get
-        {
-            using var current = Process.GetCurrentProcess();
-            var candidates = Process.GetProcessesByName("TranslucentTB");
-            try
-            {
-                var result = EngineState.Stopped;
-                foreach (var process in candidates)
-                {
-                    try
-                    {
-                        if (process.SessionId != current.SessionId)
-                            continue;
-                        using var handle = OpenProcess(0x1000, false, (uint)process.Id);
-                        var name = new StringBuilder(256);
-                        uint length = (uint)name.Capacity;
-                        if (!handle.IsInvalid && GetPackageFamilyName(handle, ref length, name) == 0 &&
-                            string.Equals(name.ToString(), PackageFamily, StringComparison.OrdinalIgnoreCase))
-                            return EngineState.Installed;
-                        result = EngineState.Other;
-                    }
-                    catch (Exception exception) when (exception is Win32Exception or InvalidOperationException) { }
-                }
-                return result;
-            }
-            finally { foreach (var process in candidates) process.Dispose(); }
-        }
-    }
-
-    internal static void StartInstalled()
-    {
-        var running = RunningEngine;
-        if (running == EngineState.Installed)
-            return;
-        if (running == EngineState.Other)
-            throw new InvalidOperationException("当前有其他版本的 TranslucentTB 正在运行。");
-        using var process = Process.Start(new ProcessStartInfo($@"shell:AppsFolder\{PackageFamily}!TranslucentTB")
-        {
-            UseShellExecute = true
-        });
+        if (File.Exists(configurationPath))
+            return false;
+        string legacyPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Packages", PackageFamily, "RoamingState", "settings.json");
+        if (ReadFile(legacyPath) is not { } bytes)
+            return false;
+        Save(new(null, Defaults()), Parse(bytes));
+        return true;
     }
 
     internal Snapshot Read()
@@ -115,15 +78,17 @@ internal sealed class TranslucentTaskbar(string configurationPath)
 
     internal Snapshot Save(Snapshot original, JsonObject changes)
     {
+        Snapshot updated;
         lock (saveGate)
-            return SaveCore(original, changes);
+            updated = SaveCore(original, changes);
+        Changed?.Invoke(this, EventArgs.Empty);
+        return updated;
     }
 
     private Snapshot SaveCore(Snapshot original, JsonObject changes)
     {
         Validate(changes);
-        if (!Available)
-            throw new DirectoryNotFoundException("找不到 TranslucentTB 的配置目录。");
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(configurationPath))!);
 
         CheckUnchanged(original);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(changes, writeOptions);
@@ -143,7 +108,7 @@ internal sealed class TranslucentTaskbar(string configurationPath)
                 File.Move(staged, configurationPath);
             else
             {
-                // This is the exact file displaced by the swap, even when the native engine writes after our last read.
+                // Keep the exact file displaced by the atomic replacement in case of simultaneous editing.
                 string previous = Path.ChangeExtension(staged, ".bak");
                 File.Replace(staged, configurationPath, previous);
                 if (ReadFile(previous) is not { } replaced || !replaced.AsSpan().SequenceEqual(original.Bytes))
@@ -166,7 +131,7 @@ internal sealed class TranslucentTaskbar(string configurationPath)
     {
         var current = ReadFile(configurationPath);
         if (current is null ? original.Bytes is not null : original.Bytes is null || !current.AsSpan().SequenceEqual(original.Bytes))
-            throw new InvalidOperationException("TranslucentTB 的设置已在别处更改，请重新读取后再保存。");
+            throw new InvalidOperationException("任务栏设置已在别处更改，请重新读取后再保存。");
     }
 
     private static byte[]? ReadFile(string path)
@@ -317,14 +282,6 @@ internal sealed class TranslucentTaskbar(string configurationPath)
     }
 
     internal sealed record Snapshot(byte[]? Bytes, JsonObject Document, bool IsValid = true);
-
-    internal enum EngineState { Stopped, Installed, Other }
-
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint processId);
-
-    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern int GetPackageFamilyName(SafeProcessHandle process, ref uint length, StringBuilder name);
 
     internal sealed record Mode(string Key, string Label, string Accent, bool Enabled, bool Line, bool Peek, bool Rules = false)
     {

@@ -25,6 +25,9 @@ public static class ConfigurationValidation
             Enum.IsDefined(behavior.AutoHide) && behavior.FolderHoverDelayMs >= 0 &&
             behavior.AnimationSpeed is >= DockBehavior.MinimumAnimationSpeed and <= DockBehavior.MaximumAnimationSpeed &&
             behavior.FolderLeaveDelayMs >= 0 && IsValid(behavior.ShowDockHotkey) &&
+            configuration.FolderArrangements is not null && configuration.FolderArrangements.All(pair =>
+                !string.IsNullOrWhiteSpace(pair.Key) && pair.Value is { } arrangement && Enum.IsDefined(arrangement.Mode) &&
+                !arrangement.Entries.IsDefault && arrangement.Entries.All(key => !string.IsNullOrWhiteSpace(key))) &&
             configuration.Items.All(IsValid) &&
             configuration.Items.Select(item => item.Id).Distinct().Count() == configuration.Items.Length;
     }

@@ -7,6 +7,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using QingzhouDock.Configuration;
+using QingzhouDock.Infrastructure;
 using QingzhouDock.Services;
 
 namespace QingzhouDock.Settings;
@@ -30,12 +31,12 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
     private FrameworkElement? itemDetails;
     private Action? refreshPreview;
 
-    private enum SettingsPage { Appearance, Display, Folders, Commands, Items, Taskbar, System }
+    private enum SettingsPage { Appearance, Display, Folders, Commands, Motion, Items, Taskbar, System }
 
     internal DockSettingsSurface(SettingsSurfaceContext context, Func<string, bool>? confirm = null, TranslucentTaskbar? taskbar = null)
     {
         this.context = context;
-        this.taskbar = taskbar ?? TranslucentTaskbar.Installed;
+        this.taskbar = taskbar ?? context.TaskbarSettings ?? TranslucentTaskbar.ForProfile(ConfigurationStore.DefaultDirectory);
         this.confirm = confirm ?? (message => MessageBox.Show(this, message, "泊屿 Dock 设置", MessageBoxButton.OKCancel,
             MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK);
         edit = context.Configuration.BeginEdit();
@@ -43,20 +44,21 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
         needsInitialSave = context.Configuration.InitialLoad.Status is ConfigurationLoadStatus.Empty or ConfigurationLoadStatus.Migrated or
             ConfigurationLoadStatus.RecoveredBackup or ConfigurationLoadStatus.RecoveredDefaults;
         InitializeComponent();
-        AddNavigationGroup("Dock",
+        AddNavigationGroup("桌面 Dock",
             (SettingsPage.Appearance, "外观", "\uE771"),
             (SettingsPage.Display, "位置与显示", "\uE7F4"),
-            (SettingsPage.Items, "固定项目", "\uE718"));
-        AddNavigationGroup("操作",
-            (SettingsPage.Folders, "文件夹面板", "\uE8B7"),
-            (SettingsPage.Commands, "操作与快捷键", "\uE765"));
+            (SettingsPage.Items, "固定项目", "\uE718"),
+            (SettingsPage.Folders, "文件夹面板", "\uE8B7"));
+        AddNavigationGroup("交互",
+            (SettingsPage.Commands, "操作与快捷键", "\uE765"),
+            (SettingsPage.Motion, "动画偏好", "\uE7C1"));
         AddNavigationGroup("系统", (SettingsPage.Taskbar, "任务栏外观", "\uE7F4"),
             (SettingsPage.System, "启动与备份", "\uE895"));
         Navigation.SelectedItem = Navigation.Items.OfType<ListBoxItem>().First(item => item.Tag is SettingsPage.Appearance);
         Navigation.SelectionChanged += (_, _) =>
         {
             RenderPage(resetScroll: true);
-            if (IsVisible && !draft.Behavior.ReduceMotion && SystemParameters.ClientAreaAnimation &&
+            if (IsVisible && !draft.Behavior.InterfaceAnimationReduced && SystemParameters.ClientAreaAnimation &&
                 Page.Content is FrameworkElement content)
             {
                 var duration = TimeSpan.FromMilliseconds(draft.Behavior.ScaleAnimationDuration(120));
@@ -261,6 +263,7 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
             SettingsPage.Display => BuildDisplay(),
             SettingsPage.Folders => BuildFolderSettings(),
             SettingsPage.Commands => BuildCommands(),
+            SettingsPage.Motion => BuildMotionSettings(),
             SettingsPage.Taskbar => BuildTaskbar(),
             SettingsPage.System => BuildSystem(),
             _ => BuildItems()
@@ -349,21 +352,10 @@ internal sealed partial class DockSettingsSurface : Window, ISettingsSurface
         Resources["SettingsHover"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x303A42 : 0xE4ECF2);
         Resources["SettingsPreviewLeft"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x303C4D : 0xE6EDF6);
         Resources["SettingsPreviewRight"] = contrast ? SystemColors.WindowBrush : ColorBrush(dark ? 0x3A485E : 0xD4E5F3);
-        var accent = dark ? SystemColors.AccentColorLight2Brush : SystemColors.AccentColorDark1Brush;
-        Resources["SettingsFocus"] = contrast ? SystemColors.HighlightBrush : accent;
-        Resources["SettingsAccentText"] = contrast ? SystemColors.HighlightTextBrush :
-            UseDarkForeground(accent.Color) ? Brushes.Black : Brushes.White;
+        var accent = WindowsAccent.ForTheme(dark, contrast);
+        Resources["SettingsFocus"] = accent.Background;
+        Resources["SettingsAccentText"] = accent.Foreground;
         refreshPreview?.Invoke();
-    }
-
-    private static bool UseDarkForeground(Color accent)
-    {
-        static double Linearize(byte channel)
-        {
-            double component = channel / 255d;
-            return component <= 0.04045 ? component / 12.92 : Math.Pow((component + 0.055) / 1.055, 2.4);
-        }
-        return 0.2126 * Linearize(accent.R) + 0.7152 * Linearize(accent.G) + 0.0722 * Linearize(accent.B) > 0.179;
     }
 
     private static bool SystemDark()

@@ -263,7 +263,7 @@ internal sealed partial class DockSettingsSurface
         return Card(detail);
     }
 
-    private Grid ItemGraphic(DockItem item, CancellationToken token, int requestSize = 24)
+    private Grid ItemGraphic(DockItem item, CancellationToken token, int requestSize = 24, Action<ImageSource>? onLoaded = null)
     {
         string placeholder = item.Kind switch
         {
@@ -291,6 +291,7 @@ internal sealed partial class DockSettingsSurface
                 {
                     image.Source = source;
                     glyph.Visibility = Visibility.Collapsed;
+                    onLoaded?.Invoke(source);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -348,7 +349,7 @@ internal sealed partial class DockSettingsSurface
         {
             double gap = Math.Clamp(draft.Layout.IconSpacing, 0, 64);
             double baseSize = Math.Clamp(draft.Layout.IconSize, DockItem.MinimumIconSize, DockItem.MaximumIconSize);
-            double magnification = Math.Clamp(draft.Layout.Magnification, 1, 2);
+            double magnification = draft.Behavior.DockAnimationReduced ? 1 : Math.Clamp(draft.Layout.Magnification, 1, 2);
             double[] hovered = Enumerable.Range(0, samples.Length)
                 .Select(index => baseSize * (1 + (magnification - 1) * DockPointerMotion.Weight(1, index))).ToArray();
             double sampleWidth = hovered.Sum() + gap * (samples.Length - 1) + 24;
@@ -370,9 +371,10 @@ internal sealed partial class DockSettingsSurface
 
         refreshPreview = UpdatePreview;
         UpdatePreview();
-        string magnificationHint = draft.Behavior.ReduceMotion ? "减少动画已开启，Dock 暂停悬停放大" : "100% 为原大小";
+        string magnificationHint = draft.Behavior.DockAnimationReduced ? "已在动画偏好中减少 Dock 动画" : "100% 为原大小";
         var magnification = Range("悬停放大", 100, 200, Math.Min(draft.Layout.Magnification * 100, 200), "%",
             value => Change(layout => layout with { Magnification = value / 100 }), magnificationHint);
+        magnification.IsEnabled = !draft.Behavior.DockAnimationReduced;
         AddSection(page, "图标与悬停",
             Range("Dock 图标大小", 12, Math.Max(96, Math.Ceiling(draft.Layout.IconSize)), draft.Layout.IconSize, "DIP",
                 value => Change(layout => layout with { IconSize = value })),
@@ -466,17 +468,6 @@ internal sealed partial class DockSettingsSurface
                 new(DockNewWindowGesture.MiddleClick, "鼠标中键")
             }, draft.Behavior.NewWindowGesture, value => Change(use => use with { NewWindowGesture = value }))));
 
-        var animationSpeed = Range("动画速度", DockBehavior.MinimumAnimationSpeed, DockBehavior.MaximumAnimationSpeed,
-            draft.Behavior.AnimationSpeed, "%", value => Change(use => use with { AnimationSpeed = value }),
-            "适用于 Dock、文件夹展开和设置页面切换");
-        animationSpeed.IsEnabled = !draft.Behavior.ReduceMotion;
-        AddSection(page, "动画", animationSpeed,
-            Check("减少动画", draft.Behavior.ReduceMotion, value =>
-            {
-                Change(use => use with { ReduceMotion = value });
-                animationSpeed.IsEnabled = !draft.Behavior.ReduceMotion;
-            }));
-
         var hotkeys = Column();
         hotkeys.Margin = new Thickness(0, 0, 0, 12);
         hotkeys.Children.Add(HotkeyField("唤出 Dock 快捷键", draft.Behavior.ShowDockHotkey,
@@ -486,6 +477,30 @@ internal sealed partial class DockSettingsSurface
         foreach (string issue in context.Runtime?.HotkeyIssues ?? [])
             hotkeys.Children.Add(Text(issue, 12, muted: true));
         AddSection(page, "全局快捷键", hotkeys);
+        return page;
+    }
+
+    private StackPanel BuildMotionSettings()
+    {
+        var page = PageHeader("动画偏好");
+        var speed = Range("动画速度", DockBehavior.MinimumAnimationSpeed, DockBehavior.MaximumAnimationSpeed,
+            draft.Behavior.AnimationSpeed, "%", value => Stage(draft with { Behavior = draft.Behavior with { AnimationSpeed = value } }),
+            "适用于仍开启的动画和设置页过渡");
+        void RefreshSpeed() => speed.IsEnabled = !draft.Behavior.InterfaceAnimationReduced;
+        RefreshSpeed();
+        AddSection(page, "桌面 Dock",
+            Check("减少桌面 Dock 动画", draft.Behavior.DockAnimationReduced, value =>
+            {
+                Stage(draft with { Behavior = draft.Behavior with { ReduceDockAnimation = value } });
+                RefreshSpeed();
+            }));
+        AddSection(page, "文件夹面板",
+            Check("减少文件夹打开动画", draft.Behavior.FolderOpeningAnimationReduced, value =>
+            {
+                Stage(draft with { Behavior = draft.Behavior with { ReduceFolderOpeningAnimation = value } });
+                RefreshSpeed();
+            }));
+        AddSection(page, "播放速度", speed);
         return page;
     }
 
@@ -503,22 +518,22 @@ internal sealed partial class DockSettingsSurface
         preview.SetResourceReference(Border.BackgroundProperty, "SettingsPreviewLeft");
         preview.SetResourceReference(Border.BorderBrushProperty, "SettingsBorder");
         AutomationProperties.SetName(preview, "文件夹面板外观预览");
-        page.Children.Add(preview);
+        var sizePreview = new FolderSizePreview { Height = 350, Margin = new Thickness(0, 0, 0, 10) };
+        AutomationProperties.SetName(sizePreview, "面板宽度和最大高度预览");
 
         pageIcons = new CancellationTokenSource();
         var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var samples = new[]
         {
-            (Name: "工具", Kind: DockItemKind.Folder, Path: Path.Combine(windows, "System32")),
-            (Name: "资源管理器", Kind: DockItemKind.Application, Path: Path.Combine(windows, "explorer.exe")),
-            (Name: "配置文件", Kind: DockItemKind.Document, Path: Path.Combine(windows, "win.ini"))
+            (Name: "项目资料", Kind: DockItemKind.Folder, Path: Path.Combine(windows, "System32")),
+            (Name: "示例文档", Kind: DockItemKind.Document, Path: Path.Combine(windows, "System32", "drivers", "etc", "hosts"))
         };
         var tiles = new List<(StackPanel Tile, Grid Icon)>();
         foreach (var sample in samples)
         {
             var item = new DockItem(Guid.NewGuid(), sample.Name, sample.Kind, new(DockSourceKind.FileSystem, sample.Path),
                 new(DockLaunchKind.ShellItem));
-            var graphic = ItemGraphic(item, pageIcons.Token, 96);
+            var graphic = ItemGraphic(item, pageIcons.Token, 96, source => sizePreview.SetShellIcon(sample.Kind, source));
             graphic.Margin = new Thickness(0, 0, 0, 4);
             graphic.HorizontalAlignment = HorizontalAlignment.Center;
             var tile = Column();
@@ -531,6 +546,7 @@ internal sealed partial class DockSettingsSurface
         }
         void UpdatePreview()
         {
+            sizePreview.Layout = draft.Layout;
             var size = draft.Layout.FolderPanelIconSize;
             var gap = draft.Layout.FolderPanelIconSpacing / 2;
             foreach (var (tile, graphic) in tiles)
@@ -545,7 +561,7 @@ internal sealed partial class DockSettingsSurface
             if (Stage(draft with { Layout = apply(draft.Layout) })) UpdatePreview();
         }
         UpdatePreview();
-        AddSection(page, "面板尺寸",
+        AddSection(page, "面板尺寸", sizePreview,
             Range("面板宽度", DockLayout.MinimumFolderPanelWidth, DockLayout.MaximumFolderPanelWidth,
                 draft.Layout.FolderPanelWidthPercent, "%",
                 value => ChangeLayout(layout => layout with { FolderPanelWidthPercent = value }),
@@ -554,7 +570,7 @@ internal sealed partial class DockSettingsSurface
                 draft.Layout.FolderPanelMaxHeightPercent, "%",
                 value => ChangeLayout(layout => layout with { FolderPanelMaxHeightPercent = value }),
                 "按屏幕可用高度计算，条目少时自动收紧"));
-        AddSection(page, "图标与间距",
+        AddSection(page, "图标与间距", preview,
             Range("面板图标大小", 12, 96, draft.Layout.FolderPanelIconSize, "DIP",
                 value => ChangeLayout(layout => layout with { FolderPanelIconSize = value })),
             Range("面板图标间距", 0, 24, draft.Layout.FolderPanelIconSpacing, "DIP",

@@ -5,61 +5,67 @@
 <h1 align="center">泊屿 Dock</h1>
 <p align="center">IsleDock · Windows 11 桌面启动栏</p>
 <p align="center">
-  <a href="https://github.com/QeeYu/IsleDock/releases/latest/download/IsleDock-0.2.0-win-x64.zip"><strong>下载 Windows x64 版</strong></a>
+  <a href="https://github.com/QeeYu/IsleDock/releases/download/v0.2.1/IsleDock-0.2.1-win-x64.zip"><strong>下载 Windows x64 便携版</strong></a>
   · <a href="#安装与升级">安装与升级</a>
-  · <a href="https://github.com/QeeYu/IsleDock/releases/latest">版本说明与 SHA-256</a>
+  · <a href="https://github.com/QeeYu/IsleDock/releases/latest">版本说明与校验文件</a>
 </p>
 
-把常用应用、项目目录和回收站停靠在桌面边缘。按 <kbd>Win</kbd> + <kbd>D</kbd> 回到桌面就能使用，文件夹可以直接在 Dock 旁展开。
+把常用应用、项目文件夹和回收站放在桌面边缘。按 <kbd>Win</kbd> + <kbd>D</kbd> 回到桌面，单击应用可打开或恢复窗口，单击文件夹即可在 Dock 旁浏览内容。
 
 <p align="center">
-  <img src="docs/media/dock-demo-warm.gif" width="860" alt="鼠标扫过泊屿 Dock 图标时连续放大，单击创作工作台后展开已预热的文件夹面板"/>
+  <img src="docs/media/dock-demo-warm.gif" width="860" alt="鼠标划过 Dock 时图标随位置放大，单击后展开已预热的文件夹"/>
 </p>
 
 ## 安装与升级
 
-1. 从 [最新发布页](https://github.com/QeeYu/IsleDock/releases/latest) 下载 `IsleDock-0.2.0-win-x64.zip`。适用系统为 **Windows 11 x64**，运行库已包含在压缩包中。
-2. 将整个 ZIP 解压到一个长期使用的目录，例如 `D:\Apps\IsleDock`。双击 `IsleDock.exe`，回到桌面即可使用。
-3. 在系统托盘中右键泊屿图标可打开「设置」或退出。也可以右键桌面上的 Dock 进入设置。
+1. 从[发布页](https://github.com/QeeYu/IsleDock/releases/latest)下载 `IsleDock-0.2.1-win-x64.zip`。适用 **Windows 11 x64**，压缩包已包含运行库。
+2. 完整解压到长期使用的目录，例如 `D:\Apps\IsleDock`。双击 `IsleDock.exe`，按 <kbd>Win</kbd> + <kbd>D</kbd> 查看桌面栏。
+3. 右键系统托盘里的泊屿图标即可打开设置或退出。也可以从桌面 Dock 的右键菜单进入设置。
 
-升级时，先从托盘退出正在运行的版本，再打开新目录里的 `IsleDock.exe`。新版会继续读取已有的固定项目、自定义图标和布局。如果已开启登录启动，在「启动与备份」点「更新启动位置」并保存。
+升级时，先从托盘退出旧版，再运行新目录中的程序。原有的固定项目、自定义图标和布局会继续使用。如果之前开启了登录启动，在「设置 → 系统 → 启动与备份」点击「更新启动位置」，然后保存。
 
-如需核对下载，使用 PowerShell 运行下方命令，将输出与发布页的 `.sha256` 文件比对。
+<details>
+<summary>校验下载</summary>
+
+在 ZIP 所在的目录打开 PowerShell，运行下面的命令。将输出的哈希与发布页的 `.sha256` 文件比对。
 
 ```powershell
-Get-FileHash .\IsleDock-0.2.0-win-x64.zip -Algorithm SHA256
+Get-FileHash .\IsleDock-0.2.1-win-x64.zip -Algorithm SHA256
 ```
 
-## 日常使用
+</details>
 
-| 操作 | 用法 |
+## 使用 Dock
+
+| 想做什么 | 怎么操作 |
 | --- | --- |
-| 固定应用或文件夹 | 将 EXE、快捷方式、文件或目录拖到 Dock 的空位。也可以在「固定项目」里添加、排序和更换图标。 |
-| 查看文件夹 | 单击文件夹可展开子清单。面板内可以筛选条目、进入子目录或在资源管理器中打开。也可把文件拖到 Dock 上的文件夹。 |
-| 恢复应用 | 普通单击可以在打开、最小化与恢复之间切换。微信和 QQ 收进托盘后，也可单击唤醒已有窗口。 |
-| 另开窗口 | 默认按住 <kbd>Ctrl</kbd> 单击。可在「操作与快捷键」改为鼠标中键。 |
-| 处理文件 | 将文件拖到 Dock 上的回收站可回收。文件夹面板内的条目支持右键操作。 |
-| 调整停靠 | 在「位置与显示」选择屏幕、边缘和偏移。可解锁 Dock 后拖动来微调摆放。 |
-
-## 外观与交互
-
-「外观」里可调图标大小、间距、透明度和悬停放大。「操作与快捷键」里可调动画速度，也可以减少动画。「固定项目」可给单个图标设定尺寸，「文件夹面板」则提供面板大小、距离及鼠标移开后的关闭时间。
+| 固定常用项目 | 将 EXE、快捷方式、文件或文件夹拖到 Dock 的空位。也可在「固定项目」添加项目、换图标或单独调大小。 |
+| 恢复或最小化应用 | 普通单击会优先切换已有窗口。微信和 QQ 收进系统托盘后，也可单击 Dock 图标恢复原窗口。 |
+| 另开窗口 | 默认按住 <kbd>Ctrl</kbd> 单击，可改为中键。应用是否允许多开取决于它本身。 |
+| 浏览文件夹 | 单击展开，输入名称可筛选。点面板顶部的文件夹名称，可从下拉菜单回到上级。 |
+| 调整文件夹内的顺序 | 在面板的排序菜单选「编辑顺序…」，拖动图标后点「完成」。顺序保存在 Dock，资源管理器仍按自己的设置显示。 |
+| 整理或回收文件 | 将文件拖到 Dock 上的文件夹或回收站。也可在文件夹面板内右键操作。 |
+| 调节外观和动画 | 「桌面 Dock」下可设置位置、透明度、图标大小和面板尺寸。「交互 → 动画偏好」可分别减少 Dock 动画和文件夹打开动画。 |
 
 <p align="center">
-  <img src="docs/media/settings.png" width="900" alt="泊屿 Dock 设置界面，左侧分类导航，右侧为外观、图标尺寸和面板样式控件"/>
+  <img src="docs/media/settings.png" width="840" alt="文件夹面板设置，调整宽度或最大高度时可以查看完整面板预览"/>
 </p>
+
+## Windows 任务栏外观
+
+打开「设置 → 系统 → 任务栏外观」，点击「启用或重试」。透明、模糊、亚克力和不透明等效果可按桌面、窗口最大化、开始菜单等场景分别设置。要恢复系统样式，可暂停任务栏接管。
+
+此功能适用于 Windows 11 x64 22H2（22621）及以上，初次使用需手动启用。泊屿通过随包提供的 ExplorerTAP 渲染组件应用效果，日常使用无需另外运行 TranslucentTB。已安装 TranslucentTB 或其他会修改任务栏外观的工具时，先退出它们，再启用泊屿的接管。
 
 ## 配置与源码
 
-配置存放在 `%LOCALAPPDATA%\QingzhouDock`，可以在「启动与备份」恢复上一份有效配置。移除程序时，可先关闭登录启动、退出 Dock，再删除解压目录。
+配置保存在 `%LOCALAPPDATA%\QingzhouDock`。「启动与备份」可以恢复上一份有效的 Dock 配置。移除程序时，关闭登录启动、退出 Dock，然后删除解压目录。
 
-从源码构建需要 .NET 10 SDK。
+从源码构建需要 .NET 10 SDK。普通源码构建可运行 Dock，任务栏接管所需的渲染组件由 Windows 发布包提供。
 
 ```powershell
 dotnet build QingzhouDock.slnx -c Release
 dotnet run --project src/QingzhouDock -c Release
 ```
 
-应用图标以 [SVG 源稿](src/QingzhouDock/Resources/IsleDock.svg) 为准。运行 [图标生成脚本](tools/Update-AppIcon.ps1) 可重新生成 Windows 使用的多尺寸图标。
-
-[MIT 许可证](LICENSE) · [第三方许可](THIRD-PARTY.md) · [反馈问题](https://github.com/QeeYu/IsleDock/issues)
+[项目许可证](LICENSE) · [第三方许可与对应源码](THIRD-PARTY.md) · [反馈问题](https://github.com/QeeYu/IsleDock/issues)
