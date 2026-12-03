@@ -35,7 +35,7 @@ foreach ($name in @('README.md', 'LICENSE', 'THIRD-PARTY.md')) {
 $brand = [IO.Directory]::CreateDirectory((Join-Path $stage 'src/QingzhouDock/Resources')).FullName
 $media = [IO.Directory]::CreateDirectory((Join-Path $stage 'docs/media')).FullName
 Copy-Item -LiteralPath (Join-Path $root 'src/QingzhouDock/Resources/IsleDock.svg') -Destination $brand
-foreach ($name in @('dock-demo-warm.gif', 'settings.png')) {
+foreach ($name in @('isledock-demo.gif', 'settings.png')) {
     Copy-Item -LiteralPath (Join-Path $root ('docs/media/' + $name)) -Destination $media
 }
 foreach ($required in @('IsleDock.exe','hostfxr.dll','hostpolicy.dll','coreclr.dll','PresentationFramework.dll')) {
